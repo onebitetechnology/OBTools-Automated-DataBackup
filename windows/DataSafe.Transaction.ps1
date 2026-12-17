@@ -1184,6 +1184,10 @@ function Invoke-DataSafeTransaction($Transaction, [scriptblock]$AfterOperation =
   $tolerance = if ($Transaction.formatVersion -ge 2) { $Transaction.timestampToleranceTicks } else { (Get-DataSafeDestinationCapabilities $repo.Root).TimestampToleranceTicks }
   $progress=Test-DataSafeTransactionProgress $owner
   $intent=$(if ($Transaction.formatVersion -eq 3) { $Transaction.mutationIntent } else { $null })
+  # Recovery captures the pointer before re-entering apply. Only a fresh
+  # empty diff can rely on the baseline metadata check below.
+  $freshUnchanged = $Transaction.formatVersion -eq 3 -and $Transaction.state -ceq 'prepared' -and
+    -not $Transaction.pointerCaptured -and -not $progress -and $null -eq $intent -and $Transaction.operations.Count -eq 0
   if ($null -ne $intent) { Assert-DataSafeMutationIntentState $owner }
   if (-not $progress) {
     # Whole-baseline and whole-stage checks precede every mutation of user data.
@@ -1236,11 +1240,14 @@ function Invoke-DataSafeTransaction($Transaction, [scriptblock]$AfterOperation =
   }
   # Child mutations change parent times, so metadata is restored files first,
   # then deepest directories last, including otherwise unchanged directories.
-  foreach ($entry in @($Transaction.currentManifest.entries | Sort-Object @{Expression={ if ($_.entryType -ceq 'file') { 0 } else { 1 } }}, @{Expression={ $_.relativePath.Split('/').Count }; Descending=$true})) {
-    $path=Join-Path $repo.Root $entry.versionLocation
-    $operation=@($newOperations | Where-Object { $_.sourceId -ieq $entry.sourceId -and $_.relativePath -ieq $entry.relativePath })
-    $metadataOperation=$(if ($operation.Count) { $operation[0] } else { $null })
-    Invoke-DataSafeOwnedMetadata $owner $metadataOperation $entry $path metadata $AfterOperation
+  if (-not $freshUnchanged) {
+    $byEntry = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($op in $newOperations) { $byEntry.Add(($op.sourceId + [char]0 + $op.relativePath), $op) }
+    foreach ($entry in @($Transaction.currentManifest.entries | Sort-Object @{Expression={ if ($_.entryType -ceq 'file') { 0 } else { 1 } }}, @{Expression={ $_.relativePath.Split('/').Count }; Descending=$true})) {
+      $path=Join-Path $repo.Root $entry.versionLocation
+      $metadataOperation=$byEntry[$entry.sourceId + [char]0 + $entry.relativePath]
+      Invoke-DataSafeOwnedMetadata $owner $metadataOperation $entry $path metadata $AfterOperation
+    }
   }
   Assert-DataSafeTransactionTree $repo $Transaction.currentManifest -Metadata -TimestampToleranceTicks $tolerance
   $manifestPath = Join-Path $repo.ManifestRoot ($Transaction.transactionId + '.json')

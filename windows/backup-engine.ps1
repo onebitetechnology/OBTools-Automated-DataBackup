@@ -607,12 +607,13 @@ function Invoke-IncrementalBackup($Config, $Status) {
   $previous = if ($null -ne $pointer) { Read-DataSafeManifest (Join-Path $repo.MetadataRoot $pointer.manifestPath) } else { $null }
   Write-ProgressMarker -Phase 'scanning' -JobName '' -Step 1 -TotalSteps 4 -Detail 'Scanning selected sources for the incremental development format.'
   $current = New-DataSafeSourceManifest $resolvedJobs $previous -ApplyWorkerExclusions
-  $Status.scanCounts = [PSCustomObject]@{
-    files=@($current.entries | Where-Object { $_.entryType -ceq 'file' }).Count
-    directories=@($current.entries | Where-Object { $_.entryType -ceq 'directory' }).Count
-    sourceErrors=$current.sourceErrors.Count
-  }
   $plan = New-DataSafeIncrementalPlan $repo $previous $current $capabilities (Get-DataSafeFreeBytes $repo.Root)
+  if ($null -ne $plan.ScanCounts) { $Status.scanCounts = $plan.ScanCounts }
+  else {
+    # A failed comparison can still provide useful scan diagnostics.
+    $files=@($current.entries | Where-Object { $_.entryType -ceq 'file' }).Count
+    $Status.scanCounts=[PSCustomObject]@{ files=$files; directories=($current.entries.Count - $files); sourceErrors=$current.sourceErrors.Count }
+  }
   if ($plan.BlockingErrors.Count -gt 0) { throw ($plan.BlockingErrors -join '; ') }
   if ($plan.DeletionReviewRequired) { throw 'DataSafe deletion review is required. Development incremental backups cannot bypass this safety check.' }
   $Status.transactionId = $plan.TransactionId
@@ -649,7 +650,11 @@ function Complete-IncrementalStatus($Status, $Repository, $Result) {
   $Status.lastBackupAt = (Get-Date).ToString('o')
   $Status | Add-Member lastBackupAttemptAt $Status.lastBackupAt -Force
   $Status.lastBackupResult = if ($Status.warnings.Count) { 'warning' } else { 'success' }
-  $Status.lastBackupMessage = "Incremental backup completed and verified to $($Repository.LatestRoot)"
+  $Status.lastBackupMessage = if ($Status.scanCounts.PSObject.Properties['added']) {
+    "Incremental backup completed and verified to $($Repository.LatestRoot)"
+  } else {
+    "Recovered a previously committed backup. No new source scan was completed."
+  }
   if ($Status.warnings.Count) {
     $Status.lastBackupMessage += ". Recovery attention required: " + (($Status.warnings | ForEach-Object { "$($_.Code): $($_.Message)" }) -join '; ')
   }

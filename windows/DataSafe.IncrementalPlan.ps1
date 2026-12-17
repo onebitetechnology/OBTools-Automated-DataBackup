@@ -24,7 +24,7 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
     Operations = @(); StageBytes = [long]0; PeakRequiredBytes = [long]0
     DeletionReviewRequired = $false; DeletionCountsBySource = @(); BlockingErrors = @()
     OperationSchemaVersion = 1; MetadataOverheadBytes = [long]0; ReserveBytes = [long]0
-    PreviousManifest = $null; CurrentManifest = $null
+    PreviousManifest = $null; CurrentManifest = $null; ScanCounts = $null
     DestinationFileSystem = $null; TimestampToleranceTicks = [long]0
   }
   $errors = New-Object 'System.Collections.Generic.List[string]'
@@ -110,6 +110,12 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
   if ($null -ne $current) {
     try {
       $diff = Compare-DataSafeManifests $previous $current
+      $plan.ScanCounts = [PSCustomObject]@{
+        files=$diff.TotalFileCount; directories=($diff.TotalCount - $diff.TotalFileCount)
+        sourceErrors=$current.sourceErrors.Count
+        added=$diff.AddedFileCount; contentChanged=$diff.ContentChangedFileCount
+        metadataChanged=$diff.MetadataChangedFileCount; unchanged=$diff.UnchangedFileCount
+      }
       $oldEntries = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
       $sources = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
       $counts = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)

@@ -86,6 +86,21 @@ try {
       }
     }
   }
+  Test-Case 'mixed scan counts and identical relative paths across sources' {
+    $f=New-Fixture
+    $second=Join-Path $f.Root second
+    Write-File (Join-Path $second a.txt) 'two'
+    $f.Config.jobs+=@([PSCustomObject]@{id='other';name='Other';type='folder';path=$second;enabled=$true;relativeDestination=@('Other')})
+    $null=Invoke-Worker $f
+    Write-File (Join-Path $f.Source a.txt) 'one'
+    [IO.File]::SetLastWriteTimeUtc((Join-Path $second a.txt),[datetime]::UtcNow.AddDays(-1))
+    Write-File (Join-Path $second empty.txt) ''
+    $s=Invoke-Worker $f
+    $c=$s.scanCounts
+    Assert-True ($s.copyBytes -eq 3 -and $c.files -eq 6 -and $c.added -eq 1 -and $c.contentChanged -eq 1 -and $c.metadataChanged -eq 1 -and $c.unchanged -eq 3) 'Incorrect mixed file totals.'
+    $latest=(Get-Repository $f).LatestRoot
+    Assert-True ([IO.File]::ReadAllText((Join-Path $latest 'Other/a.txt')) -ceq 'two' -and [IO.File]::ReadAllText((Join-Path $latest 'Personal/Documents/a.txt')) -ceq 'one') 'Relative paths collided.'
+  }
   Test-Case 'v2 first unchanged changed deleted and structured status' {
     $f=New-Fixture; $s=Invoke-Worker $f; Assert-Status $s
     $repo=Get-Repository $f; $latest=Join-Path $repo.LatestRoot 'Personal/Documents'

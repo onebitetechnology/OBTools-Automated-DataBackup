@@ -70,6 +70,47 @@ function Get-JournalPath($Fixture) { Join-Path $Fixture.Repo.TransactionRoot ($F
 function Read-JournalText($Fixture) { [IO.File]::ReadAllText((ConvertTo-DataSafeExtendedPath (Get-JournalPath $Fixture))) }
 function Write-JournalObject($Fixture, $Value) { Write-TestFile (Get-JournalPath $Fixture) (ConvertTo-Json -InputObject $Value -Depth 32) }
 try {
+  foreach ($scenario in 'reads','corruption','recovery') {
+    Test-Case "zero-operation $scenario" {
+      $f=New-Fixture
+      $first=Start-Transaction $f
+      $null=Stage-DataSafeTransaction $first
+      $null=Invoke-DataSafeTransaction $first
+      $latest=$first.operations[0].currentPath
+      $job=[PSCustomObject]@{id='docs';path=$f.Source;name='Documents'}
+      $current=New-DataSafeSourceManifest @($job) $f.Manifest
+      $cap=Get-DataSafeFilesystemCapabilities NTFS; $cap | Add-Member TotalBytes ([long]20GB)
+      $f.Plan=New-DataSafeIncrementalPlan $f.Repo $f.Manifest $current $cap 100GB
+      $tx=Start-Transaction $f
+      $null=Stage-DataSafeTransaction $tx
+      Assert-True ($tx.operations.Count -eq 0) 'Expected zero operations.'
+      if ($scenario -eq 'corruption') {
+        $stamp=[IO.File]::GetLastWriteTimeUtc($latest)
+        Write-TestFile $latest 'bad'
+        [IO.File]::SetLastWriteTimeUtc($latest,$stamp)
+        Assert-Throws { Invoke-DataSafeTransaction $tx } 'tree hash'
+        Assert-True ((Read-DataSafeCurrentPointer $f.Repo).transactionId -eq $first.transactionId) 'Published corrupt tree.'
+        return
+      }
+      if ($scenario -eq 'recovery') {
+        Assert-Throws { Invoke-DataSafeTransaction $tx { param($e) if ($e.Phase -eq 'applying') { throw 'interrupt' } } } 'interrupt'
+        $owner=Get-DataSafeTransactionOwner $tx
+        Release-DataSafeOperationLock $owner.Handle (ConvertTo-DataSafeExtendedPath $owner.LockPath)
+        $owner.Handle=$null
+        $null=Recover-DataSafeTransaction $f.Repo (Get-JournalPath $f)
+      } else {
+        $script:latestReads=0
+        $realHash=${function:Get-DataSafeSha256}
+        function Get-DataSafeSha256([string]$Path) {
+          if ($Path -eq $latest) { $script:latestReads++ }
+          & $realHash $Path
+        }
+        $null=Invoke-DataSafeTransaction $tx
+        Assert-True ($script:latestReads -eq 4) "Expected baseline, final and two post-publication hashes; got $script:latestReads."
+      }
+      Assert-True ((Read-DataSafeCurrentPointer $f.Repo).transactionId -eq $tx.transactionId) 'Wrong committed pointer.'
+    }
+  }
   Test-Case 'transaction UUID case normalizes before canonical pointer publication' {
     $f=New-Fixture; $f.Plan.TransactionId=$f.Plan.TransactionId.ToUpperInvariant()
     $tx=Start-Transaction $f; $null=Stage-DataSafeTransaction $tx

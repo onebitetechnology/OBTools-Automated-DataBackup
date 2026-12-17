@@ -21,6 +21,31 @@ test('v2 phases have elapsed time but no guessed ETA', () => {
     assert.equal(result.elapsedSeconds, 1200); assert.equal(result.etaSeconds, null); assert.equal(result.indeterminate, true); assert.equal(result.percent, null);
   }
 });
+test('only confirmed incremental scans show complete counts including empty files', () => {
+  const f = fixture();
+  const a = f.lastAttempt = { destinationId, backupFormatVersion: 2, outcome: 'committed', transactionId: 'tx-A', recoveryAction: 'none', copyBytes: 13,
+    scanCounts: { files: 10, added: 1, contentChanged: 2, metadataChanged: 3, unchanged: 4 } };
+  assert.match(view.projectBackupView(f).message, /10 files.*1 added.*2 content changed.*3 metadata only.*4 unchanged.*13 bytes copied/i);
+  a.copyBytes = 0;
+  a.scanCounts = { files: 1, added: 1, contentChanged: 0, metadataChanged: 0, unchanged: 0 };
+  assert.match(view.projectBackupView(f).message, /1 added.*0 bytes copied/i);
+  assert.doesNotMatch(view.projectBackupView(f).message, /no changes|no file content needed/i);
+  a.scanCounts = { files: 1 };
+  assert.doesNotMatch(view.projectBackupView(f).message, /unchanged|added|%/i);
+  a.recoveryAction = 'committed';
+  assert.doesNotMatch(JSON.stringify(view.projectBackupView(f)), /up to date|bytes copied|no file content needed/i);
+  a.recoveryAction = 'none';
+  a.transactionId = 'old';
+  a.message = 'Stale success';
+  const stale = view.projectBackupView(f);
+  assert.doesNotMatch(stale.title + stale.message, /up to date|stale success|bytes copied|no file content needed/i);
+  assert.equal(stale.tone, 'warning');
+  a.outcome = 'committed-with-warning';
+  a.warnings = ['Inspect cleanup'];
+  const warning = view.projectBackupView(f);
+  assert.doesNotMatch(warning.title + warning.message, /saved|stale success|bytes copied/i);
+  assert.match(warning.message, /Inspect cleanup/);
+});
 // Break caught: presenting transaction history as dated complete snapshots.
 test('partial history is not a dated complete snapshot; unchanged does not increase snapshot count', () => {
   const f = fixture(), initial = view.projectBackupView(f);

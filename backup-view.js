@@ -14,6 +14,14 @@
     return { label: labels[progress?.phase || operation?.phase] || "Working on your backup", elapsedSeconds, indeterminate: true, percent: null, etaSeconds: null };
   }
 
+  function scanSummary(attempt) {
+    const c = attempt.scanCounts;
+    const count = n => Number.isSafeInteger(n) && n >= 0;
+    if (!c || ![c.files, c.added, c.contentChanged, c.metadataChanged, c.unchanged, attempt.copyBytes].every(count)
+        || c.files !== c.added + c.contentChanged + c.metadataChanged + c.unchanged || c.sourceErrors) return "";
+    return ` ${c.files} ${c.files === 1 ? "file" : "files"} checked: ${c.added} added, ${c.contentChanged} content changed, ${c.metadataChanged} metadata only, ${c.unchanged} unchanged. ${attempt.copyBytes} ${attempt.copyBytes === 1 ? "byte" : "bytes"} copied.`;
+  }
+
   function projectBackupView({ config, catalog, lastAttempt, activeOperation } = {}) {
     const backupFormatVersion = format(config);
     const destinationId = config?.destination?.id;
@@ -46,10 +54,20 @@
     let title = saved ? "Latest Backup available" : "No confirmed incremental backup";
     let message = saved ? "Latest Backup is the complete committed tree. Earlier Versions contains partial file history." : "Run a manual sample backup after reviewing the selected drive.";
     let tone = saved ? "good" : "warning";
-    if (attempt?.outcome === "committed" && saved) {
-      title = "Your backup is up to date";
-      message = attempt.message || message;
-      if (attempt.copyBytes === 0) message += " No file content needed copying; checking files can still perform verification I/O.";
+    const matches = v2 && connected && saved && own.currentTransactionId === attempt?.transactionId;
+    const confirmed = matches && own.state === "committed" && current.state === "committed";
+    const summary = confirmed ? scanSummary(attempt) : "";
+    if (attempt?.outcome === "committed") {
+      if (confirmed && (summary || !attempt.recoveryAction || attempt.recoveryAction === "none")) {
+        title = "Your backup is up to date";
+        message = (attempt.message || message) + summary;
+        if (attempt.copyBytes === 0 && !attempt.scanCounts?.added && !attempt.scanCounts?.contentChanged) {
+          message += " No file content needed copying; checking files can still perform verification I/O.";
+        }
+      } else {
+        tone = "warning";
+        message += confirmed ? " Recovery did not confirm a new scan." : " The last attempt could not be matched to this backup.";
+      }
     } else if (attempt) {
       title = attempt.recoveryAction === "rolledBack" ? "Update rolled back" : attempt.outcome === "committed-with-warning" ? "Backup saved — attention needed" : attempt.outcome === "busy" ? "Backup already running" : "Backup needs attention";
       tone = attempt.outcome === "failed" ? "error" : "warning";
@@ -58,7 +76,10 @@
         if (typeof warning?.Message === "string" && warning.Message.trim()) return warning.Message;
         return typeof warning?.Code === "string" ? warning.Code : "";
       });
-      message = [attempt.message, ...warnings, saved ? "The last confirmed Latest Backup is retained." : "No new commit has been confirmed."].filter(Boolean).join(" ");
+      const staleWarning = attempt.outcome === "committed-with-warning" && !matches;
+      if (staleWarning) title = saved && !attempt.transactionId ? "Saved backup needs attention" : "Backup needs attention";
+      message = [staleWarning && attempt.transactionId ? "" : attempt.message, ...warnings, saved ? "The last confirmed Latest Backup is retained." : "No new commit has been confirmed."].filter(Boolean).join(" ");
+      if (attempt.outcome === "committed-with-warning") message += summary;
     }
     if (!connected) {
       title = current?.connection === "disconnected" || current?.lastKnown ? "Backup drive disconnected" : "Backup catalog needs attention";
