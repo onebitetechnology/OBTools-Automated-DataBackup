@@ -67,9 +67,10 @@ function Get-DataSafeFileEntry([string]$Path) {
   }
 }
 
-function Get-DataSafeFileEntries([string]$RootPath, [bool]$IgnoreInaccessible = $false) {
+function Get-DataSafeFileEntries([string]$RootPath, [bool]$IgnoreInaccessible = $false, [switch]$RequireComplete) {
   $extendedRoot = ConvertTo-DataSafeExtendedPath $RootPath
   if (-not [System.IO.Directory]::Exists($extendedRoot)) {
+    if ($RequireComplete) { throw "Cannot enumerate the required folder: $RootPath" }
     return @()
   }
 
@@ -89,6 +90,9 @@ function Get-DataSafeFileEntries([string]$RootPath, [bool]$IgnoreInaccessible = 
 
     foreach ($filePath in $files) {
       $file = New-Object System.IO.FileInfo($filePath)
+      if ($RequireComplete -and ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw "Cannot verify a linked file: $filePath"
+      }
       [PSCustomObject]@{
         FullName = ConvertFrom-DataSafeExtendedPath $file.FullName
         Length = [int64]$file.Length
@@ -100,6 +104,8 @@ function Get-DataSafeFileEntries([string]$RootPath, [bool]$IgnoreInaccessible = 
       $attributes = [System.IO.File]::GetAttributes($childDirectory)
       if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
         $pending.Push($childDirectory)
+      } elseif ($RequireComplete) {
+        throw "Cannot verify a linked folder: $childDirectory"
       }
     }
   }
@@ -912,7 +918,10 @@ function Remove-DataSafeIncompleteSnapshots([string]$SnapshotsRoot) {
     }
 }
 
-function Test-DataSafeIntegrityIndex([string]$SnapshotPath, [string]$RelativePrefix = "") {
+function Test-DataSafeIntegrityIndex(
+  [string]$SnapshotPath, [string]$RelativePrefix = "",
+  [hashtable]$VerifiedEntries, [switch]$AllowEmptyFolder
+) {
   $snapshot = Get-DataSafeCompletedSnapshot $SnapshotPath
   if ($null -eq $snapshot) {
     throw "The selected snapshot is incomplete or its completion record is invalid."
@@ -995,11 +1004,15 @@ function Test-DataSafeIntegrityIndex([string]$SnapshotPath, [string]$RelativePre
       throw "A backed up file failed its checksum: $relativePath"
     }
 
+    if ($null -ne $VerifiedEntries) {
+      $VerifiedEntries.Add($comparisonPath, $entry)
+    }
     $checked += 1
     $checkedBytes += [int64]$file.Length
   }
 
-  if (-not [string]::IsNullOrWhiteSpace($normalizedPrefix) -and $checked -eq 0) {
+  if (-not [string]::IsNullOrWhiteSpace($normalizedPrefix) -and $checked -eq 0 -and
+      -not ($AllowEmptyFolder -and (Test-DataSafeDirectory (Join-Path $SnapshotPath $normalizedPrefix)))) {
     throw "No integrity records were found for the selected backup item."
   }
 

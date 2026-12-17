@@ -71,6 +71,12 @@ function findPowerShell() {
   }) || null;
 }
 
+test("Windows restores verify snapshot and rollback bytes", { skip: process.platform !== "win32" }, () => {
+  const result = spawnSync(findPowerShell(), ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+    path.join(__dirname, "windows", "Run-RestoreIntegrityTests.ps1")], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 function runPowerShellScript(powerShell, script) {
   const scriptRoot = fs.mkdtempSync(path.join(os.tmpdir(), "datasafe-powershell-script-"));
   const scriptPath = path.join(scriptRoot, "test.ps1");
