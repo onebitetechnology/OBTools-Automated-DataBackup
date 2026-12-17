@@ -304,7 +304,23 @@ if ([IO.Path]::DirectorySeparatorChar -eq '\') {
       Assert-True ($manifest.entries[0].relativePath -ceq 'selected.txt' -and $manifest.entries[0].versionLocation -ceq 'Latest Backup/Documents/selected.txt') 'Selected-file layout differs from Copy-BackupItem.'
       Assert-True ($manifest.entries[0].sha256 -ceq 'BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD') 'Selected file was not hashed.'
     }
-    Test-Case 'unchanged selected-file rescan calls the hash provider zero times' {
+    foreach ($kind in @('file','folder')) {
+      Test-Case "$kind scan detects changes hidden by identical length and timestamp" {
+        $source = New-TestSource; $path = Join-Path $source 'report.txt'
+        Write-TestFile $path 'AAAA'
+        $job = New-TestJob $source
+        if ($kind -eq 'file') { $job.path = $path; $job | Add-Member type 'file' }
+        $stamp = [IO.File]::GetLastWriteTimeUtc($path)
+        $first = New-DataSafeSourceManifest @($job)
+        Write-TestFile $path 'BBBB'
+        [IO.File]::SetLastWriteTimeUtc($path, $stamp)
+        $second = New-DataSafeSourceManifest @($job) $first
+        Assert-True ($first.entries[0].modifiedUtc -ceq $second.entries[0].modifiedUtc) 'Fixture timestamp changed.'
+        $diff = Compare-DataSafeManifests $first $second
+        Assert-True ($diff.ContentChanged.Count -eq 1 -and $diff.ContentChangedBytes -eq 4) 'Same-size rewrite was missed.'
+      }
+    }
+    Test-Case 'unchanged selected-file rescan calls the hash provider once' {
       $path = Join-Path (New-TestSource) 'selected.txt'; Write-TestFile $path 'abc'
       $job = New-TestJob $path; $job | Add-Member type 'file'
       $first = New-DataSafeSourceManifest @($job)
@@ -312,7 +328,7 @@ if ([IO.Path]::DirectorySeparatorChar -eq '\') {
       $script:hashCalls = 0
       $second = New-DataSafeSourceManifest @($job) $first { param($p) $script:hashCalls++; Get-DataSafeSha256 $p }
       $diff = Compare-DataSafeManifests $first $second
-      Assert-True ($script:hashCalls -eq 0 -and $diff.Unchanged.Count -eq 1 -and $diff.UnchangedBytes -eq 3 -and $second.sourceErrors.Count -eq 0) 'Unchanged selected file was rehashed or lost.'
+      Assert-True ($script:hashCalls -eq 1 -and $diff.Unchanged.Count -eq 1 -and $diff.UnchangedBytes -eq 3 -and $second.sourceErrors.Count -eq 0) 'Unchanged selected file was not hashed exactly once or was lost.'
     }
     Test-Case 'changed selected file is hashed and classified as changed content' {
       $path = Join-Path (New-TestSource) 'selected.txt'; Write-TestFile $path 'abc'
@@ -330,7 +346,6 @@ if ([IO.Path]::DirectorySeparatorChar -eq '\') {
       $job = New-TestJob $path; $job | Add-Member type 'file'
       $first = New-DataSafeSourceManifest @($job)
       Assert-True ($first.entries.Count -eq 1) 'Initial selected-file scan did not succeed.'
-      [IO.File]::SetLastWriteTimeUtc((ConvertTo-DataSafeExtendedPath $path), [datetime]::UtcNow.AddHours(-1))
       $held = [IO.File]::Open((ConvertTo-DataSafeExtendedPath $path), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
       try { $second = New-DataSafeSourceManifest @($job) $first } finally { $held.Dispose() }
       $diff = Compare-DataSafeManifests $first $second
@@ -346,8 +361,8 @@ if ([IO.Path]::DirectorySeparatorChar -eq '\') {
       $first = New-DataSafeSourceManifest @($job)
       Assert-True ($path.Length -gt 260 -and $first.entries.Count -eq 1 -and $first.sourceErrors.Count -eq 0) 'Long selected-file scan failed.'
       Assert-True ($first.entries[0].relativePath -ceq $name -and $first.entries[0].length -eq 3) 'Long selected-file metadata changed.'
-      $second = New-DataSafeSourceManifest @($job) $first { throw 'Unexpected hash of unchanged long selected file.' }
-      Assert-True ((Compare-DataSafeManifests $first $second).Unchanged.Count -eq 1 -and $second.sourceErrors.Count -eq 0) 'Long selected file was not reused.'
+      $second = New-DataSafeSourceManifest @($job) $first
+      Assert-True ((Compare-DataSafeManifests $first $second).Unchanged.Count -eq 1 -and $second.sourceErrors.Count -eq 0) 'Long selected file was not verified.'
       $loaded = Read-TestJson (ConvertTo-Json -InputObject $first -Depth 12)
       Assert-True ($loaded.sources[0].path -ceq $path -and $loaded.entries[0].relativePath -ceq $name) 'Long selected-file mapping did not round-trip.'
     }
@@ -381,14 +396,14 @@ if ([IO.Path]::DirectorySeparatorChar -eq '\') {
       $diff = Compare-DataSafeManifests $null $manifest
       Assert-True ($diff.Added.Count -eq 4 -and $diff.TotalFileCount -eq 3 -and $diff.TotalBytes -eq 11 -and $diff.AddedBytes -eq 11) 'Directory/file totals are incorrect.'
     }
-    Test-Case 'unchanged second scan performs zero hash calls and preserves content hashes' {
+    Test-Case 'unchanged second scan hashes each file once and preserves content hashes' {
       $source = New-TestSource
       Write-TestFile (Join-Path $source 'file.txt') 'abc'
       $first = New-DataSafeSourceManifest @((New-TestJob $source))
       $script:hashCalls = 0
       $second = New-DataSafeSourceManifest @((New-TestJob $source)) $first { param($path) $script:hashCalls++; Get-DataSafeSha256 $path }
       $diff = Compare-DataSafeManifests $first $second
-      Assert-True ($script:hashCalls -eq 0 -and $second.entries[0].sha256 -ceq $first.entries[0].sha256) 'Unchanged scan hashed content.'
+      Assert-True ($script:hashCalls -eq 1 -and $second.entries[0].sha256 -ceq $first.entries[0].sha256) 'Unchanged scan did not verify content once.'
       Assert-True ($diff.Unchanged.Count -eq 1 -and $diff.UnchangedBytes -eq 3 -and $diff.ContentChanged.Count -eq 0) 'Unchanged scan was misclassified.'
     }
     Test-Case 'hash candidates are enumerated deterministically regardless of creation order' {
@@ -421,7 +436,7 @@ if ([IO.Path]::DirectorySeparatorChar -eq '\') {
       [IO.File]::SetAttributes((ConvertTo-DataSafeExtendedPath $path), [IO.FileAttributes]::Hidden)
       $script:hashCalls = 0
       $third = New-DataSafeSourceManifest @((New-TestJob $source)) $second { param($p) $script:hashCalls++; Get-DataSafeSha256 $p }
-      Assert-True ($script:hashCalls -eq 0 -and (Compare-DataSafeManifests $second $third).MetadataChanged.Count -eq 1) 'Attribute-only update was lost.'
+      Assert-True ($script:hashCalls -eq 1 -and (Compare-DataSafeManifests $second $third).MetadataChanged.Count -eq 1) 'Attribute-only update was lost.'
     }
     Test-Case 'add delete and rename are separate deterministic change sets' {
       $source = New-TestSource
@@ -451,7 +466,7 @@ if ([IO.Path]::DirectorySeparatorChar -eq '\') {
       Write-TestFile (Join-Path $source 'a.txt') 'abc'; Write-TestFile (Join-Path $source 'z.txt') 'last'
       $first = New-DataSafeSourceManifest @((New-TestJob $source))
       $held = [IO.File]::Open((ConvertTo-DataSafeExtendedPath (Join-Path $source 'z.txt')), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
-      try { $second = New-DataSafeSourceManifest @((New-TestJob $source)) $null } finally { $held.Dispose() }
+      try { $second = New-DataSafeSourceManifest @((New-TestJob $source)) $first } finally { $held.Dispose() }
       Assert-True ($second.entries.Count -eq 0 -and $second.sourceErrors.Count -eq 1) 'Partial source was accepted after unreadable file.'
       $diff = Compare-DataSafeManifests $first $second
       Assert-True ($diff.Deleted.Count -eq 0 -and $diff.SourceErrors.Count -eq 1) 'Read failure fabricated deletions.'

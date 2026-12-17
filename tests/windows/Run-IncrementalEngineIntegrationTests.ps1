@@ -62,6 +62,30 @@ function Assert-Status($Status) {
   Assert-True ($Status.backupFormatVersion -eq 2) 'Internal v2 field did not route to v2.'
 }
 try {
+  foreach ($kind in @('file','folder')) {
+    Test-Case "v2 $kind detects same-size same-time rewrite without redundant history" {
+      $f=New-Fixture; $path=Join-Path $f.Source a.txt
+      if ($kind -eq 'file') { $f.Config.jobs[0].type='file'; $f.Config.jobs[0].path=$path }
+      Write-File $path 'AAAA'
+      $stamp=[IO.File]::GetLastWriteTimeUtc($path)
+      $null=Invoke-Worker $f; $repo=Get-Repository $f
+      $latest=Join-Path $repo.LatestRoot 'Personal/Documents/a.txt'
+      Write-File $path 'BBBB'
+      [IO.File]::SetLastWriteTimeUtc($path,$stamp)
+      $s=Invoke-Worker $f
+      Assert-True ($s.copyBytes -eq 4 -and $s.historyCounts.previousVersions -eq 1) 'Expected exactly one four-byte replacement.'
+      $history=@(Get-DataSafeFileEntries $repo.HistoryRoot)
+      Assert-True ($history.Count -eq 1 -and [IO.File]::ReadAllText($history[0].FullName) -ceq 'AAAA') 'Original bytes missing from history.'
+      Assert-True ([IO.File]::ReadAllText($latest) -ceq 'BBBB') 'Hidden change missing from Latest.'
+      foreach ($step in @('repeat','timestamp-only')) {
+        if ($step -eq 'timestamp-only') { [IO.File]::SetLastWriteTimeUtc($path,$stamp.AddHours(-1)) }
+        $s=Invoke-Worker $f
+        Assert-True ($s.copyBytes -eq 0 -and $s.historyCounts.previousVersions -eq 0) "$step copied unchanged bytes."
+        Assert-True (@(Get-DataSafeFileEntries $repo.HistoryRoot).Count -eq 1 -and [IO.File]::ReadAllText($history[0].FullName) -ceq 'AAAA') "$step altered history."
+        Assert-True ([IO.File]::ReadAllText($latest) -ceq 'BBBB') "$step altered Latest bytes."
+      }
+    }
+  }
   Test-Case 'v2 first unchanged changed deleted and structured status' {
     $f=New-Fixture; $s=Invoke-Worker $f; Assert-Status $s
     $repo=Get-Repository $f; $latest=Join-Path $repo.LatestRoot 'Personal/Documents'

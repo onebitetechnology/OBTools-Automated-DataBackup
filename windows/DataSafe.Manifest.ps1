@@ -193,12 +193,8 @@ function Get-DataSafeManifestDestination($Job) {
 }
 
 function New-DataSafeSourceManifest([object[]]$Jobs, $PreviousManifest = $null, [scriptblock]$HashProvider = $null, [switch]$ApplyWorkerExclusions) {
-  $previousEntries = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
-  $previousSources = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
   if ($null -ne $PreviousManifest) {
-    $previous = ConvertTo-DataSafeValidatedManifest $PreviousManifest
-    foreach ($source in $previous.sources) { $previousSources.Add($source.sourceId, $source) }
-    foreach ($entry in $previous.entries) { $previousEntries.Add(($entry.sourceId + [char]0 + $entry.relativePath), $entry) }
+    $null = ConvertTo-DataSafeValidatedManifest $PreviousManifest
   }
   $manifest = [PSCustomObject][ordered]@{
     schema = 'datasafe.manifest'; formatVersion = 2; createdUtc = [datetime]::UtcNow.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
@@ -248,11 +244,8 @@ function New-DataSafeSourceManifest([object[]]$Jobs, $PreviousManifest = $null, 
           else {
             $info = New-Object IO.FileInfo($extended)
             $length = $info.Length
-            $key = $source.sourceId + [char]0 + $relative
-            $old = $null
-            if ($previousEntries.ContainsKey($key) -and $previousSources[$source.sourceId].path.Equals($source.path, [StringComparison]::OrdinalIgnoreCase)) { $old = $previousEntries[$key] }
-            if ($null -ne $old -and $old.entryType -ceq 'file' -and $old.length -eq $length -and $old.modifiedUtc -ceq $modified) { $hash = $old.sha256 }
-            elseif ($null -eq $HashProvider) { $hash = Get-DataSafeSha256 $path }
+            # A same-size rewrite can preserve the exact last-write time.
+            if ($null -eq $HashProvider) { $hash = Get-DataSafeSha256 $path }
             else { $hash = & $HashProvider $path }
             if ($hash -isnot [string] -or $hash -notmatch '^[a-fA-F0-9]{64}$') { throw 'Hash provider returned an invalid SHA-256.' }
           }
