@@ -186,7 +186,7 @@ function Copy-RestoreFile([string]$SourceFile, [string]$DestinationPath) {
   Copy-DataSafeFile -SourcePath $SourceFile -DestinationPath $DestinationPath
 }
 
-function Get-FileMap([string]$RootPath, [bool]$IsFolder) {
+function Get-FileMap([string]$RootPath, [bool]$IsFolder, [hashtable]$DirectoryPaths) {
   $map = @{}
   Assert-DataSafeNoReparsePath $RootPath
 
@@ -197,7 +197,7 @@ function Get-FileMap([string]$RootPath, [bool]$IsFolder) {
     return $map
   }
 
-  foreach ($file in @(Get-DataSafeFileEntries -RootPath $RootPath -RequireComplete)) {
+  foreach ($file in @(Get-DataSafeFileEntries -RootPath $RootPath -RequireComplete -DirectoryPaths $DirectoryPaths)) {
     $map.Add((Get-DataSafeRelativePath $RootPath $file.FullName), $file)
   }
   return $map
@@ -210,9 +210,10 @@ function Get-RestorePlan(
   [string]$Mode,
   [string]$BaseRoot,
   [string]$SafetyPath,
-  $SnapshotJob
+  $SnapshotJob,
+  [hashtable]$DirectoryPaths
 ) {
-  $sourceMap = Get-FileMap $SourcePath $IsFolder
+  $sourceMap = Get-FileMap $SourcePath $IsFolder $DirectoryPaths
   $newFiles = 0
   $identicalFiles = 0
   $conflictingFiles = 0
@@ -285,8 +286,8 @@ function Assert-SafetyCopyCapacity($Plan) {
   }
 }
 
-function Get-SafetyInventory([string]$SourcePath, [bool]$IsFolder) {
-  $inventory = Get-FileMap $SourcePath $IsFolder
+function Get-SafetyInventory([string]$SourcePath, [bool]$IsFolder, [hashtable]$DirectoryPaths) {
+  $inventory = Get-FileMap $SourcePath $IsFolder $DirectoryPaths
   foreach ($file in $inventory.psbase.Values) {
     $file | Add-Member -NotePropertyName sha256 -NotePropertyValue (Get-DataSafeSha256 $file.FullName)
   }
@@ -313,6 +314,27 @@ function Assert-CopyMatches([string]$DestinationPath, [bool]$IsFolder, [hashtabl
     if ($sourceFile.sha256 -ne $destinationHash) {
       throw "Checksum verification failed at $DestinationPath : $relativePath."
     }
+  }
+}
+
+function Assert-RecoveryTarget([string]$Path, [bool]$IsFolder, [hashtable]$Original, [hashtable]$Expected, [hashtable]$KnownDirectories) {
+  # A partial forward copy can leave either version, but never a third one.
+  $directories = @{}
+  $live = Get-FileMap $Path $IsFolder $directories
+  foreach ($relative in $directories.psbase.Keys) {
+    if (!$KnownDirectories.ContainsKey($relative)) { throw "Unexpected directory at $Path : $relative" }
+  }
+  foreach ($relative in $live.psbase.Keys) {
+    $file = $live[$relative]
+    $hash = Get-DataSafeSha256 $file.FullName
+    $matched = $false
+    foreach ($candidate in @($Original[$relative], $Expected[$relative])) {
+      if ($null -ne $candidate -and $file.Length -eq $candidate.Length -and $hash -eq $candidate.sha256) {
+        $matched = $true
+        break
+      }
+    }
+    if (!$matched) { throw "Unexpected or changed file at $($file.FullName)" }
   }
 }
 
@@ -403,7 +425,9 @@ $restoreJobSegment = Get-SafeBackupSegment "$(Get-DataSafeProperty $snapshotJob 
 $restoreId = "$(Get-Date -Format 'yyyyMMdd-HHmmss')-$([guid]::NewGuid().ToString('N').Substring(0, 8))-$restoreJobSegment"
 $safetyRoot = Join-Path (Join-Path $baseRoot "restore-safety") $restoreId
 $safetyOriginal = Join-Path $safetyRoot "original"
-$plan = Get-RestorePlan -SourcePath $sourcePath -RestoreTarget $restoreTarget -IsFolder $isFolder -Mode $RestoreMode -BaseRoot $baseRoot -SafetyPath $safetyOriginal -SnapshotJob $snapshotJob
+$knownDirectories = @{}
+$original = @{}
+$plan = Get-RestorePlan -SourcePath $sourcePath -RestoreTarget $restoreTarget -IsFolder $isFolder -Mode $RestoreMode -BaseRoot $baseRoot -SafetyPath $safetyOriginal -SnapshotJob $snapshotJob -DirectoryPaths $knownDirectories
 
 if ($Action -eq "plan") {
   Write-RestoreResult $plan
@@ -443,7 +467,7 @@ if ($plan.safetyCopyRequired) {
   Write-DataSafeJson $journalPath $journal
   Update-RestoreJournal $journalPath $journal "copying-safety" "Copying current files to the backup drive before restore."
   try {
-    $original = Get-SafetyInventory $restoreTarget $isFolder
+    $original = Get-SafetyInventory $restoreTarget $isFolder $knownDirectories
     if ($isFolder) {
       Copy-RestoreFolder $restoreTarget $safetyOriginal
     } else {
@@ -474,17 +498,12 @@ try {
   }
 } catch {
   $restoreError = if ($_.Exception -and $_.Exception.Message) { $_.Exception.Message } else { "$_" }
-  if ($RestoreMode -eq "alternate") {
-    Remove-DataSafePath $restoreTarget
-    throw "The restore could not be completed, so DataSafe removed the incomplete alternate restore folder. $restoreError"
-  }
 
   try {
     if ($plan.safetyCopyRequired) {
       Update-RestoreJournal $journalPath $journal "rolling-back" "The restore failed. DataSafe is putting the safety copy back."
-      # A junction may have appeared since the safety copy was taken.
-      $null = Get-FileMap $restoreTarget $isFolder
       Assert-CopyMatches $safetyOriginal $isFolder $original -Exact
+      Assert-RecoveryTarget $restoreTarget $isFolder $original $expected $knownDirectories
       if ($isFolder) {
         Copy-RestoreFolder $safetyOriginal $restoreTarget -Mirror
       } else {
@@ -493,6 +512,7 @@ try {
       Assert-CopyMatches $restoreTarget $isFolder $original -Exact
       Update-RestoreJournal $journalPath $journal "rolled-back" "The restore failed, and the original files were restored from the safety copy."
     } else {
+      Assert-RecoveryTarget $restoreTarget $isFolder $original $expected $knownDirectories
       Remove-DataSafePath $restoreTarget
     }
   } catch {
@@ -509,6 +529,9 @@ try {
     throw $message
   }
 
+  if (!$plan.safetyCopyRequired) {
+    throw "The restore failed. DataSafe removed the incomplete restore at $restoreTarget. $restoreError"
+  }
   throw "The restore failed, but DataSafe put the original files back. $restoreError"
 }
 

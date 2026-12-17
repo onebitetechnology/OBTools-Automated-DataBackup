@@ -17,10 +17,10 @@ function Run-Case($case) {
   $item = "$snap\Documents"
   $current = "$root\current"
   $single = $case -eq 'file'
-  $mode = if ($case -eq 'alternate') { 'alternate' } else { 'original' }
+  $mode = if ($case -in 'alternate','alternateWrite') { 'alternate' } else { 'original' }
   $job = [pscustomobject]@{
     id='docs'; name='Documents'; relativeDestination=@('Documents')
-    path=if ($single) { "$current\a.txt" } else { $current }
+    path=if ($single) { "$current\a.txt" } elseif ($case -eq 'newWrite') { "$root\absent" } else { $current }
     type=if ($single) { 'file' } else { 'folder' }
   }
   $config = [pscustomobject]@{
@@ -50,6 +50,9 @@ function Run-Case($case) {
   $fault = switch ($case) {
     'skip' { 'Copy-Item -LiteralPath "$sourcePath\new" -Destination $restoreTarget' }
     'rollback' { 'throw "after copy"' }
+    { $_ -in 'liveWrite','alternateWrite','newWrite' } { '[IO.File]::WriteAllText("$restoreTarget\notes.txt","mine"); throw "after copy"' }
+    'liveEdit' { '[IO.File]::WriteAllText("$restoreTarget\a.txt","mine"); throw "after copy"' }
+    'liveDirectory' { '$null = [IO.Directory]::CreateDirectory("$restoreTarget\mine"); throw "after copy"' }
     'lost' { 'Remove-Item -LiteralPath $safetyOriginal -Recurse -Force; throw "lost"' }
     'partial' { 'Remove-Item -LiteralPath "$safetyOriginal\extra"; throw "partial"' }
     'corrupt' { '[IO.File]::WriteAllText("$safetyOriginal\a.txt","XXXX"); throw "corrupt"' }
@@ -93,6 +96,16 @@ function Run-Case($case) {
     Check ($failure -match 'missing' -and !(Test-Path "$repo\restore-safety")) "accepted missing files: $failure"
     return
   }
+  if ($case -eq 'liveDirectory') {
+    Check ([IO.Directory]::Exists("$current\mine")) "concurrent directory lost: $failure"
+  }
+  if ($case -in 'liveWrite','liveEdit','alternateWrite','newWrite') {
+    $target = if ($mode -eq 'alternate') { "$root\alternate\current - Restored $name" } else { $job.path }
+    $written = if ($case -eq 'liveEdit') { "$target\a.txt" } else { "$target\notes.txt" }
+    Check ((Test-Path -LiteralPath $written) -and [IO.File]::ReadAllText($written) -eq 'mine') "concurrent write lost: $failure"
+    Check ($failure.Contains($target) -and (Test-Path "$target\new")) "expected untouched target and recovery location: $failure"
+    if ($case -in 'alternateWrite','newWrite') { return }
+  }
   if ($mode -eq 'original') {
     Check (Test-Path "$repo\restore-safety") "no journal: $failure"
     $journal = Read-DataSafeJson (Get-ChildItem "$repo\restore-safety" -Recurse -Filter restore-journal.json).FullName
@@ -130,7 +143,7 @@ function Run-Case($case) {
 }
 
 try {
-  foreach ($scenario in 'equal','linkedSafety','linked','near','file','alternate','missing','empty','skip','rollback','lost','partial','corrupt','badMirror','badBytes') {
+  foreach ($scenario in 'liveDirectory','liveWrite','liveEdit','alternateWrite','newWrite','equal','linkedSafety','linked','near','file','alternate','missing','empty','skip','rollback','lost','partial','corrupt','badMirror','badBytes') {
     Run-Case $scenario
     Write-Output "Passed: $scenario"
   }

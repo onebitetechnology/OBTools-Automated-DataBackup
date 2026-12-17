@@ -67,7 +67,7 @@ function Get-DataSafeFileEntry([string]$Path) {
   }
 }
 
-function Get-DataSafeFileEntries([string]$RootPath, [bool]$IgnoreInaccessible = $false, [switch]$RequireComplete) {
+function Get-DataSafeFileEntries([string]$RootPath, [bool]$IgnoreInaccessible = $false, [switch]$RequireComplete, [hashtable]$DirectoryPaths) {
   $extendedRoot = ConvertTo-DataSafeExtendedPath $RootPath
   if (-not [System.IO.Directory]::Exists($extendedRoot)) {
     if ($RequireComplete) { throw "Cannot enumerate the required folder: $RootPath" }
@@ -103,6 +103,10 @@ function Get-DataSafeFileEntries([string]$RootPath, [bool]$IgnoreInaccessible = 
     foreach ($childDirectory in $directories) {
       $attributes = [System.IO.File]::GetAttributes($childDirectory)
       if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+        if ($null -ne $DirectoryPaths) {
+          $relative = Get-DataSafeRelativePath $RootPath (ConvertFrom-DataSafeExtendedPath $childDirectory)
+          $DirectoryPaths[$relative] = $true
+        }
         $pending.Push($childDirectory)
       } elseif ($RequireComplete) {
         throw "Cannot verify a linked folder: $childDirectory"
