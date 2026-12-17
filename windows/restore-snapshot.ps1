@@ -438,6 +438,7 @@ $journal = [PSCustomObject]@{
 }
 
 if ($plan.safetyCopyRequired) {
+  Assert-DataSafeNoReparsePath $safetyOriginal
   New-Item -ItemType Directory -Force -Path $safetyRoot | Out-Null
   Write-DataSafeJson $journalPath $journal
   Update-RestoreJournal $journalPath $journal "copying-safety" "Copying current files to the backup drive before restore."

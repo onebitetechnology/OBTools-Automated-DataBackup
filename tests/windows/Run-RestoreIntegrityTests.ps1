@@ -69,10 +69,21 @@ function Run-Case($case) {
     $worker = "$root\restore-snapshot.ps1"
     [IO.File]::WriteAllText($worker,$scriptText)
   }
+  if ($case -eq 'linkedSafety') {
+    $null = New-Item -ItemType Directory -Path "$root\sentinel"
+    $null = New-Item -ItemType Junction -Path "$repo\restore-safety" -Target "$root\sentinel"
+  }
   $failure = ''
   try {
     $output = & $worker -ConfigPath "$root\config.json" -StatusPath "$root\status.json" -SnapshotName $name -JobId docs -RestoreMode $mode -TargetPath "$root\alternate"
   } catch { $failure = $_.Exception.Message }
+  if ($case -eq 'linkedSafety') {
+    [IO.Directory]::Delete("$repo\restore-safety")
+    Check (@(Get-ChildItem -LiteralPath "$root\sentinel" -Force).Count -eq 0) 'wrote to linked safety directory'
+    Check ($failure -match 'reparse') "failed to reject safety junction: $failure"
+    Check ([IO.File]::ReadAllText("$current\a.txt") -eq 'BBBB' -and !(Test-Path "$current\new")) 'current data changed'
+    return
+  }
   if ($case -eq 'linked' -and (Test-Path "$current\link")) {
     [IO.Directory]::Delete("$current\link")
   }
@@ -119,7 +130,7 @@ function Run-Case($case) {
 }
 
 try {
-  foreach ($scenario in 'equal','linked','near','file','alternate','missing','empty','skip','rollback','lost','partial','corrupt','badMirror','badBytes') {
+  foreach ($scenario in 'equal','linkedSafety','linked','near','file','alternate','missing','empty','skip','rollback','lost','partial','corrupt','badMirror','badBytes') {
     Run-Case $scenario
     Write-Output "Passed: $scenario"
   }
