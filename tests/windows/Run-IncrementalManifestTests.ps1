@@ -517,6 +517,29 @@ if ([IO.Path]::DirectorySeparatorChar -eq '\') {
       $second = New-DataSafeSourceManifest @((New-TestJob $other)) $first
       Assert-True ((Compare-DataSafeManifests $first $second).ContentChanged.Count -eq 1) 'New root reused an unrelated content hash.'
     }
+    Test-Case 'junction replacing previous subtree fails closed without mistaking near siblings' {
+      $source = New-TestSource; $outside = New-TestSource
+      $folder = Join-Path $source 'Docs'
+      Ensure-DataSafeDirectory $folder
+      Write-TestFile (Join-Path $folder 'keep.txt') 'important'
+      Write-TestFile (Join-Path $source 'a.txt') 'other'
+      $jobs = @((New-TestJob $source))
+      $previous = New-DataSafeSourceManifest $jobs
+      $link = Join-Path $source 'Doc'
+      New-Item -ItemType Junction -Path $link -Target $outside | Out-Null
+      try {
+        $scan = New-DataSafeSourceManifest $jobs $previous
+        Assert-True ($scan.sourceErrors.Count -eq 0 -and $scan.entries.Count -eq 3) 'Unrelated new junction blocked scan.'
+      } finally { [IO.Directory]::Delete($link) }
+      [IO.Directory]::Move($folder, (Join-Path $outside 'saved'))
+      $link = Join-Path $source 'DOCS'
+      New-Item -ItemType Junction -Path $link -Target $outside | Out-Null
+      try {
+        $scan = New-DataSafeSourceManifest $jobs $previous
+        Assert-True ($scan.sourceErrors.Count -eq 1 -and $scan.entries.Count -eq 0) 'Lost subtree reported as ordinary deletion.'
+        Assert-True ($scan.sourceErrors[0].message -match 'DOCS') 'Missing affected path.'
+      } finally { [IO.Directory]::Delete($link) }
+    }
     Test-Case 'reparse children are neither traversed hashed nor emitted and root junction is an error' {
       $source = New-TestSource; $outside = New-TestSource
       Write-TestFile (Join-Path $outside 'outside.txt') 'outside'

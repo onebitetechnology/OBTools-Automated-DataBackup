@@ -194,8 +194,9 @@ function Get-DataSafeManifestDestination($Job) {
 
 function New-DataSafeSourceManifest([object[]]$Jobs, $PreviousManifest = $null, [scriptblock]$HashProvider = $null, [switch]$ApplyWorkerExclusions) {
   if ($null -ne $PreviousManifest) {
-    $null = ConvertTo-DataSafeValidatedManifest $PreviousManifest
+    $PreviousManifest = ConvertTo-DataSafeValidatedManifest $PreviousManifest
   }
+  $previousPaths = $null
   $manifest = [PSCustomObject][ordered]@{
     schema = 'datasafe.manifest'; formatVersion = 2; createdUtc = [datetime]::UtcNow.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
     sources = @(foreach ($job in $Jobs) {
@@ -227,8 +228,27 @@ function New-DataSafeSourceManifest([object[]]$Jobs, $PreviousManifest = $null, 
         [Array]::Sort($children, [StringComparer]::OrdinalIgnoreCase)
         foreach ($extended in $children) {
           $attributes = [IO.File]::GetAttributes($extended)
-          if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
           $path = ConvertFrom-DataSafeExtendedPath $extended
+          if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            # Never open links or cloud placeholders. A previously covered
+            # path is now unreadable, not proof of deletion. Index lazily.
+            if ($null -ne $PreviousManifest) {
+              if ($null -eq $previousPaths) {
+                $previousPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+                foreach ($entry in $PreviousManifest.entries) {
+                  $prior = $entry.relativePath
+                  while ($previousPaths.Add($entry.sourceId + [char]0 + $prior) -and $prior.Contains('/')) {
+                    $prior = $prior.Substring(0, $prior.LastIndexOf('/'))
+                  }
+                }
+              }
+              $skipped = $path.Substring($sourcePrefix.Length).Replace('\', '/')
+              if ($previousPaths.Contains($source.sourceId + [char]0 + $skipped)) {
+                throw "Previously backed-up path is now a reparse point: $path. Make it available locally and retry."
+              }
+            }
+            continue
+          }
           if ($ApplyWorkerExclusions -and ($attributes -band [IO.FileAttributes]::Directory) -ne 0 -and
               (Test-DataSafeScanExcludedDirectory $path $browserExcluded)) { continue }
           if (-not $path.StartsWith($sourcePrefix, [StringComparison]::OrdinalIgnoreCase)) { throw [ArgumentException]'DataSafe manifest entry path escapes its source.' }

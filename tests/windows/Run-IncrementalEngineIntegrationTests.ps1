@@ -138,6 +138,53 @@ try {
     Assert-True ([IO.File]::ReadAllText($pointerPath) -ceq $before) 'Missing source changed pointer.'
     Assert-Status $s
   }
+  foreach ($kind in @('folder','file')) {
+    foreach ($first in @($true,$false)) {
+      Test-Case "overlap blocks nested $kind child-first=$first" {
+        $f=New-Fixture
+        $folder=Join-Path $f.Source Child
+        $file=Join-Path $folder note.txt
+        Write-File $file 'nested'
+        $path=if ($kind -eq 'folder') { $folder } else { $file }
+        $child=[PSCustomObject]@{id='child';name='Notes';type=$kind;path=$path.ToUpperInvariant();enabled=$true}
+        $parent=$f.Config.jobs[0]
+        $f.Config.jobs=if ($first) { @($child,$parent) } else { @($parent,$child) }
+        $s=Invoke-Worker $f 1
+        Assert-True ($s.lastBackupMessage -match 'Documents' -and $s.lastBackupMessage -match 'Notes' -and $s.lastBackupMessage -match 'remove|disable') "Missing actionable overlap message: $($s.lastBackupMessage)"
+        Assert-True (-not (Test-DataSafeDirectory (Join-Path $f.Drive 'DataSafe Backups'))) 'Overlap created repository.'
+      }
+    }
+  }
+  Test-Case 'overlap allows Docs and Docs2 and ignores disabled child' {
+    $f=New-Fixture
+    $docs=Join-Path $f.Root Docs
+    Write-File (Join-Path $docs a.txt) 'a'
+    Write-File (Join-Path ($docs+'2') b.txt) 'b'
+    $f.Config.jobs[0].path=$docs
+    $f.Config.jobs+=@(
+      [PSCustomObject]@{id='other';name='Other';type='folder';path=($docs+'2');enabled=$true}
+      [PSCustomObject]@{id='child';name='Child';type='file';path=(Join-Path $docs a.txt);enabled=$false}
+    )
+    $s=Invoke-Worker $f
+    Assert-True ($s.scanCounts.files -eq 2) 'Sibling or disabled job handled incorrectly.'
+  }
+  Test-Case 'junction replacement preserves previous commit and Latest' {
+    $f=New-Fixture
+    $folder=Join-Path $f.Source Child
+    Write-File (Join-Path $folder note.txt) 'nested'
+    $null=Invoke-Worker $f; $repo=Get-Repository $f
+    $pointer=Join-Path $repo.MetadataRoot current-manifest.json
+    $before=[IO.File]::ReadAllText($pointer)
+    $outside=Join-Path $f.Root outside
+    [IO.Directory]::Move($folder,$outside)
+    New-Item -ItemType Junction -Path $folder -Target $outside | Out-Null
+    try {
+      $s=Invoke-Worker $f 1
+      Assert-True ($s.scanCounts.sourceErrors -eq 1 -and $s.lastBackupMessage -match 'Child') 'Junction not reported as source error.'
+      Assert-True ([IO.File]::ReadAllText($pointer) -ceq $before) 'Junction changed pointer.'
+      Assert-True ([IO.File]::ReadAllText((Join-Path $repo.LatestRoot 'Personal/Documents/Child/note.txt')) -ceq 'nested') 'Junction removed Latest bytes.'
+    } finally { [IO.Directory]::Delete($folder) }
+  }
   Test-Case 'Chromium cache excluded before locked bytes are scanned' {
     $f=New-Fixture; $browser=Join-Path $f.Root 'Google/Chrome/User Data'
     Write-File (Join-Path $browser 'Default/Bookmarks') 'bookmarks'

@@ -399,7 +399,7 @@ function Get-BackupItemTargetPath($Job, [string]$RootPath) {
   return $destination
 }
 
-function Test-BackupJobPlan($Jobs) {
+function Test-BackupJobPlan($Jobs, [switch]$Incremental) {
   $sourceOwners = @{}
   $destinationOwners = @{}
   if (@($Jobs).Count -eq 0) {
@@ -414,9 +414,18 @@ function Test-BackupJobPlan($Jobs) {
     }
 
     $source = Resolve-JobSourcePath $job
+    if ($Incremental) { $source = [IO.Path]::GetFullPath($source) }
     $sourceKey = ($source -replace '\\+$', '').ToLowerInvariant()
     if ($sourceOwners.ContainsKey($sourceKey)) {
       throw "$name points to the same source as $($sourceOwners[$sourceKey]). Remove the duplicate or choose a different path."
+    }
+    if ($Incremental) {
+      foreach ($other in $sourceOwners.Keys) {
+        if ($sourceKey.StartsWith($other + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            $other.StartsWith($sourceKey + '\', [StringComparison]::OrdinalIgnoreCase)) {
+          throw "$name and $($sourceOwners[$other]) overlap. Remove or disable one selection before running an incremental backup."
+        }
+      }
     }
     $sourceOwners[$sourceKey] = $name
 
@@ -545,7 +554,7 @@ function Invoke-IncrementalBackup($Config, $Status) {
     transactionId = $null; recoveryAction = 'none'; warnings = @()
   }.GetEnumerator()) { $Status | Add-Member -NotePropertyName $field.Key -NotePropertyValue $field.Value -Force }
   $jobs = @($Config.jobs | Where-Object { $_.enabled })
-  Test-BackupJobPlan $jobs
+  Test-BackupJobPlan $jobs -Incremental
   $resolvedJobs = @(foreach ($job in $jobs) {
     # The manifest intentionally has no overlay/precedence semantics. Refuse
     # legacy merged sources explicitly; never quietly leave Public data out.
