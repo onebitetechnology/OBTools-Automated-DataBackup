@@ -24,6 +24,7 @@ module.exports = {
     "health-runtime.js",
     "customer-care.js",
     "backup-view.js",
+    "recovery-view.js",
     "index.html",
     "main.js",
     "preload.js",

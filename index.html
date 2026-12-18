@@ -107,7 +107,7 @@
                   <summary>Incremental beta test</summary>
                   <p id="beta-summary" class="hint">Refresh the selected drive before enrollment.</p>
                   <label class="checkbox"><input id="beta-confirm-manual" type="checkbox"><span>Start with manual backups. DataSafe will remove its old Windows tasks for backups, reminders and checks. After a verified backup you can separately enable automatic backups in Settings.</span></label>
-                  <label class="checkbox"><input id="beta-confirm-limitations" type="checkbox"><span>I selected compatible sample sources and understand recovery is browse-only. No automatic retention, migration or full point-in-time restore.</span></label>
+                  <label class="checkbox"><input id="beta-confirm-limitations" type="checkbox"><span>I selected compatible sample sources. I understand recovery saves separate copies. No automatic retention, migration or full point-in-time restore.</span></label>
                   <button id="enroll-incremental" class="secondary" type="button" disabled>Start incremental beta test</button>
                 </details>
                 <div class="storage-analysis-grid">
@@ -524,20 +524,21 @@
                 </div>
               </section>
 
-              <section class="settings-section settings-page" id="restore-section" data-nav-label="Restore" data-nav-copy="Recover files, browser data, or supported email data from a saved snapshot.">
+              <section class="settings-section settings-page" id="restore-section" data-nav-label="Restore" data-nav-copy="Recover personal files from a backup drive or restore a legacy snapshot.">
                 <div class="settings-panel-hero">
                   <h3>Restore</h3>
-                  <div class="settings-section-copy settings-panel-hero-copy">Legacy sets support assisted restore. Incremental beta provides browse-only recovery of ordinary files.</div>
+                  <div class="settings-section-copy settings-panel-hero-copy">Recover personal files from an incremental backup, even from another PC.</div>
                 </div>
                 <div class="settings-panel-body">
+                  <button id="settings-recovery" type="button" class="primary">Restore files</button>
                   <p id="beta-limitations" class="hint"></p>
                   <div id="backup-locations" aria-live="polite"></div>
                   <div id="incremental-tools" hidden>
                     <button type="button" class="secondary" disabled>Verify — unavailable in beta</button>
-                    <button type="button" class="secondary" disabled>Assisted restore — unavailable in beta</button>
                     <button type="button" class="secondary" disabled>Automatic retention — unavailable in beta</button>
                   </div>
                   <div id="legacy-restore-controls">
+                  <h4>Legacy snapshots</h4>
                   <div class="grid two">
                     <label>
                       <span>Snapshot to restore</span>
@@ -622,6 +623,7 @@
       </section>
     </div>
 
+    <dialog id="recovery-dialog" aria-labelledby="recovery-heading"></dialog>
     <dialog id="support-dialog" aria-labelledby="support-title">
       <h2 id="support-title">Need help?</h2>
       <p id="support-details"></p>
@@ -728,6 +730,7 @@
     </div>
 
     <script src="backup-view.js" defer></script>
+    <script src="recovery-view.js" defer></script>
     <script src="app.js" defer></script>
   </body>
 </html>

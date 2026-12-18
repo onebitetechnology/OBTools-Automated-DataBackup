@@ -2130,7 +2130,9 @@ function renderBetaControls() {
     el.enrollIncremental.disabled = busy || !desktop || !view.canEnroll || !el.betaConfirmManual?.checked || !el.betaConfirmLimitations?.checked;
   }
   for (const input of [el.betaConfirmManual, el.betaConfirmLimitations]) if (input) input.disabled = busy || v2 || !desktop;
-  if (el.betaLimitations) el.betaLimitations.textContent = `${!desktop ? "Preview: real incremental enrollment, backup and browsing require the installed Windows app. " : ""}${view.limitations}`;
+  if (el.betaLimitations) el.betaLimitations.textContent = window.onebiteDesktop?.chooseRecoveryDrive
+    ? "Browse ordinary files in Explorer below. Legacy assisted restore, manual Verify and automatic retention are unavailable for incremental backups."
+    : `${!desktop ? "Preview: real incremental enrollment, backup and browsing require the installed Windows app. " : ""}${view.limitations}`;
   if (el.betaLimitations) el.betaLimitations.hidden = !v2;
   const tools = document.getElementById("incremental-tools");
   if (tools) tools.hidden = !v2;
@@ -2140,7 +2142,7 @@ function renderBetaControls() {
   if (v2) {
     el.runBackup.disabled = busy || !desktop || !view.canManualBackup;
     el.installAutomation.disabled = true;
-    el.openRestore.textContent = "Browse backup files";
+    el.openRestore.textContent = window.onebiteDesktop?.chooseRecoveryDrive ? "Restore files" : "Browse backup files";
     el.settingsRetentionSummary.textContent = "Unavailable in incremental beta";
     el.destinationIntegritySummary.textContent = "Verify is unavailable in incremental beta; no manual integrity check is offered.";
     el.destinationIntegritySummary.classList.remove("integrity-success", "integrity-error");
@@ -2428,7 +2430,7 @@ function renderRestoreSection() {
     el.restorePickTarget.disabled = true;
     el.restoreSnapshotSelect.disabled = true;
     el.restoreJobSelect.disabled = true;
-    el.restoreSupportNote.textContent = "Assisted restore is unavailable for incremental beta. Browse Latest Backup or partial Earlier Versions; these are never sent to legacy Restore.";
+    el.restoreSupportNote.textContent = "Legacy snapshot restore is separate from incremental recovery.";
     return;
   }
 
@@ -3606,15 +3608,17 @@ if (el.manageDestination) {
 el.openSettings.addEventListener("click", () => {
   openSettingsDrawer();
 });
-if (el.openRestore) {
-  el.openRestore.addEventListener("click", () => {
-    openSettingsDrawer("restore-section");
-  });
-}
+const recovery = window.onebiteDesktop?.chooseRecoveryDrive
+  ? window.createRecoveryView({document, desktop: window.onebiteDesktop, getHelp: openHealthHelp})
+  : null;
+const settingsRecovery = document.getElementById("settings-recovery");
+settingsRecovery.hidden = !recovery;
+settingsRecovery.addEventListener("click", () => recovery?.open());
+el.openRestore.addEventListener("click", () => recovery ? recovery.open() : openSettingsDrawer("restore-section"));
 el.closeSettings.addEventListener("click", closeSettingsDrawer);
 el.settingsDrawer.querySelector(".settings-backdrop")?.addEventListener("click", closeSettingsDrawer);
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !supportDialog.open && !el.settingsDrawer.hidden) {
+  if (event.key === "Escape" && !supportDialog.open && !document.getElementById("recovery-dialog").open && !el.settingsDrawer.hidden) {
     closeSettingsDrawer();
   }
 });

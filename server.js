@@ -534,7 +534,7 @@ const server = http.createServer(async (request, response) => {
       return;
     }
 
-    if (request.url === "/app.js" || request.url === "/backup-view.js") {
+    if (request.url === "/app.js" || request.url === "/backup-view.js" || request.url === "/recovery-view.js") {
       serveFile(response, path.join(ROOT, request.url.slice(1)), "application/javascript; charset=utf-8");
       return;
     }
