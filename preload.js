@@ -2,8 +2,20 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("onebiteDesktop", {
   getState: () => ipcRenderer.invoke("state:get"),
+  getHealth: () => ipcRenderer.invoke("health:get"),
+  reviewAutomatic: () => ipcRenderer.invoke("health:review"),
+  enableAutomatic: ({reviewId, schedule}) => ipcRenderer.invoke("health:enable", {reviewId, schedule}),
+  disableAutomatic: () => ipcRenderer.invoke("health:disable"),
+  onHealthGuide: callback => {
+    const listener = () => callback();
+    ipcRenderer.on("health:guide", listener);
+    return () => ipcRenderer.removeListener("health:guide", listener);
+  },
   saveConfig: (config) => ipcRenderer.invoke("config:save", config),
   runBackup: (options) => ipcRenderer.invoke("backup:run", options),
+  enrollIncrementalTest: (request) => ipcRenderer.invoke("beta:enroll-incremental", request),
+  refreshBackups: () => ipcRenderer.invoke("backups:refresh"),
+  openBackupLocation: (request) => ipcRenderer.invoke("backups:open-location", request),
   checkCloud: () => ipcRenderer.invoke("cloud:check"),
   openOneDrive: () => ipcRenderer.invoke("cloud:open-onedrive"),
   installAutomation: () => ipcRenderer.invoke("automation:install"),
@@ -11,7 +23,15 @@ contextBridge.exposeInMainWorld("onebiteDesktop", {
   downloadUpdate: () => ipcRenderer.invoke("updates:download"),
   installUpdate: () => ipcRenderer.invoke("updates:install"),
   openReleasesPage: () => ipcRenderer.invoke("updates:open-releases"),
-  openSupportEmail: () => ipcRenderer.invoke("support:open-email"),
+  prepareSupport: () => ipcRenderer.invoke("support:prepare"),
+  openDraft: id => ipcRenderer.invoke("support:draft", id),
+  openContact: id => ipcRenderer.invoke("support:contact", id),
+  cancelSupport: id => ipcRenderer.invoke("support:cancel", id),
+  onSupport: callback => {
+    const listener = () => callback();
+    ipcRenderer.on("support:show", listener);
+    return () => ipcRenderer.removeListener("support:show", listener);
+  },
   openLogsFolder: () => ipcRenderer.invoke("logs:open-folder"),
   onUpdateStatus: (callback) => {
     const listener = (_event, status) => callback(status);
@@ -36,6 +56,17 @@ contextBridge.exposeInMainWorld("onebiteDesktop", {
   inspectPath: (targetPath) => ipcRenderer.invoke("job:inspect-path", targetPath),
   pickDestinationFolder: () => ipcRenderer.invoke("destination:pick-folder"),
   pickBrandingLogo: () => ipcRenderer.invoke("branding:pick-logo"),
+  chooseRecoveryDrive: () => ipcRenderer.invoke("recovery:choose"),
+  listRecovery: payload => ipcRenderer.invoke("recovery:list", payload),
+  reviewRecovery: payload => ipcRenderer.invoke("recovery:review", payload),
+  runRecovery: payload => ipcRenderer.invoke("recovery:run", payload),
+  cancelRecovery: payload => ipcRenderer.invoke("recovery:cancel", payload),
+  openRecoveredFolder: payload => ipcRenderer.invoke("recovery:open", payload),
+  onRecoveryProgress: callback => {
+    const listener = (_event, progress) => callback(progress);
+    ipcRenderer.on("recovery:progress", listener);
+    return () => ipcRenderer.removeListener("recovery:progress", listener);
+  },
   planRestore: (payload) => ipcRenderer.invoke("restore:plan", payload),
   restoreSnapshot: (payload) => ipcRenderer.invoke("restore:run", payload)
 });

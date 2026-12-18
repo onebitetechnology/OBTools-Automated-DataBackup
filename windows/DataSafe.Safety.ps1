@@ -6,6 +6,249 @@ $script:DataSafeCompleteFile = ".datasafe-complete.json"
 $script:DataSafeIntegrityFile = ".datasafe-integrity.jsonl"
 $script:DataSafeVerificationFile = ".datasafe-verification.json"
 
+function ConvertTo-DataSafeExtendedPath([string]$Path) {
+  if ([string]::IsNullOrWhiteSpace($Path)) {
+    return ""
+  }
+
+  if ($Path.StartsWith("\\?\", [System.StringComparison]::Ordinal)) {
+    return $Path
+  }
+
+  $fullPath = [System.IO.Path]::GetFullPath($Path)
+  if ($fullPath.StartsWith("\\", [System.StringComparison]::Ordinal)) {
+    return "\\?\UNC\$($fullPath.Substring(2))"
+  }
+  return "\\?\$fullPath"
+}
+
+function ConvertFrom-DataSafeExtendedPath([string]$Path) {
+  if ($Path.StartsWith("\\?\UNC\", [System.StringComparison]::OrdinalIgnoreCase)) {
+    return "\\$($Path.Substring(8))"
+  }
+  if ($Path.StartsWith("\\?\", [System.StringComparison]::Ordinal)) {
+    return $Path.Substring(4)
+  }
+  return $Path
+}
+
+function Test-DataSafeFile([string]$Path) {
+  if ([string]::IsNullOrWhiteSpace($Path)) {
+    return $false
+  }
+  return [System.IO.File]::Exists((ConvertTo-DataSafeExtendedPath $Path))
+}
+
+function Test-DataSafeDirectory([string]$Path) {
+  if ([string]::IsNullOrWhiteSpace($Path)) {
+    return $false
+  }
+  return [System.IO.Directory]::Exists((ConvertTo-DataSafeExtendedPath $Path))
+}
+
+function Ensure-DataSafeDirectory([string]$Path) {
+  if ([string]::IsNullOrWhiteSpace($Path)) {
+    return
+  }
+  [System.IO.Directory]::CreateDirectory((ConvertTo-DataSafeExtendedPath $Path)) | Out-Null
+}
+
+function Get-DataSafeFileEntry([string]$Path) {
+  $extendedPath = ConvertTo-DataSafeExtendedPath $Path
+  if (-not [System.IO.File]::Exists($extendedPath)) {
+    return $null
+  }
+
+  $file = New-Object System.IO.FileInfo($extendedPath)
+  return [PSCustomObject]@{
+    FullName = ConvertFrom-DataSafeExtendedPath $file.FullName
+    Length = [int64]$file.Length
+    LastWriteTimeUtc = $file.LastWriteTimeUtc
+  }
+}
+
+function Get-DataSafeFileEntries([string]$RootPath, [bool]$IgnoreInaccessible = $false, [switch]$RequireComplete, [hashtable]$DirectoryPaths) {
+  $extendedRoot = ConvertTo-DataSafeExtendedPath $RootPath
+  if (-not [System.IO.Directory]::Exists($extendedRoot)) {
+    if ($RequireComplete) { throw "Cannot enumerate the required folder: $RootPath" }
+    return @()
+  }
+
+  $pending = New-Object "System.Collections.Generic.Stack[string]"
+  $pending.Push($extendedRoot)
+  while ($pending.Count -gt 0) {
+    $directory = $pending.Pop()
+    try {
+      $files = @([System.IO.Directory]::GetFiles($directory))
+      $directories = @([System.IO.Directory]::GetDirectories($directory))
+    } catch {
+      if ($IgnoreInaccessible) {
+        continue
+      }
+      throw
+    }
+
+    foreach ($filePath in $files) {
+      $file = New-Object System.IO.FileInfo($filePath)
+      if ($RequireComplete -and ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw "Cannot verify a linked file: $filePath"
+      }
+      [PSCustomObject]@{
+        FullName = ConvertFrom-DataSafeExtendedPath $file.FullName
+        Length = [int64]$file.Length
+        LastWriteTimeUtc = $file.LastWriteTimeUtc
+      }
+    }
+
+    foreach ($childDirectory in $directories) {
+      $attributes = [System.IO.File]::GetAttributes($childDirectory)
+      if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+        if ($null -ne $DirectoryPaths) {
+          $relative = Get-DataSafeRelativePath $RootPath (ConvertFrom-DataSafeExtendedPath $childDirectory)
+          $DirectoryPaths[$relative] = $true
+        }
+        $pending.Push($childDirectory)
+      } elseif ($RequireComplete) {
+        throw "Cannot verify a linked folder: $childDirectory"
+      }
+    }
+  }
+}
+
+function Copy-DataSafeFile([string]$SourcePath, [string]$DestinationPath) {
+  $extendedSource = ConvertTo-DataSafeExtendedPath $SourcePath
+  if (-not [System.IO.File]::Exists($extendedSource)) {
+    throw "DataSafe could not find the file to copy: $SourcePath"
+  }
+
+  $destinationFullPath = [System.IO.Path]::GetFullPath($DestinationPath)
+  $destinationParent = [System.IO.Path]::GetDirectoryName($destinationFullPath)
+  Ensure-DataSafeDirectory $destinationParent
+  [System.IO.File]::Copy($extendedSource, (ConvertTo-DataSafeExtendedPath $destinationFullPath), $true)
+}
+
+function Remove-DataSafeDirectoryTree([string]$Path) {
+  # Reject the root and its ancestors before any existence/enumeration call can
+  # follow a junction. Child reparses below an ordinary root are unlinked only.
+  Assert-DataSafeNoReparsePath $Path
+  $extendedRoot = ConvertTo-DataSafeExtendedPath $Path
+  if (-not [System.IO.Directory]::Exists($extendedRoot)) {
+    return
+  }
+
+  $pending = New-Object "System.Collections.Generic.Stack[string]"
+  $directories = New-Object "System.Collections.Generic.List[string]"
+  $pending.Push($extendedRoot)
+  while ($pending.Count -gt 0) {
+    $directory = $pending.Pop()
+    $directories.Add($directory)
+
+    foreach ($filePath in @([System.IO.Directory]::GetFiles($directory))) {
+      [System.IO.File]::SetAttributes($filePath, [System.IO.FileAttributes]::Normal)
+      [System.IO.File]::Delete($filePath)
+    }
+
+    foreach ($childDirectory in @([System.IO.Directory]::GetDirectories($directory))) {
+      $attributes = [System.IO.File]::GetAttributes($childDirectory)
+      if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        [System.IO.File]::SetAttributes($childDirectory, [System.IO.FileAttributes]::Normal)
+        [System.IO.Directory]::Delete($childDirectory, $false)
+      } else {
+        $pending.Push($childDirectory)
+      }
+    }
+  }
+
+  foreach ($directory in @($directories | Sort-Object Length -Descending)) {
+    [System.IO.File]::SetAttributes($directory, [System.IO.FileAttributes]::Normal)
+    [System.IO.Directory]::Delete($directory, $false)
+  }
+}
+
+function Remove-DataSafePath([string]$Path) {
+  $extendedPath = ConvertTo-DataSafeExtendedPath $Path
+  if ([System.IO.File]::Exists($extendedPath)) {
+    [System.IO.File]::SetAttributes($extendedPath, [System.IO.FileAttributes]::Normal)
+    [System.IO.File]::Delete($extendedPath)
+    return
+  }
+
+  if ([System.IO.Directory]::Exists($extendedPath)) {
+    Remove-DataSafeDirectoryTree $Path
+  }
+}
+
+function Get-DataSafeBrowserExcludedDirectories([string]$Source) {
+  $normalized = [System.IO.Path]::GetFullPath($Source).TrimEnd('\', '/').ToLowerInvariant()
+  $isChromiumUserData =
+    $normalized -like "*\google\chrome\user data" -or
+    $normalized -like "*\microsoft\edge\user data" -or
+    $normalized -like "*\bravesoftware\brave-browser\user data"
+  if (-not $isChromiumUserData -or -not (Test-DataSafeDirectory $Source)) {
+    return @()
+  }
+
+  $excluded = New-Object System.Collections.Generic.List[string]
+  foreach ($name in @(
+    "Crashpad",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "ShaderCache",
+    "BrowserMetrics",
+    "Component CRX Cache",
+    "component_crx_cache",
+    "OptGuideOnDeviceModel",
+    "optimization_guide_model_store"
+  )) {
+    $candidatePath = Join-Path $Source $name
+    if (Test-DataSafeDirectory $candidatePath) {
+      $excluded.Add($candidatePath)
+    }
+  }
+
+  foreach ($profilePath in @([System.IO.Directory]::GetDirectories((ConvertTo-DataSafeExtendedPath $Source)))) {
+    # Discovery itself must not walk redirected/reparse browser profiles.
+    if (([IO.File]::GetAttributes($profilePath) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+    $profileName = [System.IO.Path]::GetFileName($profilePath)
+    if (
+      $profileName -ne "Default" -and
+      $profileName -notlike "Profile *" -and
+      $profileName -ne "Guest Profile" -and
+      $profileName -ne "System Profile"
+    ) {
+      continue
+    }
+
+    $normalProfilePath = ConvertFrom-DataSafeExtendedPath $profilePath
+    foreach ($relativePath in @(
+      "Cache",
+      "Code Cache",
+      "GPUCache",
+      "DawnCache",
+      "Media Cache",
+      "Blob Storage",
+      "Service Worker\CacheStorage",
+      "Service Worker\ScriptCache"
+    )) {
+      $candidatePath = Join-Path $normalProfilePath $relativePath
+      try { Assert-DataSafeNoReparsePath $candidatePath } catch { continue }
+      if (Test-DataSafeDirectory $candidatePath) {
+        $excluded.Add($candidatePath)
+      }
+    }
+  }
+
+  return @($excluded)
+}
+
+function Test-DataSafeScanExcludedDirectory([string]$Path, [string[]]$BrowserExcludedDirectories) {
+  if ([IO.Path]::GetFileName($Path) -iin @('System Volume Information', '$RECYCLE.BIN')) { return $true }
+  foreach ($excluded in $BrowserExcludedDirectories) {
+    if ($Path.Equals($excluded, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+  }
+  return $false
+}
+
 function Read-DataSafeJson([string]$Path) {
   Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
 }
@@ -16,12 +259,83 @@ function Write-DataSafeJson([string]$Path, $Value) {
   [System.IO.File]::WriteAllText($Path, $json, $utf8NoBom)
 }
 
+# Check every existing ancestor, not just the leaf: a junction in a parent can
+# redirect otherwise well-formed repository paths onto another volume or PC.
+function Assert-DataSafeNoReparsePath([string]$Path) {
+  if ([string]::IsNullOrWhiteSpace($Path)) { throw 'DataSafe requires a filesystem path.' }
+  $current = [System.IO.Path]::GetFullPath((ConvertFrom-DataSafeExtendedPath $Path))
+  $ancestors = New-Object 'System.Collections.Generic.Stack[string]'
+  while (-not [string]::IsNullOrEmpty($current)) {
+    $ancestors.Push($current)
+    $current = [System.IO.Path]::GetDirectoryName($current)
+  }
+  # Build the chain without I/O, then reject a link before querying descendants.
+  while ($ancestors.Count -gt 0) {
+    $current = $ancestors.Pop()
+    try {
+      $attributes = [System.IO.File]::GetAttributes((ConvertTo-DataSafeExtendedPath $current))
+      if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "DataSafe refuses a reparse point in the filesystem path: $current"
+      }
+    } catch [System.IO.FileNotFoundException] {
+      # Missing descendants are allowed, but their existing ancestors are checked.
+    } catch [System.IO.DirectoryNotFoundException] {
+    }
+  }
+}
+
+function Move-DataSafeSameVolume([string]$SourcePath, [string]$DestinationPath) {
+  Assert-DataSafeNoReparsePath $SourcePath
+  Assert-DataSafeNoReparsePath $DestinationPath
+  $source = [System.IO.Path]::GetFullPath((ConvertFrom-DataSafeExtendedPath $SourcePath))
+  $destination = [System.IO.Path]::GetFullPath((ConvertFrom-DataSafeExtendedPath $DestinationPath))
+  if (-not [System.IO.Path]::GetPathRoot($source).Equals([System.IO.Path]::GetPathRoot($destination), [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw 'DataSafe requires a same-volume move; copying across volumes is not allowed.'
+  }
+  if ((Test-DataSafeFile $destination) -or (Test-DataSafeDirectory $destination)) {
+    throw "DataSafe will not overwrite an existing move destination: $destination"
+  }
+  if (Test-DataSafeFile $source) {
+    [System.IO.File]::Move((ConvertTo-DataSafeExtendedPath $source), (ConvertTo-DataSafeExtendedPath $destination))
+  } elseif (Test-DataSafeDirectory $source) {
+    [System.IO.Directory]::Move((ConvertTo-DataSafeExtendedPath $source), (ConvertTo-DataSafeExtendedPath $destination))
+  } else { throw "DataSafe move source is missing: $source" }
+}
+
+function Write-DataSafeAtomicJson([string]$Path, $Value, [switch]$CreateOnly) {
+  Assert-DataSafeNoReparsePath $Path
+  $fullPath = [System.IO.Path]::GetFullPath((ConvertFrom-DataSafeExtendedPath $Path))
+  $parent = [System.IO.Path]::GetDirectoryName($fullPath)
+  Ensure-DataSafeDirectory $parent
+  $temporaryPath = Join-Path $parent ('.datasafe-' + [guid]::NewGuid().ToString('N') + '.tmp')
+  $json = ConvertTo-Json -InputObject $Value -Depth 32
+  $encoding = New-Object System.Text.UTF8Encoding($false, $true)
+  $bytes = $encoding.GetBytes($json)
+  try {
+    $stream = New-Object System.IO.FileStream((ConvertTo-DataSafeExtendedPath $temporaryPath), [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::WriteThrough)
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    # Read back before publishing; never delete the old document as a fallback.
+    $verifiedJson = [System.IO.File]::ReadAllText((ConvertTo-DataSafeExtendedPath $temporaryPath), $encoding)
+    if ($verifiedJson -cne $json) { throw 'DataSafe atomic JSON verification failed.' }
+    $null = ConvertFrom-Json -InputObject $verifiedJson -ErrorAction Stop
+    Assert-DataSafeNoReparsePath $fullPath
+    if (-not $CreateOnly -and (Test-DataSafeFile $fullPath)) {
+      [System.IO.File]::Replace((ConvertTo-DataSafeExtendedPath $temporaryPath), (ConvertTo-DataSafeExtendedPath $fullPath), [System.Management.Automation.Language.NullString]::Value)
+    } else {
+      Move-DataSafeSameVolume $temporaryPath $fullPath
+    }
+  } finally {
+    if (Test-DataSafeFile $temporaryPath) { [System.IO.File]::Delete((ConvertTo-DataSafeExtendedPath $temporaryPath)) }
+  }
+}
+
 function Get-DataSafeSha256([string]$Path) {
-  if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+  $extendedPath = ConvertTo-DataSafeExtendedPath $Path
+  if ([string]::IsNullOrWhiteSpace($extendedPath) -or -not [System.IO.File]::Exists($extendedPath)) {
     throw "DataSafe could not read a file needed for integrity verification: $Path"
   }
 
-  $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+  $stream = [System.IO.File]::Open($extendedPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
   $algorithm = [System.Security.Cryptography.SHA256]::Create()
   try {
     return ([BitConverter]::ToString($algorithm.ComputeHash($stream))).Replace("-", "")
@@ -121,13 +435,22 @@ function Assert-DataSafeAlternateRestoreTarget(
 
 function Acquire-DataSafeOperationLock([string]$LockPath) {
   if (Test-Path -LiteralPath $LockPath) {
-    $existing = Get-Item -LiteralPath $LockPath -ErrorAction SilentlyContinue
-    $ageHours = if ($existing) { ((Get-Date) - $existing.LastWriteTime).TotalHours } else { 0 }
-    if ($ageHours -lt 12) {
+    $staleHandle = $null
+    try {
+      $staleHandle = [System.IO.File]::Open($LockPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    } catch {
       throw "A DataSafe backup or restore is already running. Wait for it to finish before starting another operation."
+    } finally {
+      if ($staleHandle) {
+        $staleHandle.Dispose()
+      }
     }
 
-    Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
+    try {
+      Remove-Item -LiteralPath $LockPath -Force -ErrorAction Stop
+    } catch {
+      throw "A DataSafe backup or restore is already running. Wait for it to finish before starting another operation."
+    }
   }
 
   try {
@@ -196,6 +519,8 @@ function Test-DataSafeStatusHasHistory($Status) {
   if ($null -eq $Status) {
     return $false
   }
+
+  if (Get-DataSafeProperty $Status 'priorBackupHistory' $false) { return $true }
 
   if (-not [string]::IsNullOrWhiteSpace("$(Get-DataSafeProperty $Status 'lastBackupAt' '')")) {
     return $true
@@ -336,17 +661,17 @@ function Get-DataSafeFreeBytes([string]$Path) {
 }
 
 function Get-DataSafePathSize([string]$Path) {
-  if (-not (Test-Path -LiteralPath $Path)) {
+  if (-not (Test-DataSafeFile $Path) -and -not (Test-DataSafeDirectory $Path)) {
     return [int64]0
   }
 
-  $item = Get-Item -LiteralPath $Path
-  if (-not $item.PSIsContainer) {
-    return [int64]$item.Length
+  $file = Get-DataSafeFileEntry $Path
+  if ($null -ne $file) {
+    return [int64]$file.Length
   }
 
   $total = [int64]0
-  Get-ChildItem -LiteralPath $Path -File -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+  Get-DataSafeFileEntries -RootPath $Path -IgnoreInaccessible $true | ForEach-Object {
     $total += [int64]$_.Length
   }
   return $total
@@ -395,7 +720,7 @@ function New-DataSafeIntegrityIndex([string]$SnapshotPath) {
   $totalBytes = [int64]0
 
   try {
-    $files = @(Get-ChildItem -LiteralPath $SnapshotPath -File -Recurse -Force -ErrorAction Stop | Where-Object {
+    $files = @(Get-DataSafeFileEntries $SnapshotPath | Where-Object {
       [System.IO.Path]::GetFullPath($_.FullName) -notin $metadataPaths
     } | Sort-Object FullName)
 
@@ -592,14 +917,17 @@ function Remove-DataSafeIncompleteSnapshots([string]$SnapshotsRoot) {
     ForEach-Object {
       $incompleteSnapshot = $_
       try {
-        Remove-Item -LiteralPath $incompleteSnapshot.FullName -Recurse -Force -ErrorAction Stop
+        Remove-DataSafeDirectoryTree $incompleteSnapshot.FullName
       } catch {
         Write-Warning "DataSafe could not remove incomplete backup folder '$($incompleteSnapshot.FullName)': $($_.Exception.Message)"
       }
     }
 }
 
-function Test-DataSafeIntegrityIndex([string]$SnapshotPath, [string]$RelativePrefix = "") {
+function Test-DataSafeIntegrityIndex(
+  [string]$SnapshotPath, [string]$RelativePrefix = "",
+  [hashtable]$VerifiedEntries, [switch]$AllowEmptyFolder
+) {
   $snapshot = Get-DataSafeCompletedSnapshot $SnapshotPath
   if ($null -eq $snapshot) {
     throw "The selected snapshot is incomplete or its completion record is invalid."
@@ -634,7 +962,7 @@ function Test-DataSafeIntegrityIndex([string]$SnapshotPath, [string]$RelativePre
 
   $checked = 0
   $checkedBytes = [int64]0
-  foreach ($line in [System.IO.File]::ReadLines($indexPath)) {
+  foreach ($line in [System.IO.File]::ReadLines((ConvertTo-DataSafeExtendedPath $indexPath))) {
     if ([string]::IsNullOrWhiteSpace($line)) {
       continue
     }
@@ -668,11 +996,11 @@ function Test-DataSafeIntegrityIndex([string]$SnapshotPath, [string]$RelativePre
       throw "The snapshot integrity index contains an unsafe file path."
     }
 
-    if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+    $file = Get-DataSafeFileEntry $fullPath
+    if ($null -eq $file) {
       throw "A backed up file is missing: $relativePath"
     }
 
-    $file = Get-Item -LiteralPath $fullPath
     if ([int64]$file.Length -ne [int64](Get-DataSafeProperty $entry "length" -1)) {
       throw "A backed up file has changed size: $relativePath"
     }
@@ -682,15 +1010,19 @@ function Test-DataSafeIntegrityIndex([string]$SnapshotPath, [string]$RelativePre
       throw "A backed up file failed its checksum: $relativePath"
     }
 
+    if ($null -ne $VerifiedEntries) {
+      $VerifiedEntries.Add($comparisonPath, $entry)
+    }
     $checked += 1
     $checkedBytes += [int64]$file.Length
   }
 
-  if (-not [string]::IsNullOrWhiteSpace($normalizedPrefix) -and $checked -eq 0) {
+  if (-not [string]::IsNullOrWhiteSpace($normalizedPrefix) -and $checked -eq 0 -and
+      -not ($AllowEmptyFolder -and (Test-DataSafeDirectory (Join-Path $SnapshotPath $normalizedPrefix)))) {
     throw "No integrity records were found for the selected backup item."
   }
 
-  foreach ($file in @(Get-ChildItem -LiteralPath $SnapshotPath -File -Recurse -Force -ErrorAction Stop)) {
+  foreach ($file in @(Get-DataSafeFileEntries $SnapshotPath)) {
     $fullPath = [System.IO.Path]::GetFullPath($file.FullName)
     if ($metadataPaths.Contains($fullPath)) {
       continue

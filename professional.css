@@ -111,6 +111,14 @@ button.danger,
   color: var(--pro-red);
 }
 
+#save-config:disabled {
+  background: #48505a;
+  border-color: #48505a;
+  color: #e0e4e9;
+  opacity: 1;
+  box-shadow: none;
+}
+
 button:disabled {
   opacity: 0.42;
   cursor: not-allowed;
@@ -1346,4 +1354,71 @@ button:disabled {
   .storage-analysis-grid {
     grid-template-columns: 1fr;
   }
+}
+
+#recovery-dialog {
+  width: min(720px, 94vw);
+  max-height: 90vh;
+  padding: 0;
+  color: var(--pro-text);
+  background: var(--pro-surface);
+  border: 1px solid var(--pro-line-strong);
+  border-radius: 14px;
+  box-shadow: var(--pro-shadow);
+  overflow-wrap: anywhere;
+}
+
+#recovery-dialog[open] { display: flex; flex-direction: column; }
+#recovery-dialog::backdrop { background: rgb(3 7 11 / 80%); }
+#recovery-dialog header { padding: 20px 24px 12px; }
+#recovery-dialog h2 { margin: 6px 0 0; font-size: 1.35rem; }
+#recovery-dialog .recover-kicker { color: var(--pro-teal); font-weight: 650; }
+#recovery-dialog section {
+  overflow: auto;
+  padding: 4px 24px 18px;
+  line-height: 1.5;
+  font-size: .94rem;
+}
+
+#recovery-dialog p { margin: 8px 0 14px; color: var(--pro-text-soft); }
+#recovery-dialog .recover-warning { color: var(--pro-amber); }
+#recovery-dialog .recover-route {
+  width: 100%;
+  text-align: left;
+  margin-bottom: 10px;
+  padding: 15px;
+  font-size: 1rem;
+}
+#recovery-dialog .recover-route:hover { border-color: var(--pro-teal); }
+#recovery-dialog button { white-space: normal; }
+#recovery-dialog :is(input, summary):focus-visible {
+  outline: 2px solid var(--pro-teal);
+  outline-offset: 2px;
+}
+
+#recovery-dialog footer,
+#recovery-dialog .recover-row,
+#recovery-dialog .recover-check {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+#recovery-dialog footer {
+  flex-wrap: wrap;
+  padding: 14px 20px;
+  background: var(--pro-surface-raised);
+  border-top: 1px solid var(--pro-line);
+}
+
+#recovery-dialog footer span { margin-left: auto; font-size: .88rem; }
+#recovery-dialog .recover-row { padding: 10px 0; border-top: 1px solid var(--pro-line); }
+#recovery-dialog .recover-row:first-of-type { margin-top: 12px; }
+#recovery-dialog .recover-row > :first-child { flex: 1; min-width: 0; }
+#recovery-dialog .recover-check { cursor: pointer; padding: 6px 0; }
+#recovery-dialog input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  accent-color: var(--pro-teal);
 }

@@ -64,12 +64,18 @@ function findPowerShell() {
   ].filter(Boolean);
 
   return candidates.find((candidate) => {
-    const result = spawnSync(candidate, ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], {
+    const result = spawnSync(candidate, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "$PSVersionTable.PSVersion.ToString()"], {
       encoding: "utf8"
     });
     return result.status === 0;
   }) || null;
 }
+
+test("Windows restores verify snapshot and rollback bytes", { skip: process.platform !== "win32" }, () => {
+  const result = spawnSync(findPowerShell(), ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+    path.join(__dirname, "windows", "Run-RestoreIntegrityTests.ps1")], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
 
 function runPowerShellScript(powerShell, script) {
   const scriptRoot = fs.mkdtempSync(path.join(os.tmpdir(), "datasafe-powershell-script-"));
@@ -77,7 +83,7 @@ function runPowerShellScript(powerShell, script) {
   fs.writeFileSync(scriptPath, script, "utf8");
 
   try {
-    return spawnSync(powerShell, ["-NoProfile", "-File", scriptPath], { encoding: "utf8" });
+    return spawnSync(powerShell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath], { encoding: "utf8" });
   } finally {
     fs.rmSync(scriptRoot, { recursive: true, force: true });
   }
@@ -250,6 +256,7 @@ test("PowerShell restore integrity rejects an added unindexed file", (context) =
   const escapedSnapshotPath = snapshotPath.replace(/'/g, "''");
   const result = spawnSync(powerShell, [
     "-NoProfile",
+    "-ExecutionPolicy", "Bypass",
     "-Command",
     `& { $ErrorActionPreference = 'Stop'; . '${safetyModule}'; function Get-FileHash { throw 'Get-FileHash unavailable' }; Test-DataSafeIntegrityIndex -SnapshotPath '${escapedSnapshotPath}' | Out-Null }`
   ], { encoding: "utf8" });
@@ -337,34 +344,68 @@ if ((Split-Path -Leaf $stagingPath) -ne '.stage-2') { throw "Expected next short
   assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
 });
 
-test("incomplete staging cleanup warns when Windows cannot remove the folder", (context) => {
-  const powerShell = findPowerShell();
-  if (!powerShell) {
-    context.skip("PowerShell is not installed in this test environment.");
-    return;
-  }
+for (const useShortAlias of [false, true]) {
+  test(`incomplete staging cleanup warns when Windows cannot remove the folder${useShortAlias ? " through a genuine 8.3 alias" : ""}`, (context) => {
+    if (useShortAlias && process.platform !== "win32") {
+      context.skip("The 8.3 alias regression requires Windows.");
+      return;
+    }
+    const powerShell = findPowerShell();
+    if (!powerShell) {
+      context.skip("PowerShell is not installed in this test environment.");
+      return;
+    }
 
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "datasafe-staging-cleanup-"));
-  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const safetyModule = powerShellLiteral(path.join(__dirname, "..", "windows", "DataSafe.Safety.ps1"));
-  const snapshotsRoot = powerShellLiteral(path.join(root, "snapshots"));
-  const result = runPowerShellScript(powerShell, `
+    const prefix = useShortAlias ? `datasafe staging alias ${crypto.randomUUID()}-` : "datasafe-staging-cleanup-";
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    let fixtureRoot = root;
+    if (useShortAlias) {
+      const alias = runPowerShellScript(powerShell, `
+$ErrorActionPreference = 'Stop'
+$folder = (New-Object -ComObject Scripting.FileSystemObject).GetFolder('${powerShellLiteral(root)}')
+Write-Output $folder.ShortPath
+`);
+      assert.equal(alias.status, 0, `${alias.stderr}\n${alias.stdout}`);
+      fixtureRoot = alias.stdout.trim();
+      if (fixtureRoot.toLowerCase() === root.toLowerCase()) {
+        context.skip("This volume does not provide a distinct 8.3 spelling for the owned fixture.");
+        return;
+      }
+      assert.equal(fs.realpathSync.native(fixtureRoot), fs.realpathSync.native(root));
+    }
+    const safetyModule = powerShellLiteral(path.join(__dirname, "..", "windows", "DataSafe.Safety.ps1"));
+    const snapshotsRoot = powerShellLiteral(path.join(fixtureRoot, "snapshots"));
+    const result = runPowerShellScript(powerShell, `
 $ErrorActionPreference = 'Stop'
 . '${safetyModule}'
 $snapshotsRoot = '${snapshotsRoot}'
 $stagingPath = Get-DataSafeStagingSnapshotPath -SnapshotsRoot $snapshotsRoot
 New-Item -ItemType Directory -Force -Path $stagingPath | Out-Null
-function Remove-Item {
-  param([Parameter(ValueFromRemainingArguments = $true)]$Remaining)
+# Bind the expected owned folder independently after creation: enumeration
+# expands 8.3 parent aliases, whereas the staging-path helper preserves them.
+$expectedStagingPath = (Get-Item -LiteralPath $stagingPath -Force).FullName
+function Remove-DataSafeDirectoryTree {
+  param([string]$Path)
+  if ($Path -ne $expectedStagingPath) { throw "unexpected cleanup target: $Path" }
   throw 'simulated locked staging folder'
 }
+$wrongTargetRejected = $false
+try { Remove-DataSafeDirectoryTree -Path $snapshotsRoot } catch {
+  if ($_.Exception.Message -notlike 'unexpected cleanup target:*') { throw }
+  $wrongTargetRejected = $true
+}
+if (-not $wrongTargetRejected) { throw 'wrong cleanup target was accepted' }
 $warnings = @(& { Remove-DataSafeIncompleteSnapshots -SnapshotsRoot $snapshotsRoot } 3>&1)
 if ($warnings.Count -eq 0) { throw 'staging cleanup did not report the deletion failure' }
 if ("$warnings" -notmatch 'could not remove incomplete backup folder') { throw "unexpected cleanup warning: $warnings" }
+if ("$warnings" -notmatch 'simulated locked staging folder') { throw "cleanup did not surface the removal error: $warnings" }
+if (-not (Test-Path -LiteralPath $stagingPath)) { throw 'locked staging folder was unexpectedly removed' }
 `);
 
-  assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
-});
+    assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+  });
+}
 
 test("snapshot metadata retains the source identity needed for recovery", (context) => {
   const powerShell = findPowerShell();
@@ -530,6 +571,7 @@ test("catch-up skips a recent completed backup that only has a retention warning
 
   const result = spawnSync(powerShell, [
     "-NoProfile",
+    "-ExecutionPolicy", "Bypass",
     "-File",
     path.join(__dirname, "..", "windows", "check-backup-catchup.ps1"),
     "-ConfigPath",
@@ -560,6 +602,7 @@ test("cloud checks identify local configuration rather than verified provider ba
 
   const result = spawnSync(powerShell, [
     "-NoProfile",
+    "-ExecutionPolicy", "Bypass",
     "-File",
     path.join(__dirname, "..", "windows", "check-cloud-health.ps1"),
     "-ConfigPath",
@@ -572,6 +615,19 @@ test("cloud checks identify local configuration rather than verified provider ba
   const status = JSON.parse(fs.readFileSync(statusPath, "utf8"));
   assert.equal(status.cloud.verificationScope, "local-configuration");
   assert.match(status.cloud.summary, /does not verify cloud uploads, quota, or provider errors/i);
+});
+
+test("scheduled-task registration uses a hidden windowless launcher for every worker", () => {
+  const installer = fs.readFileSync(path.join(__dirname, "..", "windows", "install-scheduled-backup.ps1"), "utf8");
+  assert.match(installer, /DataSafeTaskRunner\.vbs/);
+  assert.match(installer, /New-ScheduledTaskSettingsSet[^\r\n]*-Hidden\b/);
+  const actions = installer.match(/New-ScheduledTaskAction[^\r\n]*/g) || [];
+  assert.equal(actions.length, 5);
+  for (const action of actions) {
+    assert.match(action, /-Execute "wscript\.exe"/);
+    assert.match(action, /\/\/B \/\/NoLogo/);
+    assert.match(action, /\$taskRunnerScript/);
+  }
 });
 
 test("preview server refuses asset traversal outside the assets folder", async (context) => {

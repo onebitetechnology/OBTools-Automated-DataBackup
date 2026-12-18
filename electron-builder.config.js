@@ -3,15 +3,28 @@ const packageJson = require("./package.json");
 const inferredChannel = /-beta/i.test(packageJson.version) ? "beta" : "latest";
 const releaseChannel = process.env.OBTOOLS_RELEASE_CHANNEL || inferredChannel;
 const releaseType = process.env.OBTOOLS_RELEASE_TYPE || (releaseChannel === "beta" ? "prerelease" : "release");
+if (inferredChannel === "beta" && (releaseChannel !== "beta" || releaseType !== "prerelease")) {
+  throw new Error("Beta versions must use the beta channel and prerelease publication.");
+}
 
 module.exports = {
   appId: "ca.onebitetechnology.backupcompanion",
   productName: "DataSafe",
-  generateUpdatesFilesForAllChannels: true,
+  generateUpdatesFilesForAllChannels: releaseChannel !== "beta",
   files: [
     "app.js",
     "assets/**/*",
     "backup-safety.js",
+    "backup-format.js",
+    "backup-catalog.js",
+    "backup-service.js",
+    "recovery-service.js",
+    "backup-health.js",
+    "backup-controller.js",
+    "health-runtime.js",
+    "customer-care.js",
+    "backup-view.js",
+    "recovery-view.js",
     "index.html",
     "main.js",
     "preload.js",

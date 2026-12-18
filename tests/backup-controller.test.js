@@ -1,0 +1,294 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const { createBackupService, sourceFingerprint } = require('../backup-service');
+const { createBackupController } = require('../backup-controller');
+
+const schedule = { frequency: 'daily', time: '10:00' };
+function fixture() {
+  const config = { destination: { id: randomUUID(), volumeUniqueId:'volume', backupFormatVersion:2,
+    manualBetaConfirmedAt:'2026-01-01T00:00:00.000Z' }, reminders:{ enabled:true }, jobs:[{ enabled:true, path:'A' }] };
+  const repo = { computerId:randomUUID(), folderName:'PC', ownedByCurrentComputer:true, state:'committed',
+    capabilities:{ manualBackup:true }, currentTransactionId:'old', currentManifestId:'hash' };
+  const catalog = { destinationId:config.destination.id, currentComputerId:repo.computerId, repositories:[repo],
+    warnings:[], connection:'connected', volumeMatch:true, lastKnown:false, state:'committed' };
+  const f = { config, catalog, repo, state:null, calls:[], alerts:[], verified:true, now:new Date(2026,1,1,9).getTime() };
+  const lastClean = { computerId:repo.computerId, folderName:'PC', operationId:randomUUID(), destinationId:config.destination.id,
+    transactionId:'old', currentManifestId:'hash', volumeUniqueId:'volume', sourceFingerprint:sourceFingerprint(config),
+    verifiedAt:new Date(f.now).toISOString() };
+  f.status = { appBackups:{ [config.destination.id]:{lastClean,lastAttempt:{outcome:'committed',operationId:lastClean.operationId}} } };
+  const ports = {
+    now:()=>new Date(f.now), newId:randomUUID, publish:()=>{}, readConfig:()=>structuredClone(config),
+    readStatus:()=>structuredClone(f.status), writeStatus:s=>{ f.status=s; },
+    getVolumeIdentity:()=>({connected:true,volumeUniqueId:'volume'}),
+    catalogReader:{ refresh:()=>structuredClone(catalog), peek:()=>structuredClone(catalog) },
+    store:{ read:()=>structuredClone(f.state), write:s=>{ f.state=structuredClone(s); } },
+    tasks:{ install:()=>{}, inspect:()=>({verified:f.verified}), remove:()=>{} },
+    notify:h=>f.alerts.push(h),
+    runWorker:r=>{
+      f.calls.push([r,structuredClone(f.state)]);
+      if (f.lost) throw Error('lost');
+      if (!f.code) repo.currentTransactionId=randomUUID();
+      return { ok:!f.code, data:{schema:'datasafe.app-backup-result',formatVersion:1,backupFormatVersion:2,
+        operationId:r.operationId,destinationId:config.destination.id, outcome:f.code?'failed':'committed',
+        failureCode:f.code||null,transactionId:f.code?null:repo.currentTransactionId,committedAt:null,
+        verifiedAt:new Date(f.now).toISOString(),freshScan:!f.code,scanCounts:{sourceErrors:0},warnings:[] } };
+    }
+  };
+  f.ports=ports;
+  f.restart=()=>{
+    ports.service=createBackupService(ports);
+    f.c=createBackupController(ports);
+    ports.authorizeScheduled=f.c.authorizeScheduled;
+  };
+  f.restart();
+  f.due=async()=>{
+    await f.c.enable((await f.c.review()).reviewId,schedule);
+    f.now+=3600000;
+  };
+  return f;
+}
+
+test('Windows 09:20 is due at 15:20Z even when Electron disagrees; a missed run catches up once', async()=>{
+  const f=fixture();
+  f.now=Date.parse('2026-12-18T15:11:37Z');
+  const clock={dueAt:Date.parse('2026-12-18T15:20:00Z'),slotId:null,dueOffset:-360};
+  f.ports.tasks.inspect=({after}={})=>({verified:true,calendar:after>=clock.dueAt ?
+    {dueAt:clock.dueAt+86400000,slotId:null,dueOffset:-360}:clock});
+  await f.c.enable((await f.c.review()).reviewId,{frequency:'daily',time:'09:20',reminders:false});
+  f.now=clock.dueAt-1000;
+  assert.equal((await f.c.tick()).dueAt,'2026-12-18T15:20:00.000Z');
+  assert.equal(f.calls.length,0);
+  clock.slotId='2026-12-18T09:20';
+  f.now+=151000;
+  f.catalog.connection='disconnected';
+  const missed=await f.c.tick();
+  assert.equal(missed.missed,true);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.alerts.length,0);
+  f.catalog.connection='connected';
+  f.restart();
+  assert.equal((await f.c.tick()).missed,false);
+  await f.c.tick();
+  assert.equal(f.calls.length,1);
+  assert.equal(f.state.journal.slotId,'2026-12-18T09:20');
+});
+
+test('queued dispatch rechecks Windows time if the zone changed',async()=>{
+  const f=fixture();
+  await f.due();
+  const later=f.now+3600000;
+  let reads=0;
+  f.ports.tasks.inspect=({after})=>({verified:true,calendar:++reads===1 ?
+    {dueAt:f.now,slotId:'2026-02-01T10:00',dueOffset:0} :
+    {dueAt:after>=later?later+86400000:later,slotId:f.now>=later?'2026-02-01T10:00':null,dueOffset:-60}});
+  await f.c.tick();
+  assert.equal(f.calls.length,0);
+  f.now=later;
+  f.restart();
+  await f.c.tick();
+  assert.equal(f.calls.length,1);
+});
+
+test('inspection rejection replaces cached health, blocks writes and deduplicates until recovery',async()=>{
+  const f=fixture();
+  await f.due();
+  const refresh=f.ports.catalogReader.refresh;
+  f.ports.catalogReader.refresh=async()=>{throw Error('SECRET');};
+  const issue=await f.c.tick();
+  assert.ok(issue.issues.includes('integrity'));
+  assert.equal((await f.ports.service.getState()).catalog.state,'invalid');
+  f.restart();
+  await f.c.tick();
+  assert.equal(f.calls.length,0);
+  assert.equal(f.alerts.length,1);
+  assert.doesNotMatch(JSON.stringify(f.alerts),/SECRET/);
+  f.ports.catalogReader.refresh=refresh;
+  assert.equal((await f.c.tick()).level,'info');
+  assert.equal(f.calls.length,1);
+});
+
+test('incremental reminder consent survives restart independently of paused legacy tasks',async()=>{
+  for(const reminders of [true,false]){
+    const f=fixture();
+    f.config.reminders.enabled=false;
+    await f.c.enable((await f.c.review()).reviewId,{...schedule, reminders});
+    f.restart(); f.catalog.connection='disconnected'; f.now+=7200000;
+    const result=await f.c.tick();
+    assert.equal(f.alerts.length,Number(reminders));
+    assert.equal(result.reminders,reminders);
+    assert.equal(f.config.reminders.enabled,false);
+  }
+});
+
+test('reviewing reminder choices cannot move an already missed due date',async()=>{
+  const f=fixture(); await f.due();
+  f.now+=86400000;
+  const before=await f.c.getHealth();
+  const after=await f.c.enable((await f.c.review()).reviewId,{...schedule,reminders:false});
+  assert.equal(after.dueAt,before.dueAt);
+  assert.equal(after.reminders,false);
+});
+
+test('dashboard progress uses the last verified checker without launching more inspections',async()=>{
+  const f=fixture(); await f.due();
+  const projection=await f.ports.service.getState();
+  let inspections=0;
+  f.ports.tasks.inspect=()=>{ inspections++; return {verified:true}; };
+  projection.activeOperation={operationId:'running'};
+  for(let i=0;i<3;i++) {
+    const health=await f.c.getHealth(projection);
+    assert.ok(!health.issues.includes('setup'));
+  }
+  assert.equal(inspections,0);
+  await f.c.getHealth();
+  assert.equal(inspections,1);
+});
+
+test('manual mode does not inspect tasks, dispatch, save receipts or notify',async()=>{
+  const f=fixture();
+  f.ports.tasks.inspect=()=>assert.fail();
+  f.now+=30*86400000;
+  assert.deepEqual((await f.c.tick()).issues,['manual']);
+  assert.equal(f.calls.length,0); assert.equal(f.alerts.length,0); assert.equal(f.state,null);
+});
+
+test('undelivered alert is retried after restart, then deduplicated',async()=>{
+  for(const failure of [()=>false,()=>{throw Error('toast');}]){
+    const f=fixture(); await f.due(); f.catalog.connection='disconnected';
+    const notify=f.ports.notify; f.ports.notify=failure;
+    await f.c.tick().catch(()=>{});
+    f.ports.notify=notify; f.restart(); await f.c.tick(); await f.c.tick();
+    assert.equal(f.alerts.length,1); assert.equal(f.calls.length,0);
+  }
+});
+
+test('missing pending record after lost worker is corrupt and cannot replay',async()=>{
+  const f=fixture(); await f.due(); f.lost=true; await f.c.tick();
+  delete f.state.journal.pending;
+  const record=f.status.appBackups[f.config.destination.id];
+  record.lastAttempt={operationId:record.lastClean.operationId,outcome:'committed'}; // process lost before status save
+  f.restart(); f.now+=86400000;
+  assert.ok((await f.c.tick()).issues.includes('setup'));
+  assert.equal(f.calls.length,1);
+});
+
+test('consent is single use, expires and requires verified task and unchanged selection',async()=>{
+  for (const change of [f=>f.config.jobs[0].path='B', f=>f.now+=3600000, f=>f.verified=false,
+    f=>f.config.destination.label='other', f=>f.catalog.volumeMatch=false, f=>f.repo.folderName='unknown']) {
+    const f=fixture(), {reviewId}=await f.c.review();
+    change(f);
+    await assert.rejects(f.c.enable(reviewId,schedule));
+    await assert.rejects(f.c.enable(reviewId,schedule));
+    assert.equal(f.state,null);
+  }
+});
+
+test('superseded refresh must not authorize dispatch from a cached catalog',async()=>{
+  const f=fixture(); await f.due();
+  f.ports.catalogReader.refresh=()=>null;
+  await f.c.tick();
+  assert.equal(f.calls.length,0);
+});
+
+test('no dispatch without fresh valid enrollment, task and repository',async()=>{
+  for (const change of [f=>f.state=null,f=>f.state.journal=null,f=>f.config.jobs[0].path='B',
+    f=>f.verified=false,f=>f.repo.capabilities.manualBackup=false,f=>f.catalog.repositories=[],
+    f=>f.repo.currentTransactionId='unknown', f=>f.catalog.volumeMatch=false]) {
+    const f=fixture(); await f.due(); change(f);
+    await f.c.tick();
+    assert.equal(f.calls.length,0);
+  }
+});
+
+test('coalesced wakes commit intent before scheduled-only launch and revoke before removal',async()=>{
+  const f=fixture(); await f.due(); f.now+=86400000*5;
+  await Promise.all([f.c.tick(),f.c.tick()]);
+  f.restart(); await f.c.tick();
+  assert.equal(f.calls.length,1);
+  const [[r,state]]=f.calls;
+  assert.equal(r.scheduledAppRun,true); assert.ok(!r.manualBetaRun && !r.allowNewDestination);
+  assert.equal(state.journal.pending.operationId,r.operationId);
+  assert.equal(r.scheduledIntentHash,require('node:crypto').createHash('sha256').update(JSON.stringify(state)).digest('hex'));
+  assert.equal(state.journal.pending.priorTransactionId,'old');
+  assert.equal(state.journal.slotId,'2026-02-06T10:00');
+  assert.equal((await f.c.getHealth()).lastSuccessAt,new Date(f.now).toISOString());
+  assert.equal(f.alerts.length,0);
+  f.ports.tasks.remove=()=>{throw Error('cannot remove');};
+  await assert.rejects(f.c.disable());
+  f.now+=86400000; await f.c.tick(); assert.equal(f.calls.length,1);
+});
+
+test('failed removal survives a restart without consent and can be explicitly retried',async()=>{
+  const f=fixture(); await f.due();
+  let removes=0;
+  f.ports.tasks.remove=()=>{
+    assert.equal(f.state.enrollment,null);
+    if(++removes===1) throw Error('cannot remove');
+  };
+  await assert.rejects(f.c.disable());
+  f.restart();
+  const health=await f.c.tick();
+  assert.equal(health.enabled,false);
+  assert.equal(health.cleanupNeeded,true);
+  assert.match(health.action,/retry/i);
+  assert.equal(f.calls.length,0);
+  assert.equal(removes,1);
+  await f.c.disable();
+  f.restart();
+  assert.equal((await f.c.getHealth()).cleanupNeeded,false);
+  assert.equal(removes,2);
+});
+
+test('interrupted intent write and changed queued configuration cannot launch',async()=>{
+  for(const fail of [true,false]){
+    const f=fixture(); await f.due();
+    const write=f.ports.store.write;
+    f.ports.store.write=s=>{
+      if(fail) throw Error('disk');
+      write(s); f.config.jobs[0].path='different';
+    };
+    if(fail) await assert.rejects(f.c.tick()); else await f.c.tick();
+    assert.equal(f.calls.length,0);
+  }
+});
+
+test('ambiguous lost worker remains interrupted through restart and later slots',async()=>{
+  const f=fixture(); await f.due(); f.lost=true;
+  await f.c.tick(); f.restart(); f.now+=86400000; await f.c.tick();
+  assert.ok((await f.c.getHealth()).issues.includes('interrupted'));
+  assert.equal(f.calls.length,1);
+});
+
+test('an unrelated older clean record cannot resolve pending intent',async()=>{
+  const f=fixture(); await f.due(); f.lost=true; await f.c.tick();
+  const record=f.status.appBackups[f.config.destination.id];
+  record.lastClean.transactionId=f.repo.currentTransactionId='different';
+  record.lastAttempt={operationId:record.lastClean.operationId,outcome:'committed'};
+  f.restart();
+  assert.ok((await f.c.tick()).issues.includes('interrupted'));
+  assert.ok(f.state.journal.pending);
+});
+
+test('only a new matching verified catalog commit reconciles a lost journal completion',async()=>{
+  const f=fixture(); await f.due();
+  const write=f.ports.store.write;
+  f.ports.store.write=s=>{ if(!s.journal.pending) throw Error('disk'); write(s); };
+  await assert.rejects(f.c.tick()); f.ports.store.write=write; f.restart();
+  f.catalog.state='recovery-required'; await f.c.tick(); assert.ok(f.state.journal.pending);
+  f.catalog.state='committed'; await f.c.tick(); assert.ok(!f.state.journal.pending);
+  assert.equal(f.calls.length,1);
+});
+
+test('access and low-space stay blocked, notified once; transient retries at +15 and +60 only',async()=>{
+  for(const code of ['access','low-space','transient']){
+    const f=fixture(); await f.due(); f.code=code;
+    const start=f.now;
+    for(const minutes of [0,14,15,59,60,120]){
+      f.now=start+minutes*60000; f.restart(); await f.c.tick();
+      assert.equal(f.calls.length,code==='transient'?1+Number(minutes>=15)+Number(minutes>=60):1);
+    }
+    assert.equal(f.alerts.length,1);
+    if(code!=='transient') assert.ok((await f.c.getHealth()).issues.includes(code));
+  }
+});

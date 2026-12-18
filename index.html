@@ -42,8 +42,11 @@
               <h1 id="protection-state">Loading</h1>
             </div>
             <p id="protection-message">Checking backup health.</p>
+            <p id="latest-attempt" hidden></p>
+            <details id="health-details" hidden><summary>Backup details</summary><p id="health-detail-copy"></p></details>
           </div>
           <div class="status-actions">
+            <button id="health-help" class="secondary" type="button">Need help?</button>
             <button id="browse-destination" class="secondary" type="button">Choose location</button>
             <button id="run-backup" class="primary" type="button">Run backup</button>
           </div>
@@ -59,7 +62,7 @@
             <p id="destination-health-summary" class="metric-value">Not selected</p>
           </article>
           <article class="operational-metric">
-            <p class="metric-label">Snapshots kept</p>
+            <p id="snapshot-count-label" class="metric-label">Snapshots kept</p>
             <p id="snapshot-count" class="metric-value">0</p>
           </article>
           <article class="operational-metric">
@@ -98,6 +101,15 @@
                 <p id="destination-picked-summary" class="destination-title">No backup location selected.</p>
                 <p id="destination-final-summary" class="destination-final-summary">Choose a connected drive or folder before the first backup.</p>
                 <button id="manage-destination" class="secondary" type="button">Choose backup location</button>
+                <label><span>Remembered backup sets</span><select id="known-destination-select" aria-label="Remembered backup sets"></select></label>
+                <button id="refresh-backups" class="secondary" type="button">Refresh backup history</button>
+                <details class="beta-enrollment">
+                  <summary>Incremental beta test</summary>
+                  <p id="beta-summary" class="hint">Refresh the selected drive before enrollment.</p>
+                  <label class="checkbox"><input id="beta-confirm-manual" type="checkbox"><span>Start with manual backups. DataSafe will remove its old Windows tasks for backups, reminders and checks. After a verified backup you can separately enable automatic backups in Settings.</span></label>
+                  <label class="checkbox"><input id="beta-confirm-limitations" type="checkbox"><span>I selected compatible sample sources. I understand recovery saves separate copies. No automatic retention, migration or full point-in-time restore.</span></label>
+                  <button id="enroll-incremental" class="secondary" type="button" disabled>Start incremental beta test</button>
+                </details>
                 <div class="storage-analysis-grid">
                   <article class="storage-stat">
                     <p class="metric-label">Space needed</p>
@@ -280,9 +292,10 @@
               </section>
 
               <section class="settings-section settings-page" id="retention-section" data-nav-label="Retention" data-nav-copy="Daily, monthly, and yearly snapshot history rules.">
+                <p id="incremental-retention-note" class="hint" hidden>Automatic retention is unavailable for incremental beta. The disabled values below are saved Legacy choices, not incremental retention rules.</p>
                 <div class="settings-panel-hero">
                   <h3>Retention</h3>
-                  <div class="settings-section-copy settings-panel-hero-copy">Choose how many recent daily, monthly, and yearly snapshots to keep automatically.</div>
+                  <div class="settings-section-copy settings-panel-hero-copy">Legacy automatic retention choices. Incremental beta does not apply these rules.</div>
                 </div>
                 <div class="settings-panel-body">
                   <div class="grid three">
@@ -309,7 +322,25 @@
                   <div class="settings-section-copy settings-panel-hero-copy">Choose when DataSafe should back up this PC and when users should be reminded.</div>
                 </div>
                 <div class="settings-panel-body">
-                  <div class="settings-subsections">
+                  <section id="automatic-settings" class="settings-subsection" hidden>
+                    <h4>Automatic incremental backups</h4>
+                    <p id="automatic-status" role="status"></p>
+                    <p>Save your sources and complete a verified manual backup first. Review below to install a Windows checker for this account. It checks at sign-in and every 15 minutes while signed in. Missed backups catch up when this PC is awake and the correct drive is connected.</p>
+                    <p>Closing the window keeps DataSafe in the tray. Quit exits the app, but Windows can restart checks. If Windows disables the checker, open DataSafe to detect it. Windows may silence notifications.</p>
+                    <div class="grid three">
+                      <label>Frequency<select id="automatic-frequency"><option value="daily">Daily</option><option value="weekly">Weekly</option></select></label>
+                      <label>Weekly day<select id="automatic-day"><option>Monday</option><option>Tuesday</option><option>Wednesday</option><option>Thursday</option><option>Friday</option><option>Saturday</option><option>Sunday</option></select></label>
+                      <label>Local time<input id="automatic-time" type="time" value="18:00" required></label>
+                    </div>
+                    <label class="checkbox"><input id="automatic-reminders" type="checkbox" checked><span>Remind me about missed backups. New urgent failures can still alert me.</span></label>
+                    <div class="settings-inline-actions">
+                      <button id="automatic-review" class="primary" type="button">Review automatic backups</button>
+                      <button id="automatic-off" class="secondary" type="button">Turn off automatic backups</button>
+                      <button id="automatic-help" class="secondary" type="button">Get help</button>
+                    </div>
+                    <p class="hint">These controls work separately from Save settings. Review to confirm any changes.</p>
+                  </section>
+                  <div class="settings-subsections" id="legacy-settings">
                     <section class="settings-subsection">
                       <div class="settings-subsection-title">Schedule</div>
                       <label class="checkbox">
@@ -403,7 +434,7 @@
                       <input id="support-url" type="url" placeholder="https://example.com/contact">
                     </label>
                   </div>
-                  <p class="hint">If a contact page is entered, notifications can send users there. If not, the app falls back to the support email address when possible.</p>
+                  <p class="hint">Use an HTTPS page without query parameters. Missing or invalid contacts use One Bite defaults. Save changes before opening help.</p>
                 </div>
               </section>
 
@@ -473,7 +504,7 @@
                       <div class="maintenance-tool-grid">
                         <div class="maintenance-tool">
                           <button id="report-issue" class="ghost" type="button">Request a feature or report a bug</button>
-                          <p class="hint">Create a support-ready email and open the logs folder so the user can attach diagnostic files.</p>
+                          <p class="hint">Preview a private support email. No logs are attached.</p>
                         </div>
                       </div>
                     </div>
@@ -493,12 +524,21 @@
                 </div>
               </section>
 
-              <section class="settings-section settings-page" id="restore-section" data-nav-label="Restore" data-nav-copy="Recover files, browser data, or supported email data from a saved snapshot.">
+              <section class="settings-section settings-page" id="restore-section" data-nav-label="Restore" data-nav-copy="Recover personal files from a backup drive or restore a legacy snapshot.">
                 <div class="settings-panel-hero">
                   <h3>Restore</h3>
-                  <div class="settings-section-copy settings-panel-hero-copy">Restore files, browser data, or supported email data from a saved snapshot back to the PC.</div>
+                  <div class="settings-section-copy settings-panel-hero-copy">Recover personal files from an incremental backup, even from another PC.</div>
                 </div>
                 <div class="settings-panel-body">
+                  <button id="settings-recovery" type="button" class="primary">Restore files</button>
+                  <p id="beta-limitations" class="hint"></p>
+                  <div id="backup-locations" aria-live="polite"></div>
+                  <div id="incremental-tools" hidden>
+                    <button type="button" class="secondary" disabled>Verify — unavailable in beta</button>
+                    <button type="button" class="secondary" disabled>Automatic retention — unavailable in beta</button>
+                  </div>
+                  <div id="legacy-restore-controls">
+                  <h4>Legacy snapshots</h4>
                   <div class="grid two">
                     <label>
                       <span>Snapshot to restore</span>
@@ -530,6 +570,7 @@
                     <button id="run-restore" class="primary" type="button">Restore selected snapshot</button>
                   </div>
                   <p class="settings-guidance">DataSafe verifies the selected snapshot before restoring. A restore to the original location also creates and verifies a rollback copy of the current files first.</p>
+                  </div>
                 </div>
               </section>
 
@@ -554,7 +595,7 @@
           <div class="settings-footer-copy">Settings save to this machine. Retention, automation, and update preferences apply the next time a backup or cloud check runs.</div>
           <div class="settings-actions">
             <button id="close-settings" class="ghost" type="button">Cancel</button>
-            <button id="save-config" class="primary" type="button">Save changes</button>
+            <button id="save-config" class="primary" type="button" disabled>Save changes</button>
           </div>
         </div>
       </aside>
@@ -582,11 +623,30 @@
       </section>
     </div>
 
+    <dialog id="recovery-dialog" aria-labelledby="recovery-heading"></dialog>
+    <dialog id="support-dialog" aria-labelledby="support-title">
+      <h2 id="support-title">Need help?</h2>
+      <p id="support-details"></p>
+      <button id="support-contact" type="button" class="secondary"></button>
+      <p>Review the email below. You can edit it in your mail app. DataSafe never sends it or attaches logs.</p>
+      <label for="support-preview">Email preview · select and copy if you prefer</label>
+      <textarea id="support-preview" rows="13" readonly></textarea>
+      <p role="status" id="support-feedback"></p>
+      <div class="terms-actions">
+        <button id="support-cancel" type="button" class="secondary" autofocus>Cancel</button>
+        <button id="support-draft" type="button" class="primary">Open editable email</button>
+      </div>
+    </dialog>
+
     <div id="result-modal" class="terms-gate" hidden>
       <div class="terms-backdrop"></div>
       <section class="terms-modal result-modal">
         <h2 id="result-modal-title">Action Result</h2>
         <p id="result-modal-message" class="terms-intro">Details will appear here.</p>
+        <details id="result-modal-details" hidden>
+          <summary>Technical details</summary>
+          <p id="result-modal-diagnostic"></p>
+        </details>
         <div id="result-progress-shell" class="result-progress-shell" hidden>
           <div class="result-progress-track">
             <div id="result-progress-bar" class="result-progress-bar"></div>
@@ -602,6 +662,7 @@
         </div>
         <ul id="result-modal-list" class="recommendations result-list"></ul>
         <div class="terms-actions result-actions">
+          <button id="result-help" class="secondary" type="button">Get help</button>
           <button id="result-modal-secondary" class="secondary" type="button" hidden>Open OneDrive</button>
           <button id="result-modal-close" class="primary" type="button">Close</button>
         </div>
@@ -668,6 +729,8 @@
       </section>
     </div>
 
+    <script src="backup-view.js" defer></script>
+    <script src="recovery-view.js" defer></script>
     <script src="app.js" defer></script>
   </body>
 </html>
