@@ -5,6 +5,9 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'DataSafe.RecoveryCopy.ps1')
 
 function Invoke-GuidedRequest($Request) {
+  if ($Request.action -ceq 'volume') {
+    return @{volumeId=Get-DataSafeRecoveryVolume $Request.driveRoot}
+  }
   if ($Request.action -ceq 'run') {
     if ($Request.allowPartial -isnot [bool]) { throw 'Confirm the selection again.' }
     return Invoke-DataSafeRecoveryPlan $Request.plan $Request.allowPartial

@@ -58,7 +58,7 @@ function harness(t, v2 = true) {
       child.stdout = new EventEmitter();
       child.stderr = new EventEmitter();
       queueMicrotask(()=>{
-        child.stdout.emit('data', Buffer.from('__OB_RESULT__:{"volumeId":"secret","pcs":[]}\n'));
+        child.stdout.emit('data', Buffer.from('__OB_RESULT__:'+JSON.stringify({volumeId:context.volumeId || 'secret',pcs:[]})+'\n'));
         child.emit('close',0);
       });
       return child;
@@ -347,6 +347,24 @@ test('explicit legacy selection retains validated snapshot catalog and restore p
   fs.writeFileSync(path.join(snapshot, '.datasafe-complete.json'), JSON.stringify({ formatVersion: 1, snapshotName, completedAt: '2026-10-19T01:00:00.000Z', manifestFile: '.datasafe-manifest.json', manifestSha256: hash(manifest), integrityIndexFile: '.datasafe-integrity.jsonl', integrityIndexSha256: hash(index) }));
   const state = await h.invoke('state:get'); assert.equal(state.catalog.schema, 'datasafe.app-catalog'); assert.equal(state.catalog.backupFormatVersion, 1); assert.equal(state.catalog.legacySnapshots[0].name, snapshotName);
   await h.invoke('restore:plan', { snapshotName, jobId: 'one' }); assert.equal(h.calls.filter(c => c.script === 'restore-snapshot.ps1').length, 1);
+});
+test('drive picker offers only a freshly matched incremental volume and always waits for selection',async t=>{
+  const h=harness(t);
+  h.config.destination.selectedPath='X:\\';
+  fs.writeFileSync(h.configPath,JSON.stringify(h.config));
+  const sender=vm.runInContext("dialog.showOpenDialog=async(_,options)=>{ globalThis.options=options; return {canceled:true} }; mainWindow={webContents:{isDestroyed:()=>false,mainFrame:{url:require('url').pathToFileURL(path.join(APP_ROOT,'index.html')).href}}}; mainWindow.webContents",h.context);
+  const choose=()=>h.handlers.get('recovery:choose')({sender,senderFrame:sender.mainFrame});
+  h.context.volumeId='volume-A';
+  assert.equal((await choose()).canceled,true);
+  assert.equal(h.context.options.defaultPath,'X:\\');
+  h.context.volumeId='volume-B';
+  assert.equal((await choose()).canceled,true);
+  assert.equal(h.context.options.defaultPath,undefined);
+  fs.unlinkSync(h.configPath);
+  assert.equal((await choose()).canceled,true);
+  assert.equal(h.context.options.defaultPath,undefined);
+  assert.equal(fs.existsSync(h.configPath),false);
+  assert.deepEqual(h.calls.map(c=>c.request),[{action:'volume',driveRoot:'X:\\'},{action:'volume',driveRoot:'X:\\'}]);
 });
 test('active guided operation excludes manual, scheduled and legacy operations',async t=>{
   const h=harness(t);

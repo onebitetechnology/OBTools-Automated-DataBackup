@@ -1959,6 +1959,20 @@ async function identifyRecoveryDirectory(folder) {
   return identity;
 }
 
+// This is a picker hint only. Never resolve a saved path or require setup to recover.
+async function recoveryDriveHint() {
+  try {
+    const config = readJson(dataPaths().configPath);
+    if (getBackupFormat(config) !== 2) return;
+    const {driveLetter,volumeUniqueId,selectedPath} = normalizeBackupDestination(config.destination);
+    if (!volumeUniqueId || typeof driveLetter !== 'string' || !/^[a-z]:?$/i.test(driveLetter)) return;
+    const driveRoot = driveLetter[0].toUpperCase() + ':\\';
+    if (selectedPath && path.win32.parse(selectedPath).root.toUpperCase() !== driveRoot) return;
+    const volume = await recoveryWorker({action:'volume',driveRoot});
+    if (!volume.error && volume.volumeId?.toLowerCase() === volumeUniqueId.toLowerCase()) return driveRoot;
+  } catch { /* No readable matching volume; let the customer choose without a hint. */ }
+}
+
 const recovery = require('./recovery-service').createRecoveryService({
   worker: recoveryWorker,
   queue: action => withMainBackupOperation(()=>isQuitting ? {ok:false,code:'busy'} : action()),
@@ -1969,6 +1983,8 @@ const recovery = require('./recovery-service').createRecoveryService({
   pick: async drive => {
     const options = {properties:['openDirectory'],title:drive ?
       'Select the backup drive itself (for example E:\\)' : 'Choose a local folder for Recovered files'};
+    const hint = drive && await recoveryDriveHint();
+    if (hint) options.defaultPath = hint;
     const selection = await dialog.showOpenDialog(mainWindow,options);
     return selection.canceled ? null : selection.filePaths[0];
   },
