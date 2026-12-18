@@ -349,6 +349,16 @@ if ('CopyBoundary' -match $CasePattern) {
         if ([IO.Directory]::Exists("$repo\actual")) { [IO.Directory]::Delete("$repo\sub") }
       }
     }
+    function Read-OutputIdentity {
+      $requestPath="$($f.Root)\identity.json"
+      [IO.File]::WriteAllText($requestPath,(@{action='identify';folder=$stopped.outputFolder} | ConvertTo-Json))
+      $response=& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File "$WindowsRoot\guided-restore.ps1" -RequestPath $requestPath
+      (ConvertFrom-Json ($response.Substring(14))).identity
+    }
+    Assert-Guided ((Read-OutputIdentity) -ceq $stopped.outputIdentity) 'Missing or incorrect output binding'
+    [IO.Directory]::Move($stopped.outputFolder,$stopped.outputFolder+' moved')
+    $null=[IO.Directory]::CreateDirectory($stopped.outputFolder)
+    Assert-Guided ((Read-OutputIdentity) -cne $stopped.outputIdentity) 'Trusted substituted directory'
     Write-Host 'PASS CopyBoundary'
   } finally { Remove-AppFixture $f }
 }

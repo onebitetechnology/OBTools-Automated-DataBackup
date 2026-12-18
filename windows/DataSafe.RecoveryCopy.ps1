@@ -75,10 +75,16 @@ public sealed class RecoveryTree : IDisposable {
     readonly Dictionary<string,SafeFileHandle> created=new Dictionary<string,SafeFileHandle>(StringComparer.OrdinalIgnoreCase);
     SafeFileHandle root;
     public string Identity {get;private set;}
+    static string DirectoryId(SafeFileHandle h) {
+        Info i=Check(h,true);
+        return ":"+i.volume+"-"+i.indexHi+"-"+i.indexLo+"-"+i.createdHi+"-"+i.createdLo;
+    }
+    public string CreatedIdentity(string leaf) {
+        return Identity+DirectoryId(created["\\"+leaf]);
+    }
     void Pin(SafeFileHandle h) {
         pins.Add(h);
-        Info i=Check(h,true);
-        Identity+=":"+i.volume+"-"+i.indexHi+"-"+i.indexLo+"-"+i.createdHi+"-"+i.createdLo;
+        Identity+=DirectoryId(h);
         root=h;
     }
     public RecoveryTree(string path) {
@@ -363,6 +369,7 @@ function Invoke-DataSafeRecoveryPlan($Plan,[bool]$AllowPartial) {
       throw 'Backup changed. Refresh and review again.'
     }
     $tree.Make($fresh.name)
+    $outputIdentity=$tree.CreatedIdentity($fresh.name)
     try {
       foreach ($item in $fresh.items) {
         if ($tree.Changed -or (Test-DataSafeFile "$meta\operation.lock")) { throw 'Backup changed.' }
@@ -400,5 +407,5 @@ function Invoke-DataSafeRecoveryPlan($Plan,[bool]$AllowPartial) {
     $tree.Dispose()
   }
   $status=if ($failed -and -not $verified) {'failed'} elseif ($failed -or $summary.skipped) {'incomplete'} else {'complete'}
-  [pscustomobject]@{status=$status;verified=$verified;skipped=$summary.skipped;failed=$failed;issues=$issues.ToArray();outputFolder=$summary.outputFolder}
+  [pscustomobject]@{status=$status;verified=$verified;skipped=$summary.skipped;failed=$failed;issues=$issues.ToArray();outputFolder=$summary.outputFolder;outputIdentity=$outputIdentity}
 }

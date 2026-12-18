@@ -14,7 +14,7 @@ async function fixture() {
         case 'discover': return {volumeId:'private',pcs:[{computerId:'private',authorityDigest:'private',state:'ready',name:'PC',issues:[]}]};
         case 'list': return {rows:[{key:'private',source:'Photos',relativePath:'',kind:'directory',available:true}],nextCursor:100};
         case 'plan': return {plan:{review:'private'},summary:{outputFolder,canRun:true,partialHistory:false,skipped:1,fileCount:1,bytes:5,freeBytes:10,issues:['missing']}};
-        case 'run': return {outputFolder,status:'incomplete',verified:1,failed:0,skipped:1,issues:['missing']};
+        case 'run': return {outputFolder,outputIdentity:'identity',status:'incomplete',verified:1,failed:0,skipped:1,issues:['missing']};
       }
     }
   };
@@ -73,6 +73,17 @@ test('authority remains private, scoped and invalidated on drive change',async()
   assert.equal(calls.at(-1).source,'Photos');
   await invoke('choose');
   assert.equal((await invoke('review',selection)).ok,false);
+});
+test('replacement before first identification cannot become the trusted output',async()=>{
+  const {invoke,selection,ports,opens}=await fixture();
+  const {reviewId}=await invoke('review',selection);
+  ports.identify=()=> 'replacement';
+  const result=await invoke('run',{reviewId,allowPartial:true});
+  assert.equal(result.verified,1);
+  assert.equal(result.resultId,null);
+  assert.equal(Object.hasOwn(result,'outputIdentity'),false);
+  assert.equal((await invoke('open',{resultId:null})).ok,false);
+  assert.deepEqual(opens,[]);
 });
 test('only one confirmed copy; only unchanged result directory can open',async()=>{
   const {selection,invoke,calls,opens,ports} = await fixture();

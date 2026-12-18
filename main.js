@@ -1947,16 +1947,10 @@ async function recoveryWorker(request, progress) {
 }
 
 async function identifyRecoveryDirectory(folder) {
-  const root = path.parse(folder).root;
-  let current = root, identity = '';
-  for (const segment of folder.slice(root.length).split(path.sep)) {
-    current = path.join(current,segment);
-    const info = await fs.promises.lstat(current,{bigint:true});
-    if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('Changed folder');
-    identity += ':' + info.dev + ':' + info.ino + ':' + info.birthtimeNs;
-  }
-  if ((await fs.promises.realpath(folder)).toLowerCase() !== folder.toLowerCase()) throw new Error('Changed folder');
-  return identity;
+  // Reopen each component without following links, using the same native
+  // identity representation as the handles held during recovery.
+  const result = await recoveryWorker({action:'identify',folder});
+  return result.error ? null : result.identity;
 }
 
 // This is a picker hint only. Never resolve a saved path or require setup to recover.

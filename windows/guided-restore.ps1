@@ -5,6 +5,13 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'DataSafe.RecoveryCopy.ps1')
 
 function Invoke-GuidedRequest($Request) {
+  if ($Request.action -ceq 'identify') {
+    if ($Request.folder -notmatch '^[A-Za-z]:\\') { throw 'Choose a local folder.' }
+    Assert-DataSafeRecoveryRelative $Request.folder.Substring(3)
+    $tree=[RecoveryTree]::new($Request.folder)
+    try { return @{identity=$tree.Identity} }
+    finally { $tree.Dispose() }
+  }
   if ($Request.action -ceq 'volume') {
     return @{volumeId=Get-DataSafeRecoveryVolume $Request.driveRoot}
   }

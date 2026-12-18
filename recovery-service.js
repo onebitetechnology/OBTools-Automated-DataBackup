@@ -98,7 +98,7 @@ function createRecoveryService(ports) {
           let resultId = null;
           try {
             const identity = await ports.identify(outputFolder);
-            if (identity) {
+            if (typeof identity === 'string' && identity && identity === out.outputIdentity) {
               resultId = randomUUID();
               s.result = {identity,folder:outputFolder,resultId};
             }
