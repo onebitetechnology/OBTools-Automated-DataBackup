@@ -108,6 +108,31 @@ for (const beta of [true,false]) test(`switch from ${beta?'incremental':'legacy'
   assert.equal((await h.invoke('config:save',h.config)).health.lastSuccessAt,at);
 });
 
+test('Browse then Save rebinds a reused legacy ID and remembers both drives across saves', async t => {
+  const h = harness(t, false);
+  const at = new Date().toISOString();
+  fs.writeFileSync(path.join(h.root, 'status.json'), JSON.stringify({lastBackupAt:at,lastBackupResult:'success'}));
+  const browse = async fields => {
+    const config = h.readConfig();
+    Object.assign(config.destination, fields);
+    return h.invoke('config:save', config);
+  };
+  const other = {driveLetter:'Y',selectedPath:'Y:\\',baseFolder:'DataSafe Backup'};
+  const saved = await browse(other);
+  assert.equal(saved.health.lastSuccessAt, null);
+  const otherId = saved.config.destination.id;
+  assert.notEqual(otherId, legacyId);
+  assert.equal((await h.invoke('state:get')).status.lastBackupAt, null);
+  assert.equal((await h.invoke('backup:run')).requiresConfirmation, true);
+  assert.equal((await browse({selectedPath:'y:\\',label:'new name'})).config.destination.id, otherId);
+  const restored = await browse({driveLetter:h.legacy.driveLetter,selectedPath:h.legacy.selectedPath,baseFolder:h.legacy.baseFolder});
+  assert.equal(restored.config.destination.id, legacyId);
+  assert.equal(restored.health.lastSuccessAt, at);
+  assert.equal((await browse(other)).config.destination.id, otherId);
+  assert.equal((await browse({baseFolder:'Other backup'})).health.lastSuccessAt, null);
+  assert.notEqual(h.readConfig().destination.id, otherId);
+});
+
 test('unreadable inspection replaces dashboard and tray evidence until refresh succeeds',async t=>{
   const h=harness(t);
   await h.invoke('state:get');

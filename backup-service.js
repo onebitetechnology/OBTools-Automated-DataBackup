@@ -1,4 +1,5 @@
 const { getBackupFormat, normalizeBackupDestination } = require('./backup-format');
+const winPath = require('node:path').win32;
 const { createHash } = require('node:crypto');
 
 function sourceFingerprint(config) {
@@ -36,6 +37,15 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const sameVolume = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 const automationKeys = ['schedule', 'reminders', 'cloudCheck'];
 const protectedDestinationKeys = ['backupFormatVersion', 'volumeUniqueId', 'manualBetaConfirmedAt'];
+
+// The worker uses the drive letter; dashboard inspection also uses the
+// selected path's root. Both must still refer to the remembered location.
+function legacyLocation(record) {
+  const drive = String(record.driveLetter || '').trim().replace(/:$/, '').toUpperCase();
+  const root = record.selectedPath ? winPath.parse(record.selectedPath.trim()).root : drive + ':\\';
+  const folder = String(record.baseFolder || '').trim() || 'DataSafe Backup';
+  return JSON.stringify([drive, root.toUpperCase(), winPath.normalize(folder).replace(/\\+$/, '').toUpperCase()]);
+}
 
 function createBackupService(ports) {
   let queue = Promise.resolve();
@@ -183,10 +193,25 @@ function createBackupService(ports) {
         if (!Object.hasOwn(result, 'backupFormatVersion')) result.backupFormatVersion = 1;
         return normalizeBackupDestination(result);
       };
-      for (const input of candidate.knownDestinations || []) {
-        if (input?.id) known.set(input.id, sanitize(input));
-      }
       const destination = sanitize(candidate.destination);
+      const previous = known.get(destination.id);
+      if (previous && destination.backupFormatVersion === 1 && legacyLocation(previous) !== legacyLocation(destination)) {
+        // Browse edits the active record in place. Keep its old ID and
+        // history attached to the old location, including on switch-back.
+        const matches = [...known.values()].filter(record =>
+          record.backupFormatVersion !== 2 && legacyLocation(record) === legacyLocation(destination));
+        const remembered = matches.length === 1 ? matches[0] : null;
+        destination.id = remembered?.id || ports.newId();
+        for (const key of ['lastSeenAt', 'lastSnapshotAt', 'lastSnapshotName']) {
+          destination[key] = remembered?.[key] ?? null;
+        }
+      }
+      for (const input of candidate.knownDestinations || []) {
+        if (!input?.id) continue;
+        const saved = known.get(input.id);
+        if (saved && saved.backupFormatVersion !== 2 && legacyLocation(saved) !== legacyLocation(input)) continue;
+        known.set(input.id, sanitize(input));
+      }
       if (!destination.id) destination.id = ports.newId();
       known.set(destination.id, destination);
       const next = { ...clone(candidate), destination, knownDestinations: [...known.values()] };
