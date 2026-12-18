@@ -1,4 +1,6 @@
-const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, shell } = require("electron");
+const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, shell, powerMonitor } = require("electron");
+const { createBackupController } = require("./backup-controller");
+const { automationStore, healthTasks, serializeReader, startHealthRuntime } = require("./health-runtime");
 const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
@@ -1750,6 +1752,7 @@ function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
     writeLauncherLog(`Running ${scriptName} with script path ${scriptPath}`);
     const args = [
       "-NoProfile",
+      "-NonInteractive",
       "-ExecutionPolicy",
       "Bypass",
       "-File",
@@ -1854,6 +1857,10 @@ function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
 
     const tryShell = (index) => {
       if (index >= resolvedShellCandidates.length) {
+        if (scriptName === 'manage-health-task.ps1' || extraScriptArgs.includes('-ScheduledAppRun')) {
+          resolve({ ok: false, code: -1, message: 'Windows PowerShell unavailable.' });
+          return;
+        }
         const cmdCandidates = [
           process.env.ComSpec,
           path.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe")
@@ -2020,7 +2027,8 @@ const backupService = createBackupService({
   writeConfig: async config => writeJson(dataPaths().configPath, config),
   readStatus: async () => readJson(dataPaths().statusPath),
   writeStatus: async status => writeJson(dataPaths().statusPath, status),
-  catalogReader: backupCatalogReader,
+  catalogReader: serializeReader(backupCatalogReader),
+  authorizeScheduled: (...args) => backupController.authorizeScheduled(...args),
   getVolumeIdentity: config => inspectAppCatalog('InspectVolume', config),
   taskControl: async (action, _config, confirmed) => {
     const args = ['-Action', action, '-ScriptRoot', WINDOWS_DIR];
@@ -2029,14 +2037,28 @@ const backupService = createBackupService({
     if (!result.ok || !result.data) throw new Error('Automation state could not be confirmed.');
     return result.data;
   },
-  runWorker: ({ config, operationId, manualBetaRun, allowNewDestination, onProgress }) => withConfigSnapshot(config, configPath => {
+  runWorker: ({ config, operationId, manualBetaRun, allowNewDestination, scheduledAppRun, scheduledIntentHash, onProgress }) => withConfigSnapshot(config, configPath => {
     const args = ['-AppOperationId', operationId];
-    if (manualBetaRun) args.push('-ManualBetaRun');
-    if (allowNewDestination) args.push('-AllowNewDestination');
+    if (scheduledAppRun) {
+      args.push('-ScheduledAppRun', '-ScheduledIntentHash', scheduledIntentHash);
+    } else {
+      if (manualBetaRun) args.push('-ManualBetaRun');
+      if (allowNewDestination) args.push('-AllowNewDestination');
+    }
     return runPowerShell('backup-engine.ps1', args, { configPath, onProgress });
   }),
   openPath: target => shell.openPath(target), publish: publishBackupProgress,
   now: () => new Date(), newId: () => crypto.randomUUID()
+});
+
+const backupController = createBackupController({
+  service: backupService,
+  now: () => new Date(),
+  readConfig: () => readJson(dataPaths().configPath),
+  readStatus: () => readJson(dataPaths().statusPath),
+  store: automationStore(() => dataPaths().userDataDir),
+  tasks: healthTasks(app.isPackaged && process.platform === 'win32', process.execPath, runPowerShell),
+  notify: () => false // No receipt until alert delivery is connected.
 });
 
 function assertLegacyAction() {
@@ -2049,8 +2071,13 @@ function assertLegacyAction() {
 // beta enrollment; otherwise an in-flight legacy installer could recreate
 // tasks after the beta pause had positively confirmed their absence.
 let mainBackupQueue = Promise.resolve();
+let mainBackupBusy = false;
 function withMainBackupOperation(action) {
-  const operation = mainBackupQueue.then(action);
+  const operation = mainBackupQueue.then(async () => {
+    mainBackupBusy = true;
+    try { return await action(); }
+    finally { mainBackupBusy = false; }
+  });
   mainBackupQueue = operation.catch(() => {});
   return operation;
 }
@@ -2372,20 +2399,19 @@ app.on("before-quit", () => {
   isQuitting = true;
 });
 
-app.whenReady().then(() => {
-  writeLauncherLog("App whenReady resolved. Initializing data and window.");
-  ensureDataFiles();
-  createWindow();
-  startStatusWatcher();
-
-  app.on("activate", () => {
-    writeLauncherLog("App activate event fired.");
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+const healthRuntime = startHealthRuntime({
+  app, powerMonitor, argv: process.argv,
+  open() {
+    if (!mainWindow) ensureDataFiles();
+    showMainWindow();
+    startStatusWatcher();
+  },
+  tick(reason) {
+    if (app.isPackaged && process.platform === 'win32') {
+      return withMainBackupOperation(() => !isQuitting && backupController.tick(reason));
     }
-  });
-}).catch((error) => {
-  writeLauncherLog(`App whenReady rejected: ${error.stack || error.message}`);
+  },
+  onError: error => writeLauncherLog(`Health check unavailable: ${error.message}`)
 });
 
 setTimeout(() => {
@@ -2396,7 +2422,7 @@ setTimeout(() => {
 
 process.on("uncaughtException", (error) => {
   writeLauncherLog(`Uncaught exception: ${error.stack || error.message}`);
-  if (app.isReady()) {
+  if (app.isReady() && healthRuntime.interactive) {
     dialog.showErrorBox("DataSafe", error.message);
   }
 });
@@ -2413,7 +2439,8 @@ app.on("window-all-closed", () => {
 });
 
 ipcMain.handle("state:get", async () => {
-  const { config, status } = readReconciledState({ writeChanges: true });
+  // Reopening mid-backup must neither wait for the worker nor rewrite its inputs.
+  const { config, status } = readReconciledState({ writeChanges: !mainBackupBusy });
   configureAutoUpdates(config);
   lastExternalStatusSignature = statusSignature(status);
   updateTrayStatus({ notify: true });
@@ -2787,7 +2814,7 @@ ipcMain.handle("backup:run", (_event, options = {}) => withMainBackupOperation(a
   };
 }));
 
-ipcMain.handle("cloud:check", async () => {
+ipcMain.handle("cloud:check", () => withMainBackupOperation(async () => {
   writeLauncherLog("IPC cloud:check received.");
   writeRuntimeLog("Cloud sync check requested.");
   const result = await runPowerShell("check-cloud-health.ps1");
@@ -2809,7 +2836,7 @@ ipcMain.handle("cloud:check", async () => {
     status,
     meta: appMeta()
   };
-});
+}));
 
 ipcMain.handle("automation:install", () => withMainBackupOperation(async () => {
   assertLegacyAction();
