@@ -161,6 +161,10 @@ function Test-GuidedCopy {
     [IO.File]::Delete("$($f.Source)\b.txt")
     [IO.File]::WriteAllText("$($f.Source)\a.txt",'latest')
     $null=Add-GuidedCommit $f $r $first
+    Remove-DataSafeDirectoryTree $f.Source
+    [IO.File]::Delete($f.ConfigPath)
+    $drive=@{Root=$f.Destination}
+    $original=Get-AppFixtureInventory $drive
     $idx=Get-DataSafeRecoveryIndex $f.Destination
     $entries=$idx.pcs[0].entries
     $latest=@($entries | Where-Object group -eq latest)
@@ -210,6 +214,32 @@ function Get-DataSafeRecoverySyncRoots {}
     $planned=Request $req
     $result=Request @{action='run';plan=$planned.plan;allowPartial=$false}
     Assert-Guided ($result.verified -eq 4 -and [IO.File]::ReadAllText("$($result.outputFolder)\Docs\a.txt") -ceq 'latest') 'Worker run'
+    $req.all=$true; $req.keys=@()
+    $planned=Request $req
+    $allResult=Request @{action='run';plan=$planned.plan;allowPartial=$false}
+    $docs="$($allResult.outputFolder)\Docs"
+    Assert-Guided ($allResult.status -eq 'complete' -and $allResult.verified -eq 4 -and
+      [IO.Directory]::GetFiles($allResult.outputFolder,'*','AllDirectories').Count -eq 4 -and
+      [IO.Directory]::Exists("$docs\empty")) 'Worker all-latest set'
+    $expected=@{'a.txt'='latest';'c.txt'='original-c';'d.txt'='original-d';'sub\a.txt'='nested'}
+    foreach ($name in $expected.Keys) {
+      Assert-Guided ([IO.File]::ReadAllText("$docs\$name") -ceq $expected[$name]) "Wrong latest: $name"
+    }
+    $req.action='list'; $req.group='history'; $req.source='Docs'; $req.all=$false
+    $history=Request $req
+    $local=[datetimeoffset]::Parse($first.createdUtc).ToLocalTime().ToString('yyyy-MM-dd HH-mm-ss "UTC"zzz',[Globalization.CultureInfo]::InvariantCulture).Replace(':','')
+    $req.action='plan'
+    foreach ($case in @(@{name='a.txt';version='replaced';value='original-a'},@{name='b.txt';version='deleted';value='original-b'})) {
+      $row=@($history.rows | Where-Object relativePath -eq $case.name)
+      Assert-Guided ($row.Count -eq 1 -and $row[0].version -eq $case.version -and $row[0].localLabel -ceq $local) 'Wrong worker history label'
+      $req.keys=@($row[0].key)
+      $planned=Request $req
+      $saved=Request @{action='run';plan=$planned.plan;allowPartial=$false}
+      Assert-Guided ($saved.status -eq 'complete' -and $saved.verified -eq 1 -and
+        [IO.File]::ReadAllText("$($saved.outputFolder)\Docs\$($case.name)") -ceq $case.value) 'Wrong worker history bytes'
+    }
+    Assert-Guided ((Get-AppFixtureInventory $drive) -ceq $original -and -not [IO.File]::Exists($f.ConfigPath) -and
+      -not [IO.Directory]::Exists($f.Source) -and [IO.File]::ReadAllText("$out\Recovered files\a.txt") -ceq 'existing') 'Worker changed backup, original location or existing files'
     $before=Get-AppFixtureInventory $f
     $review=New-DataSafeRecoveryPlan $idx $selection $out
     Assert-Guided ((Get-AppFixtureInventory $f) -ceq $before -and $review.summary.fileCount -eq 4 -and $review.summary.bytes -eq 32) 'Preview wrote or included history'

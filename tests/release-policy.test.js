@@ -92,6 +92,21 @@ test('workflow has read-only verification and separate approved exact-artifact p
 function workflow() {
   return yaml.load(fs.readFileSync(path.join(root, '.github/workflows/build-windows-installer.yml'), 'utf8'));
 }
+
+test('both Windows shells gate guided recovery before build and from packaged resources before sealing', () => {
+  const { steps } = workflow().jobs['verify-build'];
+  const build = steps.findIndex(step => step.run?.includes('npm run dist:win'));
+  const seal = steps.findIndex(step => step.name === 'Seal exact beta artifact');
+  for (const shell of ['powershell.exe', 'pwsh']) {
+    const source = steps.slice(0, build).find(step => step.run?.includes('& ' + shell + ' '));
+    assert.ok(source?.run.includes("'Run-GuidedRestoreTests'"), shell + ' source suite missing');
+    const smoke = steps.slice(build + 1, seal).flatMap(step => step.run?.split(/\r?\n/) || []);
+    const i = smoke.findIndex(line => line.startsWith('& ' + shell + ' ') &&
+      line.endsWith('-File tests/windows/Run-GuidedRestoreTests.ps1 -WindowsRoot dist/win-unpacked/resources/windows'));
+    assert.ok(i >= 0, shell + ' packaged suite missing');
+    assert.match(smoke[i + 1], /\$LASTEXITCODE -ne 0.*throw/);
+  }
+});
 test('publish selection rejects wrong workflow, SHA, failed jobs, and unavailable artifacts', async () => {
   const script = workflow().jobs['publish-qualified'].steps[0].with.script;
   const sourceSha = 'a'.repeat(40);
@@ -263,7 +278,23 @@ test('package checker uses real Electron ASAR resolution and rejects omitted or 
       const audit = JSON.parse(result.stdout);
       assert.equal(audit.moduleResolution, 'packaged-electron-asar');
       assert.ok(audit.hashes.some(file => file.path === 'windows/DataSafe.AppIntegration.ps1'));
+      for (const asset of ['recovery-service.js', 'recovery-view.js', 'windows/guided-restore.ps1',
+        'windows/DataSafe.RecoveryCopy.ps1', 'windows/DataSafe.RecoveryIndex.ps1']) {
+        assert.ok(audit.hashes.some(file => file.path === asset), asset);
+      }
     }
+    const worker = 'windows/guided-restore.ps1';
+    fs.unlinkSync(path.join(resources, worker));
+    fs.unlinkSync(path.join(source, worker));
+    const absent = run('pwsh');
+    assert.notEqual(absent.status, 0, 'Audit accepted missing guided worker in both trees');
+    assert.match(absent.stderr, /guided-restore\.ps1/);
+    fs.copyFileSync(path.join(root, worker), path.join(source, worker));
+    fs.writeFileSync(path.join(resources, worker), 'stale worker');
+    const outdated = run('pwsh');
+    assert.notEqual(outdated.status, 0);
+    assert.match(outdated.stderr, /Source\/resource mismatch/);
+    fs.copyFileSync(path.join(root, worker), path.join(resources, worker));
     const helper = path.join(resources, 'windows/DataSafe.ScheduledTasks.ps1');
     fs.unlinkSync(helper);
     const omitted = run('powershell.exe');

@@ -38,7 +38,7 @@ jobs:
       - name: Windows PowerShell integration gates
         shell: pwsh
         run: |
-          $suites = @('Run-AppFormatPolicyTests', 'Run-BackupCatalogTests', 'Run-BetaAutomationTests', 'Run-AppIntegrationTests', 'Run-IncrementalEngineIntegrationTests', 'Run-IncrementalRecoveryRegressionTests', 'Run-IncrementalFinalRegressionTests')
+          $suites = @('Run-AppFormatPolicyTests', 'Run-BackupCatalogTests', 'Run-BetaAutomationTests', 'Run-AppIntegrationTests', 'Run-IncrementalEngineIntegrationTests', 'Run-IncrementalRecoveryRegressionTests', 'Run-IncrementalFinalRegressionTests', 'Run-GuidedRestoreTests')
           foreach ($suite in $suites) {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tests/windows/$suite.ps1"
             if ($LASTEXITCODE -ne 0) { throw "$suite failed under Windows PowerShell" }
@@ -46,7 +46,7 @@ jobs:
       - name: PowerShell 7 integration gates
         shell: pwsh
         run: |
-          $suites = @('Run-AppFormatPolicyTests', 'Run-BackupCatalogTests', 'Run-BetaAutomationTests', 'Run-AppIntegrationTests', 'Run-IncrementalEngineIntegrationTests', 'Run-IncrementalRecoveryRegressionTests', 'Run-IncrementalFinalRegressionTests')
+          $suites = @('Run-AppFormatPolicyTests', 'Run-BackupCatalogTests', 'Run-BetaAutomationTests', 'Run-AppIntegrationTests', 'Run-IncrementalEngineIntegrationTests', 'Run-IncrementalRecoveryRegressionTests', 'Run-IncrementalFinalRegressionTests', 'Run-GuidedRestoreTests')
           foreach ($suite in $suites) {
             & pwsh -NoProfile -File "tests/windows/$suite.ps1"
             if ($LASTEXITCODE -ne 0) { throw "$suite failed under PowerShell 7" }
@@ -70,6 +70,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Packaged Windows PowerShell smoke failed' }
           & pwsh -NoProfile -File tests/windows/Run-AppIntegrationTests.ps1 -WorkerRoot dist/win-unpacked/resources/windows
           if ($LASTEXITCODE -ne 0) { throw 'Packaged PowerShell 7 smoke failed' }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/windows/Run-GuidedRestoreTests.ps1 -WindowsRoot dist/win-unpacked/resources/windows
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged Windows PowerShell guided recovery failed' }
+          & pwsh -NoProfile -File tests/windows/Run-GuidedRestoreTests.ps1 -WindowsRoot dist/win-unpacked/resources/windows
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged PowerShell 7 guided recovery failed' }
       - name: Seal exact beta artifact
         shell: pwsh
         run: |
