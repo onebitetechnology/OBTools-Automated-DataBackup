@@ -2061,6 +2061,20 @@ async function appStateWithBackup(projection) {
   return { config, status, meta: appMeta(), driveInsights: buildDriveInsights(config, inspectedDestinations), ...projection };
 }
 
+function watchDriveChanges(window) {
+  if (process.platform !== "win32") return;
+  let pending;
+  // WM_DEVICECHANGE: arrival, completed removal, or device tree change.
+  // Coalesce bursts and wait for any active backup to release its catalog.
+  window.hookWindowMessage(0x0219, param => {
+    if (![0x8000, 0x8004, 0x0007].includes(param.readUInt32LE(0))) return;
+    clearTimeout(pending);
+    pending = setTimeout(() => mainBackupQueue.then(() => {
+      if (!window.isDestroyed()) window.webContents.send("status:changed", { driveChanged: true });
+    }), 800);
+  });
+}
+
 function createWindow() {
   writeLauncherLog("Creating main window.");
   const window = new BrowserWindow({
@@ -2077,6 +2091,7 @@ function createWindow() {
     }
   });
   mainWindow = window;
+  watchDriveChanges(window);
 
   const indexPath = path.join(APP_ROOT, "index.html");
   writeLauncherLog(`Window preload path: ${path.join(APP_ROOT, "preload.js")}`);

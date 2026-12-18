@@ -95,6 +95,27 @@ test('actual v2 worker adapter correlates arguments and withholds complete on bu
   const worker = h.calls.find(c => c.script === 'backup-engine.ps1'); assert.ok(worker.args.includes('-ManualBetaRun')); assert.ok(worker.args.includes('-AppOperationId')); assert.notEqual(worker.supplied, h.configPath); assert.equal(fs.existsSync(worker.supplied), false);
   assert.equal(h.events.some(e => e.channel === 'backup:progress' && e.payload.phase === 'complete'), false);
 });
+test('Windows drive changes invalidate cached backup state once per burst, never start a backup', async t => {
+  const h = harness(t);
+  await h.invoke('state:get');
+  const hooks = new Map(), timers = new Set();
+  h.context.driveWindow = { hookWindowMessage: (id, fn) => hooks.set(id, fn), isDestroyed: () => false,
+    webContents: { send: (channel, payload) => h.events.push({channel, payload}) } };
+  h.context.setTimeout = fn => { timers.add(fn); return fn; };
+  h.context.clearTimeout = fn => timers.delete(fn);
+  vm.runInContext('watchDriveChanges(driveWindow)', h.context);
+  const change = code => { const param = Buffer.alloc(8); param.writeUInt32LE(code); hooks.get(0x219)(param); };
+  change(0x8001);
+  assert.equal(timers.size, 0);
+  for (const code of [0x8004, 0x8000]) {
+    change(code); change(7);
+    assert.equal(timers.size, 1);
+    const [fn] = timers; timers.clear(); await fn();
+    assert.equal(h.events.at(-1).channel, 'status:changed');
+    assert.equal(h.events.at(-1).payload.driveChanged, true);
+  }
+  assert.ok(!h.calls.some(c => c.script === 'backup-engine.ps1'));
+});
 test('selecting an update channel never offers a lower version', async t => {
   const h = harness(t);
   const updater = Object.assign(new EventEmitter(), { allowDowngrade: false });

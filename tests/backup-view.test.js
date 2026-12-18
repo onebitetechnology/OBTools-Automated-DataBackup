@@ -247,6 +247,26 @@ test('a current same-destination refresh and matching progress still apply after
   assert.equal(h.run('state.backupProgress.phase'), 'scanning');
   assert.equal(h.run('getBackupProgressView().indeterminate'), true);
 });
+test('drive changes disable backup on removal and only re-enable for the matched volume', async () => {
+  const h = renderer(); await settle();
+  const fresh = fixture();
+  h.api.refreshBackups = async () => structuredClone(fresh);
+  const change = async () => { h.subscriptions.status({ driveChanged: true }); await settle(); };
+  fresh.catalog.connection = 'disconnected';
+  await change();
+  assert.match(h.node('protection-state').textContent, /disconnected/i);
+  assert.match(h.node('protection-message').textContent, /reconnect/i);
+  assert.equal(h.node('run-backup').disabled, true);
+  fresh.catalog.connection = 'connected'; fresh.catalog.volumeMatch = false;
+  await change();
+  assert.equal(h.node('run-backup').disabled, true);
+  fresh.catalog.volumeMatch = true;
+  await change();
+  assert.equal(h.node('run-backup').disabled, false);
+  h.api.refreshBackups = async () => { throw new Error('drive gone'); };
+  await change();
+  assert.equal(h.node('run-backup').disabled, true);
+});
 test('untagged stale status notifications do not import v2 success into a selected Legacy set', async () => {
   const f = fixture(); f.config.destination.backupFormatVersion = 1; f.catalog.backupFormatVersion = 1; f.catalog.volumeMatch = null; f.catalog.repositories = [];
   const h = renderer(f); await settle();

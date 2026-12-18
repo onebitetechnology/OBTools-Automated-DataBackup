@@ -90,7 +90,9 @@
     if (!connected) {
       title = current?.connection === "disconnected" || current?.lastKnown ? "Backup drive disconnected" : "Backup catalog needs attention";
       tone = "warning";
-      message = current?.lastKnown ? "Last-known history only. Reconnect the selected drive and refresh before browsing or backing up." : "Refresh the selected drive. No connected, volume-matched catalog is confirmed.";
+      message = current?.lastKnown || current?.connection === "disconnected"
+        ? "Reconnect your backup drive. DataSafe will check it automatically." + (current?.lastKnown ? " Showing last-known history only." : "")
+        : "Check that the correct backup drive is connected, then select Refresh backup history.";
     } else if (["invalid", "recovery-required"].includes(current.state) && attempt?.outcome !== "committed-with-warning") {
       title = "Backup interrupted"; tone = "warning";
       message = own?.state === "recovery-required" && own.capabilities?.manualBackup

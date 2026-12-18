@@ -1902,7 +1902,16 @@ async function refreshBackupCatalog({ force = true } = {}) {
   if (!window.onebiteDesktop?.refreshBackups) return;
   const selection = JSON.stringify(state.config?.destination);
   const requestId = ++state.catalogRequest;
-  const payload = await (force ? window.onebiteDesktop.refreshBackups() : window.onebiteDesktop.getState());
+  let payload;
+  try {
+    payload = await (force ? window.onebiteDesktop.refreshBackups() : window.onebiteDesktop.getState());
+  } catch (error) {
+    if (force && requestId === state.catalogRequest && selection === JSON.stringify(state.config?.destination) && isIncremental() && !state.activeOperation) {
+      clearBackupSelection();
+      renderStatus();
+    }
+    throw error;
+  }
   if (requestId !== state.catalogRequest || JSON.stringify(state.config?.destination) !== selection) {
     if (state.catalog?.destinationId !== state.config?.destination?.id) clearBackupSelection();
     return;
@@ -2611,7 +2620,9 @@ async function load() {
   if (window.onebiteDesktop?.onStatusChanged) {
     // Legacy status notifications have no destination identity. Treat them as
     // invalidations, not authoritative state for whichever set is now selected.
-    window.onebiteDesktop.onStatusChanged(() => refreshBackupCatalog({ force: false }).catch(() => {}));
+    window.onebiteDesktop.onStatusChanged(event => refreshBackupCatalog({
+      force: event?.driveChanged === true && isIncremental()
+    }).catch(() => {}));
   }
   renderConfig();
   renderStatus();
