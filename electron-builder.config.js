@@ -19,6 +19,7 @@ module.exports = {
     "backup-catalog.js",
     "backup-service.js",
     "backup-health.js",
+    "backup-controller.js",
     "backup-view.js",
     "index.html",
     "main.js",

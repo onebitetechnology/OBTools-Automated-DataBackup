@@ -5,6 +5,7 @@ param(
   [string]$StatusPath,
   [switch]$AllowNewDestination,
   [switch]$ManualBetaRun,
+  [switch]$ScheduledAppRun,
   [string]$AppOperationId
 )
 
@@ -23,9 +24,9 @@ function Read-Json([string]$Path) {
   # PowerShell 7.5+ otherwise converts ISO JSON strings to DateTime before
   # enrollment validation, unlike Windows PowerShell and JSON in Node.
   if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
-    return Get-Content -Raw -Path $Path | ConvertFrom-Json -DateKind String
+    return Get-Content -Raw -LiteralPath $Path -Encoding UTF8 | ConvertFrom-Json -DateKind String
   }
-  Get-Content -Raw -Path $Path | ConvertFrom-Json
+  Get-Content -Raw -LiteralPath $Path -Encoding UTF8 | ConvertFrom-Json
 }
 
 function Write-Json([string]$Path, $Value) {
@@ -570,20 +571,25 @@ function Invoke-IncrementalBackup($Config, $Status) {
   if ($script:explicitAppV2) {
     # Re-resolve and bind immediately before the first identity/repository
     # metadata write; do not trust an earlier app or worker check.
-    Assert-DataSafeAppDestination -Config $Config -ActualVolumeUniqueId (Get-DataSafeAppVolumeUniqueId $driveRoot) -ManualBetaRun ([bool]$ManualBetaRun)
+    Assert-DataSafeAppDestination $Config (Get-DataSafeAppVolumeUniqueId $driveRoot) ([bool]$ManualBetaRun) ([bool]$ScheduledAppRun)
   }
   # Identity belongs beside the local config, not in the friendly PC name or
   # on removable media. The repository API atomically creates/validates it.
   $identityPath = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ConfigPath))) 'incremental-computer-id.json'
-  $computerId = Get-DataSafeComputerId $identityPath
-  $computerName = [string](Get-DataSafeProperty $Config 'computerName' $env:COMPUTERNAME)
-  $repo = Initialize-DataSafeRepository $driveRoot $computerName $computerId
+  if ($ScheduledAppRun) {
+    $repo = Read-DataSafeScheduledRepository $Config $ConfigPath $StatusPath $AppOperationId
+  } else {
+    $computerId = Get-DataSafeComputerId $identityPath
+    $computerName = [string](Get-DataSafeProperty $Config 'computerName' $env:COMPUTERNAME)
+    $repo = Initialize-DataSafeRepository $driveRoot $computerName $computerId
+  }
   try { $evidence = Get-DataSafePendingTransactionEvidence -Repository $repo }
   catch {
     if ($_.Exception.Data.Contains('DataSafePendingWarnings')) { $Status.warnings = @($Status.warnings) + @($_.Exception.Data['DataSafePendingWarnings']) }
     throw
   }
   $Status.warnings = @($Status.warnings) + @($evidence.Warnings)
+  if ($ScheduledAppRun -and ($evidence.Pending.Count -or $Status.warnings.Count)) { throw 'Manual repository review required.' }
   foreach ($item in $evidence.Pending) {
     $Status.transactionId = $item.Transaction.transactionId
     $Status.recoveryAction = 'recovering'
@@ -614,13 +620,22 @@ function Invoke-IncrementalBackup($Config, $Status) {
     $files=@($current.entries | Where-Object { $_.entryType -ceq 'file' }).Count
     $Status.scanCounts=[PSCustomObject]@{ files=$files; directories=($current.entries.Count - $files); sourceErrors=$current.sourceErrors.Count }
   }
-  if ($plan.BlockingErrors.Count -gt 0) { throw ($plan.BlockingErrors -join '; ') }
+  if ($plan.BlockingErrors.Count -gt 0) {
+    if ($ScheduledAppRun -and $plan.BlockingErrors -contains 'DataSafe destination has insufficient peak free space.') {
+      $Status | Add-Member scheduledFailure 'low-space' -Force
+    }
+    throw ($plan.BlockingErrors -join '; ')
+  }
   if ($plan.DeletionReviewRequired) { throw 'DataSafe deletion review is required. Development incremental backups cannot bypass this safety check.' }
   $Status.freshScan = $true
   $Status.transactionId = $plan.TransactionId
   $Status.historyCounts = [PSCustomObject]@{
     previousVersions=@($plan.Operations | Where-Object { $_.kind -ceq 'replace' -and $_.oldEntry.entryType -ceq 'file' }).Count
     deletedFiles=@($plan.Operations | Where-Object { $_.kind -ceq 'delete' -and $_.oldEntry.entryType -ceq 'file' }).Count
+  }
+  if ($ScheduledAppRun) {
+    $validated = Read-DataSafeScheduledRepository $Config $ConfigPath $StatusPath $AppOperationId
+    if ($validated.Root -cne $repo.Root) { throw 'Scheduled destination changed during scan.' }
   }
   $transaction = New-DataSafeTransaction $repo $plan
   $script:incrementalOwner = Get-DataSafeTransactionOwner $transaction
@@ -632,6 +647,7 @@ function Invoke-IncrementalBackup($Config, $Status) {
   catch {
     # A terminal journal write can fail AFTER pointer publication. Only the
     # public recovery verifier may classify that as committed-with-warning.
+    if ($ScheduledAppRun) { throw }
     $committedPointer = Read-DataSafeCurrentPointer $repo
     if ($null -eq $committedPointer -or $committedPointer.transactionId -ine $transaction.transactionId) { throw }
     if ($null -ne $script:incrementalOwner.Handle) {
@@ -648,7 +664,7 @@ function Invoke-IncrementalBackup($Config, $Status) {
 
 function Complete-IncrementalStatus($Status, $Repository, $Result) {
   if ($Result.FinalState -cne 'committed') { throw 'DataSafe incremental transaction did not commit.' }
-  if ($Status.freshScan) { $Status.verifiedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ') }
+  if ($Status.freshScan) { $Status.verifiedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ',[Globalization.CultureInfo]::InvariantCulture) }
   $Status.lastBackupAt = (Get-Date).ToString('o')
   $Status | Add-Member lastBackupAttemptAt $Status.lastBackupAt -Force
   $Status.lastBackupResult = if ($Status.warnings.Count) { 'warning' } else { 'success' }
@@ -670,7 +686,7 @@ $stagingSnapshotPath = $null
 $operationBusyMessage = "A DataSafe backup or restore is already running. Wait for it to finish before starting another operation."
 $script:incrementalStatus = $null
 $script:incrementalOwner = $null
-$script:appRequest = $ManualBetaRun -or $PSBoundParameters.ContainsKey('AppOperationId')
+$script:appRequest = $ManualBetaRun -or $ScheduledAppRun -or $PSBoundParameters.ContainsKey('AppOperationId')
 $script:appDestinationId = $null
 $script:effectiveFormat = $null
 $script:explicitAppV2 = $false
@@ -696,8 +712,12 @@ try {
       throw 'Manual app backup requires a valid AppOperationId UUID.'
     }
   }
+  if ($ScheduledAppRun) {
+    if (!$script:explicitAppV2 -or $ManualBetaRun -or $AllowNewDestination) { throw 'Invalid scheduled invocation.' }
+    $null = Read-DataSafeScheduledRepository $config $ConfigPath $StatusPath $AppOperationId
+  }
   if ($script:explicitAppV2) {
-    Assert-DataSafeAppDestination -Config $config -ActualVolumeUniqueId (Get-DataSafeAppVolumeUniqueId (Resolve-DataSafeDestination $destination)) -ManualBetaRun ([bool]$ManualBetaRun)
+    Assert-DataSafeAppDestination $config (Get-DataSafeAppVolumeUniqueId (Resolve-DataSafeDestination $destination)) ([bool]$ManualBetaRun) ([bool]$ScheduledAppRun)
   }
   $lockHandle = Acquire-DataSafeOperationLock $lockPath
   $appPreflight = $false
@@ -811,6 +831,9 @@ try {
 
   if ($script:appRequest) {
     $outcome = if ($appPreflight) { 'blocked' } else { 'failed' }
+    if ($ScheduledAppRun -and $null -ne $script:incrementalStatus -and $_.Exception.GetBaseException() -is [UnauthorizedAccessException]) {
+      $script:incrementalStatus | Add-Member scheduledFailure 'access' -Force
+    }
     Write-DataSafeAppBackupResult $AppOperationId $script:appDestinationId $outcome $script:incrementalStatus $message
   }
   # A registered background worker must not overwrite existing committed

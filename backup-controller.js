@@ -1,0 +1,192 @@
+const { randomUUID, createHash } = require('node:crypto');
+const { isDeepStrictEqual: same } = require('node:util');
+const { assessHealth, nextAction } = require('./backup-health');
+
+const hash = config => createHash('sha256').update(JSON.stringify(config)).digest('hex');
+const text = value => typeof value === 'string' && Boolean(value.trim());
+const utc = value => text(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+const fields = ['destinationId','computerId','volumeUniqueId','folderName','sourceFingerprint'];
+const failures = ['access','low-space','source','warning','partial','interrupted','integrity','failed','busy','transient'];
+
+function scheduleOf(value) {
+  const { frequency, time, dayOfWeek } = value || {};
+  if (typeof time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) return null;
+  if (frequency === 'daily') return { frequency, time };
+  if (frequency === 'weekly' && ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'].includes(dayOfWeek)) {
+    return { frequency, time, dayOfWeek };
+  }
+  return null;
+}
+
+function validState(value) {
+  const { enrollment:e, journal:j } = value || {};
+  if (value?.version !== 1 || !Array.isArray(j?.receipts) || !j.receipts.every(text)) return false;
+  if (e === null) return same(j, { receipts:[] });
+  // Detect partial/corrupt records, including dropped pending or retry fields.
+  // This is not authentication against an attacker with local write access.
+  if (value.checksum !== hash([e,j])) return false;
+  if (e?.enabled !== true || !utc(e.enrolledAt) || !scheduleOf(e.schedule) ||
+      !fields.every(k=>text(e[k])) || !text(e.destinationHash)) return false;
+  if (j.slotId === undefined) return same(j,{ receipts:j.receipts });
+  if (!text(j.slotId) || !/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(j.slotId) ||
+      !utc(j.slotId+':00.000Z') || !j.slotId.endsWith(e.schedule.time) || ![1,2,3].includes(j.attempts)) return false;
+  if ((j.failureCode !== undefined || j.firstFailureAt !== undefined) &&
+      (!failures.includes(j.failureCode) || !utc(j.firstFailureAt))) return false;
+  return j.pending === undefined || (utc(j.pending?.startedAt) &&
+    ['operationId','priorTransactionId','priorManifestId','configHash'].every(k=>text(j.pending[k])));
+}
+
+function ready(input) {
+  const { config, catalog, lastClean, lastAttempt } = input;
+  if (config.destination.backupFormatVersion !== 2 || !lastClean || !text(lastClean.operationId) ||
+      !utc(lastClean.verifiedAt) || !fields.every(k=>text(lastClean[k])) ||
+      catalog?.repositories?.find(r=>r.ownedByCurrentComputer)?.capabilities?.manualBackup !== true) return false;
+  const health = assessHealth({ ...input, enrollment:null, journal:{} });
+  if (health.issues.some(issue=>issue !== 'manual' && issue !== 'failed' && issue !== 'access' && issue !== 'low-space')) return false;
+  return !lastAttempt || lastAttempt.outcome !== 'committed' || lastAttempt.operationId === lastClean.operationId;
+}
+
+function createBackupController(ports) {
+  const { service, store, tasks } = ports;
+  const now = () => ports.now().getTime();
+  let approval, queue = Promise.resolve();
+  const serial = fn => {
+    const result = queue.then(fn);
+    queue = result.catch(()=>{});
+    return result;
+  };
+  const inspect = async () => {
+    try { return await tasks.inspect(); } catch { return {verified:false}; }
+  };
+  async function read() {
+    let saved;
+    try { saved = await store.read(); } catch { saved = false; }
+    const invalid = saved !== null && !validState(saved);
+    const { enrollment=null, journal={receipts:[]} } = invalid ? {} : saved || {};
+    const config = await ports.readConfig();
+    const state = await service.getState({refresh:true,strictFresh:true});
+    if (!same(config,await ports.readConfig())) throw Error('Backup selection changed.');
+    const taskState = enrollment ? await inspect() : null;
+    const input = { ...state, config, status:await ports.readStatus(), now:now(), enrollment, journal, taskState, invalid };
+    if (enrollment && (hash(config.destination)!==enrollment.destinationHash ||
+        (state.catalog?.state==='committed' && !ready(input)))) input.taskState = {verified:false};
+    return input;
+  }
+  function health(input) {
+    const {notificationKey,notificationReceipts,...summary} = assessHealth(input);
+    if (input.invalid) {
+      summary.issues.unshift('setup');
+      Object.assign(summary,{level:'warning',title:'Automatic backups need attention',
+        action:'Review automatic backups in Settings.',message:'Review automatic backups in Settings. Get help in DataSafe.'});
+    }
+    return {...summary, enabled:Boolean(input.enrollment), schedule:input.enrollment?.schedule || null};
+  }
+  function evidence(input) {
+    if (input.activeOperation || input.journal.pending || !ready(input) ||
+        input.lastAttempt?.operationId !== input.lastClean.operationId || input.lastAttempt.outcome !== 'committed') {
+      throw Error('Run a verified manual backup before enabling automatic backups.');
+    }
+    return hash([input.config,input.lastClean]);
+  }
+  async function review() {
+    approval = null;
+    const input = await read();
+    approval = { reviewId:randomUUID(), evidence:evidence(input), at:now() };
+    return { reviewId:approval.reviewId, jobs:input.config.jobs.filter(j=>j.enabled),
+      destination:input.config.destination, verifiedAt:input.lastClean.verifiedAt };
+  }
+  async function enable(id, requested) {
+    const token = approval;
+    approval = null;
+    const schedule = scheduleOf(requested);
+    const validate = input => {
+      if (!token || token.reviewId!==id || !schedule || now()<token.at || now()-token.at>600000 ||
+          evidence(input)!==token.evidence) throw Error('Review your backup choices again.');
+    };
+    validate(await read());
+    await tasks.install();
+    const input = await read();
+    validate(input);
+    if ((await inspect())?.verified!==true) throw Error('Windows task could not be verified.');
+    const enrollment = { enabled:true, schedule, enrolledAt:new Date(now()).toISOString(), destinationHash:hash(input.config.destination) };
+    for (const k of fields) enrollment[k]=input.lastClean[k];
+    await save(enrollment,{receipts:[]});
+    return getHealth();
+  }
+  async function disable() {
+    approval=null;
+    await store.write({version:1,enrollment:null,journal:{receipts:[]}});
+    await tasks.remove();
+    return getHealth();
+  }
+
+  // Only the in-memory dispatcher may consume a pending intent. A restarted
+  // owner can reconcile the durable record, never relaunch it.
+  let dispatching;
+  async function authorizeScheduled({enrollment,slotId}, before, config) {
+    const intent = dispatching;
+    dispatching = null;
+    if (!intent || !same(intent.request,enrollment) || slotId!==intent.journal.slotId ||
+        !same(intent.saved,await store.read()) || hash(config)!==intent.journal.pending.configHash ||
+        (await inspect())?.verified!==true || !same(before.lastClean,intent.clean)) return false;
+    const input = { ...intent.input,...before,config,now:now(),activeOperation:null };
+    const decision = nextAction(input);
+    return ready(input) && decision.action==='run' && decision.slotId===slotId;
+  }
+  async function save(enrollment,journal) {
+    const saved = {version:1,enrollment,journal,checksum:hash([enrollment,journal])};
+    await store.write(saved);
+    return saved;
+  }
+  async function settle(input, live) {
+    const { journal, enrollment, lastClean, lastAttempt } = input;
+    const { pending,...done } = journal;
+    if (!pending || input.activeOperation || !enrollment) return input;
+    if (ready(input) && lastClean.transactionId!==pending.priorTransactionId &&
+        lastClean.verifiedAt >= pending.startedAt &&
+        (lastClean.operationId === pending.operationId ||
+          (utc(lastAttempt?.attemptedAt) && lastAttempt.attemptedAt > pending.startedAt && lastAttempt.freshScan === true)) &&
+        lastAttempt?.operationId===lastClean.operationId && lastAttempt.outcome==='committed' &&
+        fields.every(k=>lastClean[k]===enrollment[k])) {
+      delete done.failureCode;
+      delete done.firstFailureAt;
+    } else if (live && lastAttempt?.operationId===pending.operationId && lastAttempt.failureCode!=='interrupted') {
+      done.failureCode=failures.includes(lastAttempt.failureCode) ? lastAttempt.failureCode : 'failed';
+      done.firstFailureAt ??= new Date(now()).toISOString();
+    } else return input;
+    await save(enrollment,done);
+    return {...input,journal:done};
+  }
+  async function tick() {
+    let input = await read();
+    const { enrollment, journal, lastClean } = input;
+    const { action,slotId } = nextAction(input);
+    if (action==='reconcile') input=await settle(input,false);
+    if (action==='run') {
+      const pending = { operationId:randomUUID(), startedAt:new Date(now()).toISOString(), priorTransactionId:lastClean.transactionId,
+        priorManifestId:lastClean.currentManifestId,configHash:hash(input.config) };
+      const prior = journal.slotId===slotId ? journal : {receipts:journal.receipts,attempts:0};
+      const started = {...prior,slotId,attempts:prior.attempts+1,pending};
+      const saved = await save(enrollment,started);
+      const request = {...enrollment,operationId:pending.operationId};
+      dispatching = {saved,request,journal:started,clean:lastClean,input};
+      try { await service.runScheduled(request,slotId); }
+      finally { dispatching=null; }
+      input = await read();
+      if (same(input.journal,started) && same(input.enrollment,enrollment)) input=await settle(input,true);
+    }
+    const assessment = assessHealth(input);
+    if (assessment.notificationKey) {
+      const receipts = [...new Set([...input.journal.receipts,...assessment.notificationReceipts])];
+      if (await ports.notify(health(input)) !== false) {
+        await save(input.enrollment,{...input.journal,receipts});
+      }
+    }
+    return health(input);
+  }
+  async function getHealth() { return health(await read()); }
+  return {review:()=>serial(review), enable:(id,s)=>serial(()=>enable(id,s)), disable:()=>serial(disable),
+    tick:()=>serial(tick), getHealth, authorizeScheduled};
+}
+
+module.exports = { createBackupController };

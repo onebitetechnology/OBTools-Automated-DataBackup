@@ -16,6 +16,7 @@ try {
   $hashes=@(foreach ($file in Get-ChildItem -LiteralPath $fixture.Bin -File) { [PSCustomObject]@{name=$file.Name;sha256=Get-DataSafeSha256 $file.FullName} })
   Write-DataSafeJson (Join-Path $fixture.Root 'runtime.json') ([PSCustomObject]@{powerShell=(Get-Process -Id $PID).Path;version=$PSVersionTable.PSVersion.ToString();workerSource=[IO.Path]::GetFullPath($WorkerRoot);copiedFixtureHashes=$hashes})
   foreach ($pair in @(@($names[0],$fixture.ConfigPath),@($names[1],$fixture.StatusPath),@($names[2],$fixture.Bin),@($names[3],$fixture.Root))) { [Environment]::SetEnvironmentVariable($pair[0],$pair[1],'Process') }
+  # Include the scheduled-only boundary against this same disposable repository.
   & node --test --test-reporter=tap (Join-Path $PSScriptRoot '../app-worker-integration.test.js')
   if ($LASTEXITCODE -ne 0) { throw "Actual-worker app integration failed (node exit $LASTEXITCODE)." }
 } finally {

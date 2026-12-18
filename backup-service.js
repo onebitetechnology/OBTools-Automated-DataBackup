@@ -79,21 +79,22 @@ function createBackupService(ports) {
     }
     return value;
   }
-  async function getState({ refresh = false } = {}) {
+  async function getState({ refresh = false, strictFresh = false } = {}) {
     const config = await ports.readConfig();
     const changed = selectedKey !== key(config);
     if (changed) { catalog = null; selectedKey = key(config); }
-    if (refresh || changed) await refreshCatalog(config, true);
+    let fresh;
+    if (refresh || changed || strictFresh) fresh = await refreshCatalog(config, true);
     else catalog = ports.catalogReader.peek(config.destination.id) || catalog;
     // A slower request must not assemble the old selection's records with a
     // new selection's catalog. Null refresh is cancellation, not empty history.
-    if (!await selected(config)) return getState();
+    if (!await selected(config)) return getState({ strictFresh });
     const record = await recordFor(config);
     const own = ownedRepository(catalog);
     if (!record.lastCommitted && connected(catalog) && own?.currentTransactionId && own.currentManifestId) {
       record.lastCommitted = { destinationId: config.destination.id, transactionId: own.currentTransactionId, committedAt: own.committedAt ?? null };
     }
-    return clone({ catalog, ...record, activeOperation: activeOperation?.destinationId === config.destination.id ? activeOperation : null });
+    return clone({ catalog: strictFresh ? fresh : catalog, ...record, activeOperation: activeOperation?.destinationId === config.destination.id ? activeOperation : null });
   }
   function compatibleSources(config) {
     const jobs = (config.jobs || []).filter(job => job.enabled);
@@ -198,24 +199,35 @@ function createBackupService(ports) {
     await ports.writeStatus({ ...status, appBackups: { ...status.appBackups, [config.destination.id]: clone(record) } });
     records.set(config.destination.id, record);
   }
-  async function runBackup({ allowNewDestination = false } = {}) {
+  function runBackup({ allowNewDestination = false } = {}) {
+    return dispatch(allowNewDestination, null);
+  }
+  function runScheduled(enrollment, slotId) {
+    return dispatch(false, { enrollment: clone(enrollment), slotId });
+  }
+  function dispatch(allowNewDestination, scheduled) {
     return serialize(async () => {
       const config = await ports.readConfig();
       if (getBackupFormat(config) !== 2 || config.destination.backupFormatVersion !== 2) throw new Error('Incremental service requires an explicitly enrolled destination.');
       normalizeBackupDestination(config.destination);
-      const operationId = ports.newId(), destinationId = config.destination.id;
+      const operationId = scheduled ? scheduled.enrollment.operationId : ports.newId(), destinationId = config.destination.id;
       activeOperation = { operationId, destinationId, backupFormatVersion: 2, startedAt: ports.now().toISOString(), phase: 'starting' };
       let result = { schema: 'datasafe.app-backup-result', formatVersion: 1, operationId, destinationId, backupFormatVersion: 2, outcome: 'blocked', transactionId: null, committedAt: null, recoveryAction: 'none', scanCounts: null, copyBytes: null, historyCounts: null, warnings: [], message: '' };
       let workerStarted = false, previousRepository = null, committed = null, clean = null;
       try {
         compatibleSources(config);
-        const before = await getState({ refresh: true });
+        const before = await getState({ refresh: true, strictFresh: Boolean(scheduled) });
         if (!canRun(before.catalog)) throw new Error('The selected catalog does not authorize manual backup.');
         previousRepository = ownedRepository(before.catalog);
+        if (scheduled && (previousRepository?.state !== 'committed' ||
+            await ports.authorizeScheduled(scheduled, before, config) !== true)) {
+          throw new Error('Scheduled authorization changed.');
+        }
         await assertVolume(config);
         if (!same(await ports.readConfig(), config)) throw new Error('Configuration changed before backup started.');
         workerStarted = true;
-        const response = await ports.runWorker({ config: clone(config), operationId, manualBetaRun: true, allowNewDestination: Boolean(allowNewDestination), onProgress: progress => {
+        const response = await ports.runWorker({ config: clone(config), operationId, manualBetaRun: !scheduled,
+          scheduledAppRun: Boolean(scheduled), allowNewDestination: Boolean(allowNewDestination), onProgress: progress => {
           if (progress?.operationId !== operationId || progress.destinationId !== destinationId || progress.backupFormatVersion !== 2 || progress.phase === 'complete') return;
           // Progress itself is not commit evidence; even phase-local 100% is
           // only a stage update. Check current selection before publication.
@@ -233,7 +245,7 @@ function createBackupService(ports) {
         result = clone(data);
         result.freshScan = data.freshScan === true;
         result.failureCode = data.failureCode == null ? null :
-          ['source', 'failed', 'warning', 'busy', 'blocked'].includes(data.failureCode) ? data.failureCode : 'failed';
+          ['source', 'failed', 'warning', 'busy', 'blocked', 'access', 'low-space', 'transient'].includes(data.failureCode) ? data.failureCode : 'failed';
         const fresh = await refreshCatalog(config, true);
         if (!await selected(config)) return getState();
         if (['committed', 'committed-with-warning'].includes(result.outcome)) {
@@ -254,7 +266,10 @@ function createBackupService(ports) {
             committed = { destinationId, transactionId: own.currentTransactionId, committedAt: own.committedAt ?? null };
           }
         }
-      } catch (error) { result = { ...result, outcome: workerStarted ? 'failed' : 'blocked', message: error.message }; }
+      } catch (error) {
+        result = { ...result, outcome: workerStarted ? 'failed' : 'blocked', message: error.message,
+          failureCode: scheduled && workerStarted ? 'interrupted' : 'blocked' };
+      }
       finally {
         if (!await selected(config)) activeOperation = null;
       }
@@ -264,7 +279,8 @@ function createBackupService(ports) {
           if (result.outcome !== 'committed') {
             clean = null;
             result.failureCode = result.outcome === 'committed-with-warning' ? 'warning' :
-              result.outcome === 'failed' && result.failureCode === 'source' ? 'source' : result.outcome;
+              result.outcome === 'failed' && ['source','access','low-space','interrupted','transient'].includes(result.failureCode)
+                ? result.failureCode : result.outcome;
           }
           await persistAttempt(config, result, committed, clean);
           if (await selected(config)) ports.publish({ operationId, destinationId, backupFormatVersion: 2, phase: result.outcome === 'committed' ? 'complete' : 'finished-with-issue', outcome: result.outcome, detail: result.message });
@@ -288,7 +304,7 @@ function createBackupService(ports) {
       return { opened: !error, message: error ? 'Could not open the validated backup location.' : 'Backup location opened.' };
     } catch (_error) { return { opened: false, message: 'Backup location could not be validated. Refresh the selected destination and try again.' }; }
   }
-  return { getState, enrollIncrementalTest, runBackup, openLocation, saveConfig };
+  return { getState, enrollIncrementalTest, runBackup, runScheduled, openLocation, saveConfig };
 }
 
 module.exports = { createBackupService, sourceFingerprint };

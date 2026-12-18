@@ -79,11 +79,11 @@ function Write-DataSafeManualBetaSkipped([string]$EntryPoint) {
   Write-Output ('__OB_RESULT__:' + (ConvertTo-Json $result -Compress))
 }
 
-function Assert-DataSafeAppDestination($Config, [string]$ActualVolumeUniqueId, [bool]$ManualBetaRun) {
+function Assert-DataSafeAppDestination($Config, [string]$ActualVolumeUniqueId, [bool]$ManualBetaRun, [bool]$ScheduledAppRun=$false) {
   $format = Get-DataSafeBackupFormat $Config
   $destination = Get-DataSafeAppDestinationRecord $Config
   if ($format -ne 2 -or $null -eq $destination -or $null -eq $destination.PSObject.Properties['backupFormatVersion']) { return }
-  if (-not $ManualBetaRun) { throw 'Explicit incremental beta destinations require a manual app invocation.' }
+  if (-not $ManualBetaRun -and -not $ScheduledAppRun) { throw 'Explicit incremental beta destinations require a manual app invocation.' }
   # Raw values must stay raw: the general pipeline getter unwraps singleton
   # arrays, which would let malformed JSON metadata impersonate a string.
   $id = $null
@@ -108,6 +108,44 @@ function Assert-DataSafeAppDestination($Config, [string]$ActualVolumeUniqueId, [
   }
 }
 
+function Read-DataSafeScheduledRepository($Config,[string]$Snapshot,[string]$StatusFile,[string]$OperationId) {
+  $local = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($StatusFile))
+  $statePath = Join-Path $local 'backup-automation.json'
+  $livePath = Join-Path $local 'config.json'
+  foreach ($path in @($statePath,$livePath,$Snapshot,$StatusFile)) { Assert-DataSafeNoReparsePath $path }
+  $state = Read-Json $statePath
+  $approval = $state.enrollment
+  $pending = $state.journal.pending
+  $status = Read-Json $StatusFile
+  $clean = $status.appBackups.PSObject.Properties[$Config.destination.id].Value.lastClean
+  if ($state.version -ne 1 -or $approval.enabled -isnot [bool] -or !$approval.enabled -or
+      $pending.operationId -isnot [string] -or $pending.operationId -cne $OperationId -or
+      $pending.configHash -isnot [string] -or $pending.configHash -ine (Get-DataSafeSha256 $Snapshot) -or
+      $state.journal.slotId -cnotmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d$' -or
+      $state.journal.slotId.Substring(11) -cne $approval.schedule.time -or
+      $approval.schedule.frequency -cnotin @('daily','weekly') -or
+      $approval.destinationId -cne $Config.destination.id -or $approval.volumeUniqueId -cne $Config.destination.volumeUniqueId -or
+      $pending.priorTransactionId -cne $clean.transactionId -or $pending.priorManifestId -cne $clean.currentManifestId -or
+      !$clean.verifiedAt -or (ConvertTo-Json (Read-Json $livePath) -Depth 100 -Compress) -cne (ConvertTo-Json $Config -Depth 100 -Compress)) {
+    throw 'Scheduled authorization or configuration changed.'
+  }
+  foreach ($name in @('destinationId','computerId','folderName','volumeUniqueId','sourceFingerprint')) {
+    if ($approval.$name -isnot [string] -or !$approval.$name -or $approval.$name -cne $clean.$name) {
+      throw 'Scheduled enrollment no longer matches verified evidence.'
+    }
+  }
+  $view = Get-DataSafeAppCatalog $Config $livePath
+  $catalog = $view.Catalog
+  $own = @($catalog.repositories | Where-Object { $_.ownedByCurrentComputer })
+  if ($catalog.state -cne 'committed' -or !$catalog.volumeMatch -or $catalog.warnings.Count -or
+      $own.Count -ne 1 -or $own[0].state -cne 'committed' -or !$own[0].capabilities.manualBackup -or
+      $own[0].computerId -cne $approval.computerId -or $own[0].folderName -cne $approval.folderName -or
+      $own[0].currentTransactionId -cne $pending.priorTransactionId -or $own[0].currentManifestId -cne $pending.priorManifestId) {
+    throw 'Scheduled repository is unavailable or changed.'
+  }
+  return Read-DataSafeRepository (Join-Path (Join-Path $view.DriveRoot 'DataSafe Backups') $own[0].folderName)
+}
+
 function Get-DataSafeAppVolumeUniqueId([string]$ResolvedPath) {
   # Ask Storage for the volume containing the resolved destination. A drive
   # letter/label or repository identity is not a physical-volume binding.
@@ -128,7 +166,10 @@ function Write-DataSafeAppBackupResult([string]$OperationId, $DestinationId, [st
     'committed-with-warning' { 'warning' }
     'blocked' { 'blocked' }
     'busy' { 'busy' }
-    default { if ((Get-DataSafeProperty $counts 'sourceErrors' 0) -gt 0) { 'source' } else { 'failed' } }
+    default {
+      if ((Get-DataSafeProperty $Status 'scheduledFailure') -in @('access','low-space')) { $Status.scheduledFailure }
+      elseif ((Get-DataSafeProperty $counts 'sourceErrors' 0) -gt 0) { 'source' } else { 'failed' }
+    }
   }
   if ($DestinationId -is [string] -and [guid]::TryParseExact($DestinationId, 'D', [ref]$parsedId) -and $parsedId -ne [guid]::Empty) { $destinationCorrelation = $DestinationId }
   $result = [ordered]@{

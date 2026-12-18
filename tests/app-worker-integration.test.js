@@ -80,6 +80,32 @@ test('actual copied worker connects to the app service', { timeout: 600000, skip
     assert.deepEqual(h.latestBytes(), h.sourceBytes());
     assert.equal(Object.keys(h.bytes(authority.repository.HistoryRoot)).length, 0);
   });
+  await t.test('ScheduledOnlyExistingVerifiedRepository', async () => {
+    const {lastClean}=await h.service.getState({refresh:true});
+    const config=h.config(), operationId=crypto.randomUUID();
+    const state={ version:1, enrollment:{ ...lastClean, enabled:true, schedule:{frequency:'daily',time:'10:00'}, enrolledAt:lastClean.verifiedAt },
+      journal:{slotId:'2026-02-01T10:00', attempts:1, receipts:[], pending:{operationId,
+        priorTransactionId:lastClean.transactionId, priorManifestId:lastClean.currentManifestId,
+        configHash:crypto.createHash('sha256').update(JSON.stringify(config)).digest('hex')} } };
+    const run=selected=>h.script('backup-engine.ps1',selected,['-ScheduledAppRun','-AppOperationId',operationId]);
+    const before=h.inventory(h.drive);
+    fs.writeFileSync(h.owned('backup-automation.json'),JSON.stringify(state));
+    const changed={...config,jobs:[{...config.jobs[0],path:h.root}]};
+    h.writeConfig(changed);
+    try { assert.equal((await run(config)).data.outcome,'blocked'); }
+    finally { h.writeConfig(config); }
+    const identity=h.owned('incremental-computer-id.json'), held=h.owned('held.json');
+    fs.renameSync(identity,held);
+    try {
+      assert.equal((await run(config)).data.outcome,'blocked');
+      assert.equal(fs.existsSync(identity),false);
+    } finally { fs.renameSync(held,identity); }
+    assert.deepEqual(h.inventory(h.drive),before);
+    const result=await run(config);
+    assert.equal(result.data.outcome,'committed',result.stderr+result.stdout);
+    assert.notEqual(result.data.transactionId,lastClean.transactionId);
+    assert.equal((await run(config)).data.outcome,'blocked');
+  });
   await t.test('ChangedPreservesPreviousBytes', async () => {
     const originalBytes = fs.readFileSync(path.join(h.source, 'a.txt'));
     fs.writeFileSync(path.join(h.source, 'a.txt'), 'changed-a-longer');
