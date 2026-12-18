@@ -1901,6 +1901,93 @@ function withMainBackupOperation(action) {
   return operation;
 }
 
+// Guided recovery has no config, logging, cmd fallback or backup progress channel.
+async function recoveryWorker(request, progress) {
+  const dir = await fs.promises.mkdtemp(path.join(app.getPath('userData'), '.recovery-'));
+  const file = path.join(dir, 'request.json');
+  try {
+    await fs.promises.writeFile(file, JSON.stringify(request), {flag:'wx',mode:0o600});
+    return await new Promise((resolve,reject)=>{
+      const exe = path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
+      const child = spawn(exe,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+        path.join(WINDOWS_DIR,'guided-restore.ps1'),'-RequestPath',file],
+        {windowsHide:true,stdio:['ignore','pipe','ignore']});
+      const decoder = new (require('string_decoder').StringDecoder)('utf8');
+      let pending = '', result, broken = false;
+      function line(value) {
+        if (value.startsWith('__OB_PROGRESS__:')) progress?.(JSON.parse(value.slice('__OB_PROGRESS__:'.length)));
+        if (value.startsWith('__OB_RESULT__:')) {
+          if (result) broken = true;
+          result = JSON.parse(value.slice('__OB_RESULT__:'.length));
+        }
+      }
+      child.stdout.on('data',chunk=>{
+        if (broken) return;
+        try {
+          pending += decoder.write(chunk);
+          if (pending.length > 8*1024*1024) { broken = true; return; }
+          const lines = pending.split('\n');
+          pending = lines.pop();
+          lines.forEach(line);
+        } catch { broken = true; }
+      });
+      child.stdout.on('error',()=>{ broken = true; });
+      child.on('error',()=>{ broken = true; });
+      // Wait for close even on protocol failure: the worker may still be writing.
+      child.on('close',code=>{
+        try { if (!broken) line(pending + decoder.end()); } catch { broken = true; }
+        if (code !== 0 || broken || !result) reject(new Error('Recovery worker unavailable'));
+        else resolve(result);
+      });
+    });
+  } finally {
+    await fs.promises.unlink(file).catch(()=>{});
+    await fs.promises.rmdir(dir).catch(()=>{});
+  }
+}
+
+async function identifyRecoveryDirectory(folder) {
+  const root = path.parse(folder).root;
+  let current = root, identity = '';
+  for (const segment of folder.slice(root.length).split(path.sep)) {
+    current = path.join(current,segment);
+    const info = await fs.promises.lstat(current,{bigint:true});
+    if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('Changed folder');
+    identity += ':' + info.dev + ':' + info.ino + ':' + info.birthtimeNs;
+  }
+  if ((await fs.promises.realpath(folder)).toLowerCase() !== folder.toLowerCase()) throw new Error('Changed folder');
+  return identity;
+}
+
+const recovery = require('./recovery-service').createRecoveryService({
+  worker: recoveryWorker,
+  queue: action => withMainBackupOperation(()=>isQuitting ? {ok:false,code:'busy'} : action()),
+  identify: identifyRecoveryDirectory,
+  open: async folder => {
+    if (await shell.openPath(folder)) throw new Error('Cannot open folder');
+  },
+  pick: async drive => {
+    const options = {properties:['openDirectory'],title:drive ?
+      'Select the backup drive itself (for example E:\\)' : 'Choose a local folder for Recovered files'};
+    const selection = await dialog.showOpenDialog(mainWindow,options);
+    return selection.canceled ? null : selection.filePaths[0];
+  },
+  progress: (sender,payload)=>{
+    if (!sender.isDestroyed()) sender.send('recovery:progress',payload);
+  }
+});
+
+for (const method of ['choose','list','review','run','cancel','open']) {
+  ipcMain.handle('recovery:'+method, (event,...args)=>{
+    const sender = event.sender;
+    if (process.platform !== 'win32' || !sender || sender !== mainWindow?.webContents ||
+        sender.isDestroyed() || !event.senderFrame || event.senderFrame !== sender.mainFrame ||
+        event.senderFrame.url !== require('url').pathToFileURL(path.join(APP_ROOT,'index.html')).href ||
+        args.length !== (method === 'choose' ? 0 : 1)) return {ok:false,code:'invalid'};
+    return recovery.invoke(sender,method,args[0]);
+  });
+}
+
 let healthRevision = 0;
 function displayHealth(config, summary) {
   healthRevision++;
@@ -1960,6 +2047,10 @@ function createWindow() {
     }
   });
   mainWindow = window;
+  const owner = window.webContents;
+  owner.on('did-start-navigation',()=>recovery.invalidate(owner));
+  owner.on('render-process-gone',()=>recovery.invalidate(owner));
+  owner.once('destroyed',()=>recovery.invalidate(owner));
   watchDriveChanges(window);
 
   const indexPath = path.join(APP_ROOT, "index.html");
@@ -2235,7 +2326,12 @@ app.on("child-process-gone", (_event, details) => {
   writeLauncherLog(`Child process gone. type=${details.type} reason=${details.reason} exitCode=${details.exitCode}`);
 });
 
-app.on("before-quit", () => {
+app.on("before-quit", event => {
+  if (recovery.isCopying()) {
+    event.preventDefault();
+    isQuitting = false;
+    return;
+  }
   isQuitting = true;
 });
 
@@ -2537,7 +2633,7 @@ function restoreArguments(payload = {}, action = "restore") {
   };
 }
 
-ipcMain.handle("restore:plan", async (_event, payload = {}) => {
+ipcMain.handle("restore:plan", (_event, payload = {}) => withMainBackupOperation(async () => {
   assertLegacyAction();
   const request = restoreArguments(payload, "plan");
   writeLauncherLog(`IPC restore:plan received. snapshot=${request.snapshotName} job=${request.jobId} mode=${request.mode}`);
@@ -2553,9 +2649,9 @@ ipcMain.handle("restore:plan", async (_event, payload = {}) => {
     plan: result.data || null,
     meta: appMeta()
   };
-});
+}));
 
-ipcMain.handle("restore:run", async (_event, payload = {}) => {
+ipcMain.handle("restore:run", (_event, payload = {}) => withMainBackupOperation(async () => {
   assertLegacyAction();
   const request = restoreArguments(payload, "restore");
 
@@ -2596,7 +2692,7 @@ ipcMain.handle("restore:run", async (_event, payload = {}) => {
     restore: result.data || null,
     meta: appMeta()
   };
-});
+}));
 
 ipcMain.handle("backup:run", (_event, options = {}) => withMainBackupOperation(async () => {
   if (getBackupFormat(readJson(dataPaths().configPath)) === 2) {
@@ -2817,6 +2913,7 @@ ipcMain.handle("updates:download", async () => {
 });
 
 ipcMain.handle("updates:install", async () => {
+  if (recovery.isCopying()) return {ok:false,message:'Wait for recovery to finish.'};
   configureAutoUpdates();
 
   if (!updateStatus.supported || !autoUpdater || !updateStatus.downloaded) {
@@ -2835,7 +2932,7 @@ ipcMain.handle("updates:install", async () => {
   publishUpdateStatus();
 
   setTimeout(() => {
-    autoUpdater.quitAndInstall(false, true);
+    if (!recovery.isCopying()) autoUpdater.quitAndInstall(false, true);
   }, 200);
 
   return {

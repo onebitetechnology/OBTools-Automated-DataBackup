@@ -56,6 +56,17 @@ contextBridge.exposeInMainWorld("onebiteDesktop", {
   inspectPath: (targetPath) => ipcRenderer.invoke("job:inspect-path", targetPath),
   pickDestinationFolder: () => ipcRenderer.invoke("destination:pick-folder"),
   pickBrandingLogo: () => ipcRenderer.invoke("branding:pick-logo"),
+  chooseRecoveryDrive: () => ipcRenderer.invoke("recovery:choose"),
+  listRecovery: payload => ipcRenderer.invoke("recovery:list", payload),
+  reviewRecovery: payload => ipcRenderer.invoke("recovery:review", payload),
+  runRecovery: payload => ipcRenderer.invoke("recovery:run", payload),
+  cancelRecovery: payload => ipcRenderer.invoke("recovery:cancel", payload),
+  openRecoveredFolder: payload => ipcRenderer.invoke("recovery:open", payload),
+  onRecoveryProgress: callback => {
+    const listener = (_event, progress) => callback(progress);
+    ipcRenderer.on("recovery:progress", listener);
+    return () => ipcRenderer.removeListener("recovery:progress", listener);
+  },
   planRestore: (payload) => ipcRenderer.invoke("restore:plan", payload),
   restoreSnapshot: (payload) => ipcRenderer.invoke("restore:run", payload)
 });

@@ -51,6 +51,18 @@ function harness(t, v2 = true) {
     ipcMain: { handle: (name, fn) => handlers.set(name, fn) }, shell: { openPath: async p => { opens.push(p); return ''; } }, Menu: {}, Notification: {}, Tray: function() {}, dialog: {} };
   let resolveError = null, held = null;
   const spawn = (_exe, args) => {
+    if (args.includes('-RequestPath')) {
+      const file = args[args.indexOf('-RequestPath')+1];
+      calls.push({file, request:JSON.parse(fs.readFileSync(file,'utf8')), args});
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      queueMicrotask(()=>{
+        child.stdout.emit('data', Buffer.from('__OB_RESULT__:{"volumeId":"secret","pcs":[]}\n'));
+        child.emit('close',0);
+      });
+      return child;
+    }
     const script = path.basename(args[args.indexOf('-File') + 1]); const supplied = args[args.indexOf('-ConfigPath') + 1]; const c = JSON.parse(fs.readFileSync(supplied, 'utf8')); const action = args[args.indexOf('-Action') + 1];
     calls.push({ script, supplied, config: c, args, identityAdjacent: fs.existsSync(path.join(path.dirname(supplied), 'incremental-computer-id.json')) });
     const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
@@ -81,12 +93,17 @@ function harness(t, v2 = true) {
       const module = { exports: {} }; modules.set(filename, module);
       vm.runInContext(`(function(require, module, exports) { ${fs.readFileSync(filename, 'utf8')}\n})`, context, { filename })(localRequire, module, module.exports);
     }
-    return modules.get(filename).exports;
+    const exports = modules.get(filename).exports;
+    if (name === './health-runtime') return {...exports,startHealthRuntime(options) {
+      context.scheduledTick = options.tick;
+      return exports.startHealthRuntime(options);
+    }};
+    return exports;
   };
   context = vm.createContext({ require: localRequire, __dirname: path.dirname(mainPath), process: { platform: 'win32', env: { ...process.env, PUBLIC: root }, on() {} }, console, Buffer, setTimeout: () => 0, setInterval: () => ({ unref() {} }), clearInterval() {} });
   vm.runInContext('globalThis.structuredClone = value => JSON.parse(JSON.stringify(value))', context);
   vm.runInContext(fs.readFileSync(mainPath, 'utf8'), context, { filename: mainPath });
-  return { root, configPath, config, legacy, calls, opens, events, context,
+  return { root, configPath, config, legacy, calls, opens, events, context, handlers,
     hold(script) { let started, release; const start = new Promise(r => { started = r; }); held = { script, started, gate: new Promise(r => { release = r; }) }; return { started: start, release }; },
     set resolveError(v) { resolveError = v; }, invoke: (name, payload) => { assert.ok(handlers.has(name), `Missing ${name}`); context.ipcPayload = payload; const localPayload = payload === undefined ? undefined : vm.runInContext('JSON.parse(JSON.stringify(ipcPayload))', context); return handlers.get(name)({}, localPayload); }, readConfig: () => JSON.parse(fs.readFileSync(configPath, 'utf8')) };
 }
@@ -330,6 +347,54 @@ test('explicit legacy selection retains validated snapshot catalog and restore p
   fs.writeFileSync(path.join(snapshot, '.datasafe-complete.json'), JSON.stringify({ formatVersion: 1, snapshotName, completedAt: '2026-10-19T01:00:00.000Z', manifestFile: '.datasafe-manifest.json', manifestSha256: hash(manifest), integrityIndexFile: '.datasafe-integrity.jsonl', integrityIndexSha256: hash(index) }));
   const state = await h.invoke('state:get'); assert.equal(state.catalog.schema, 'datasafe.app-catalog'); assert.equal(state.catalog.backupFormatVersion, 1); assert.equal(state.catalog.legacySnapshots[0].name, snapshotName);
   await h.invoke('restore:plan', { snapshotName, jobId: 'one' }); assert.equal(h.calls.filter(c => c.script === 'restore-snapshot.ps1').length, 1);
+});
+test('active guided operation excludes manual, scheduled and legacy operations',async t=>{
+  const h=harness(t);
+  const sender=vm.runInContext(`
+    app.isPackaged=true;
+    mainWindow={webContents:{isDestroyed:()=>false,mainFrame:{url:require('url').pathToFileURL(path.join(APP_ROOT,'index.html')).href}}};
+    globalThis.started=[];
+    backupController.tick=async()=>{started.push('scheduled');throw Error('stop')};
+    backupService.runBackup=async()=>{started.push('manual');throw Error('stop')};
+    assertLegacyAction=()=>{started.push('legacy');throw Error('stop')};
+    globalThis.releasePicker=null;
+    dialog.showOpenDialog=()=>new Promise(resolve=>{releasePicker=()=>resolve({canceled:true})});
+    mainWindow.webContents`,h.context);
+  const active=h.handlers.get('recovery:choose')({sender,senderFrame:sender.mainFrame});
+  await new Promise(resolve=>setImmediate(resolve));
+  const tasks=Promise.allSettled([h.invoke('backup:run'),h.context.scheduledTick('timer'),h.invoke('restore:run')]);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual([...h.context.started],[]);
+  h.context.releasePicker();
+  await active;
+  await tasks;
+  assert.deepEqual([...h.context.started],['manual','scheduled','legacy']);
+});
+test('recovery accepts only main app frame; shares backup queue and cleans up private requests without saving state',async t=>{
+  const h=harness(t);
+  const choose=h.handlers.get('recovery:choose');
+  assert.equal(typeof choose,'function');
+  const sender=vm.runInContext(`
+    dialog.showOpenDialog=async()=>({filePaths:['X:\\\\']});
+    mainWindow={webContents:{isDestroyed:()=>false,mainFrame:{url:require('url').pathToFileURL(path.join(APP_ROOT,'index.html')).href}}};
+    mainWindow.webContents`,h.context);
+  assert.equal((await choose({sender,senderFrame:{}})).ok,false);
+  const event={sender,senderFrame:sender.mainFrame};
+  assert.equal((await choose(event,{path:'X:'})).ok,false);
+  const release=vm.runInContext('new Promise(resolve=>withMainBackupOperation(()=>new Promise(done=>resolve(done))))',h.context);
+  const unlock=await release;
+  const pending=choose(event);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.calls.length,0);
+  unlock();
+  assert.equal((await pending).ok,true);
+  assert.equal(h.calls.length,1);
+  const {request,file,args}=h.calls[0];
+  assert.equal(request.action,'discover');
+  assert.equal(path.basename(args[args.indexOf('-File')+1]),'guided-restore.ps1');
+  assert.equal(fs.existsSync(file),false);
+  assert.deepEqual(h.readConfig(),h.config);
+  assert.equal(fs.readFileSync(path.join(h.root,'status.json'),'utf8'),'{}');
 });
 test('v2 tray does not treat raw worker or historical legacy status as confirmed success', async t => {
   const h = harness(t);
