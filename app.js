@@ -287,7 +287,7 @@ function normalizeConfig(config) {
   const normalizedSupport = {
     name: String(config.support?.name || config.businessName || "One Bite Technology").trim(),
     phone: String(config.support?.phone || "").trim(),
-    email: String(config.support?.email || "jeff@onebitetechnology.ca").trim(),
+    email: String(config.support?.email || "info@onebitetechnology.ca").trim(),
     contactUrl: String(config.support?.contactUrl || "").trim()
   };
 
@@ -2032,9 +2032,68 @@ async function reviewAutomatic() {
   });
 }
 
-function openHealthHelp() {
-  openSettingsDrawer("support-section");
+const supportDialog = document.getElementById("support-dialog");
+const supportDraft = document.getElementById("support-draft");
+const supportContact = document.getElementById("support-contact");
+const supportFeedback = document.getElementById("support-feedback");
+const supportPreview = document.getElementById("support-preview");
+const supportCancel = document.getElementById("support-cancel");
+let supportSession;
+
+async function openHealthHelp() {
+  if (supportDialog.open) return;
+  const session = supportSession = {};
+  const details = document.getElementById("support-details");
+  details.textContent = "One Bite Technology · 587-290-0200 · info@onebitetechnology.ca";
+  supportDraft.disabled = supportContact.hidden = true;
+  supportContact.disabled = false;
+  supportPreview.value = "";
+  supportFeedback.textContent = "Preparing preview…";
+  supportDialog.showModal();
+  supportCancel.focus();
+  try {
+    const preview = await window.onebiteDesktop.prepareSupport();
+    if (session !== supportSession) return window.onebiteDesktop.cancelSupport(preview.id);
+    const {contacts, subject, body} = preview;
+    session.id = preview.id;
+    details.textContent = contacts.name + " · " + contacts.phone + " · " + contacts.email;
+    supportContact.textContent = "Visit " + contacts.contactUrl;
+    supportPreview.value = "To: " + contacts.email + "\nSubject: " + subject + "\n\n" + body;
+    supportDraft.disabled = supportContact.hidden = false;
+    supportFeedback.textContent = "";
+  } catch {
+    if (session === supportSession) supportFeedback.textContent = "Preview unavailable. Call or email us directly.";
+  }
 }
+
+function cancelHelp(event) {
+  event.preventDefault?.();
+  const id = supportSession?.id;
+  supportSession = null;
+  supportDialog.close();
+  if (id) return window.onebiteDesktop.cancelSupport(id);
+}
+
+async function launchHelp(mail) {
+  const session = supportSession;
+  if (!session?.id) return;
+  if (mail) supportDraft.disabled = supportContact.disabled = true;
+  let opened = false;
+  try {
+    opened = mail ? await window.onebiteDesktop.openDraft(session.id) : await window.onebiteDesktop.openContact(session.id);
+  } catch { /* Keep the copyable preview available. */ }
+  if (supportSession !== session) return;
+  supportFeedback.textContent = !opened ? "Could not open. Check the contact details, then copy the preview or call us."
+    : mail ? "If no draft appeared, copy the preview or call us." : "Contact page requested.";
+}
+
+supportCancel.addEventListener("click", cancelHelp);
+supportDialog.addEventListener("cancel", cancelHelp);
+supportDraft.addEventListener("click", () => launchHelp(true));
+supportContact.addEventListener("click", () => launchHelp(false));
+document.getElementById("result-help").addEventListener("click", openHealthHelp);
+document.getElementById("automatic-help").addEventListener("click", openHealthHelp);
+window.onebiteDesktop?.onSupport?.(openHealthHelp);
 
 function renderBetaControls() {
   if (!state.config) return;
@@ -3155,22 +3214,6 @@ async function openLogsFolder() {
   });
 }
 
-async function openSupportEmail() {
-  if (!window.onebiteDesktop?.openSupportEmail) {
-    showResultModal({
-      title: "Support Request",
-      message: "Support email is available in the installed desktop app. Include your app version, a description of the problem or request, and attach any relevant logs."
-    });
-    return;
-  }
-
-  const payload = await window.onebiteDesktop.openSupportEmail();
-  showResultModal({
-    title: payload.ok ? "Support Email Ready" : "Support Request",
-    message: payload.message || "The support email could not be prepared."
-  });
-}
-
 async function browseDestinationFolder() {
   if (!window.onebiteDesktop?.pickDestinationFolder) {
     el.destinationPickedSummary.textContent = "Destination browsing is available in the installed desktop app.";
@@ -3515,14 +3558,7 @@ el.installUpdate.addEventListener("click", () => {
     el.updateStatus.textContent = error.message;
   });
 });
-el.reportIssue.addEventListener("click", () => {
-  openSupportEmail().catch((error) => {
-    showResultModal({
-      title: "Support Request",
-      message: error.message
-    });
-  });
-});
+el.reportIssue.addEventListener("click", openHealthHelp);
 el.resultModalClose.addEventListener("click", closeResultModal);
 const handleBrowseDestination = () => {
   browseDestinationFolder().catch((error) => {
@@ -3545,7 +3581,7 @@ if (el.openRestore) {
 el.closeSettings.addEventListener("click", closeSettingsDrawer);
 el.settingsDrawer.querySelector(".settings-backdrop")?.addEventListener("click", closeSettingsDrawer);
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !el.settingsDrawer.hidden) {
+  if (event.key === "Escape" && !supportDialog.open && !el.settingsDrawer.hidden) {
     closeSettingsDrawer();
   }
 });

@@ -47,7 +47,8 @@ test('stable config preserves existing stable metadata behavior', async () => {
 });
 test('packaging includes new policy modules and complete Windows resources', () => {
   const builder = config('1.0.10-beta.70');
-  for (const name of ['backup-safety.js', 'backup-format.js', 'backup-catalog.js', 'backup-service.js', 'backup-view.js']) {
+  for (const name of ['backup-safety.js', 'backup-format.js', 'backup-catalog.js', 'backup-service.js', 'backup-view.js',
+    'backup-health.js', 'backup-controller.js', 'health-runtime.js', 'customer-care.js']) {
     assert.ok(builder.files.includes(name), name);
   }
   assert.ok(builder.extraResources.some(resource => resource.from === 'windows' && resource.to === 'windows' && !resource.filter));

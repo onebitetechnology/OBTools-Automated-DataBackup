@@ -218,6 +218,9 @@ test('failed checker removal shows a specific retry while backups stay off',asyn
 });
 
 class Element {
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  focus() { this.focused = true; }
   constructor(id = '') { this.id = id; this.children = []; this.listeners = {}; this.hidden = false; this.value = ''; this.textContent = ''; this.checked = false; this.disabled = false; this.style = {}; this.dataset = {}; this.nodes = new Map(); this.classList = { add() {}, remove() {}, toggle() {} }; this.content = this; }
   set innerHTML(value) { this.children = []; this.value = ''; }
   get innerHTML() { return ''; }
@@ -232,6 +235,30 @@ class Element {
   setAttribute() {}
   async click() { if (!this.disabled) { await this.listeners.click?.({ target: this }); await this.onclick?.(); } }
 }
+test('dashboard, result, tray and report show a cancellable preview without replacing warning actions',async()=>{
+  const h=renderer(); await settle();
+  h.run("showResultModal({title:'Warning', message:'Try again',secondaryAction:{label:'Retry', action:async()=>{}}})");
+  const events=[];
+  h.api.prepareSupport=async()=>({id:'preview',contacts:{name:'Shop',phone:'123',email:'care@example.ca',contactUrl:'https://example.ca/'},subject:'Request',body:'Safe details'});
+  h.api.cancelSupport=id=>events.push(['cancel',id]);
+  h.api.openDraft=async id=>{events.push(['draft',id]);return false;};
+  for (const entry of ['health-help','result-help','automatic-help','report-issue','tray']) {
+    if (entry==='tray') await h.subscriptions.support();
+    else await h.node(entry).click();
+    assert.equal(h.node('support-dialog').open,true);
+    assert.equal(h.node('support-cancel').focused,true);
+    assert.match(h.node('support-preview').value,/care@example.ca[\s\S]*Request[\s\S]*Safe details/);
+    await h.node('support-dialog').listeners.cancel({preventDefault(){}});
+    assert.equal(h.node('support-dialog').open,false);
+  }
+  assert.deepEqual(events,Array(5).fill(['cancel','preview']));
+  assert.equal(h.node('result-modal-secondary').textContent,'Retry');
+  await h.node('health-help').click();
+  await h.node('support-draft').click();
+  assert.deepEqual(events.at(-1),['draft','preview']);
+  assert.match(h.node('support-feedback').textContent,/copy/i);
+  assert.equal(h.node('support-dialog').open,true);
+});
 const settle = async () => { for (let i = 0; i < 12; i++) await new Promise(setImmediate); };
 function renderer(payload = fixture(), desktop = true) {
   const nodes = new Map(), calls = [], subscriptions = {};
@@ -241,6 +268,7 @@ function renderer(payload = fixture(), desktop = true) {
   const api = { getState: async () => JSON.parse(JSON.stringify(payload)), saveConfig: async config => ({ ...payload, config }), analyzeStorage: async () => ({ storage: { requiredBytes: 123456 } }), refreshBackups: async () => JSON.parse(JSON.stringify(payload)),
     enrollIncrementalTest: async request => { calls.push(['enroll', request]); return payload; }, openBackupLocation: async request => { calls.push(['open', request]); return { opened: true }; },
     runBackup: async () => { calls.push(['backup']); return payload; }, planRestore: async request => { calls.push(['plan', request]); return { plan: { sourceFiles: 1 } }; }, restoreSnapshot: async request => { calls.push(['restore', request]); return {}; },
+    onSupport:fn=>{subscriptions.support=fn;},
     onBackupProgress: fn => { subscriptions.progress = fn; }, onStatusChanged: fn => { subscriptions.status = fn; } };
   const context = vm.createContext({ window: desktop ? { onebiteDesktop: api } : {}, document: { getElementById: node, createElement: () => new Element(), body: new Element(), addEventListener() {}, querySelectorAll: () => [] }, console, Intl, Date, setTimeout: () => 0, clearTimeout() {}, setInterval: () => 1, clearInterval() {}, fetch: async () => ({ ok: true, json: async () => payload }) });
   // Execute the actual page's script order, not a test-only order which could

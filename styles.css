@@ -1693,6 +1693,30 @@ select:focus {
   margin: 0;
 }
 
+#support-dialog {
+  width: min(36rem, 90vw);
+  background: var(--panel-strong);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 1.5rem;
+  overflow-wrap: anywhere;
+}
+#support-dialog::backdrop { background: rgba(0, 6, 22, .75); }
+#support-contact { white-space: normal; max-width: 100%; }
+#support-preview {
+  width: 100%;
+  margin-top: .5rem;
+  padding: .75rem;
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  font: inherit;
+  user-select: text;
+}
+#support-dialog :focus-visible { outline: 3px solid var(--brand); outline-offset: 3px; }
+
 .terms-actions {
   display: flex;
   justify-content: flex-end;

@@ -336,6 +336,7 @@
                     <div class="settings-inline-actions">
                       <button id="automatic-review" class="primary" type="button">Review automatic backups</button>
                       <button id="automatic-off" class="secondary" type="button">Turn off automatic backups</button>
+                      <button id="automatic-help" class="secondary" type="button">Get help</button>
                     </div>
                     <p class="hint">These controls work separately from Save settings. Review to confirm any changes.</p>
                   </section>
@@ -433,7 +434,7 @@
                       <input id="support-url" type="url" placeholder="https://example.com/contact">
                     </label>
                   </div>
-                  <p class="hint">If a contact page is entered, notifications can send users there. If not, the app falls back to the support email address when possible.</p>
+                  <p class="hint">Use an HTTPS page without query parameters. Missing or invalid contacts use One Bite defaults. Save changes before opening help.</p>
                 </div>
               </section>
 
@@ -503,7 +504,7 @@
                       <div class="maintenance-tool-grid">
                         <div class="maintenance-tool">
                           <button id="report-issue" class="ghost" type="button">Request a feature or report a bug</button>
-                          <p class="hint">Create a support-ready email and open the logs folder so the user can attach diagnostic files.</p>
+                          <p class="hint">Preview a private support email. No logs are attached.</p>
                         </div>
                       </div>
                     </div>
@@ -621,6 +622,20 @@
       </section>
     </div>
 
+    <dialog id="support-dialog" aria-labelledby="support-title">
+      <h2 id="support-title">Need help?</h2>
+      <p id="support-details"></p>
+      <button id="support-contact" type="button" class="secondary"></button>
+      <p>Review the email below. You can edit it in your mail app. DataSafe never sends it or attaches logs.</p>
+      <label for="support-preview">Email preview · select and copy if you prefer</label>
+      <textarea id="support-preview" rows="13" readonly></textarea>
+      <p role="status" id="support-feedback"></p>
+      <div class="terms-actions">
+        <button id="support-cancel" type="button" class="secondary" autofocus>Cancel</button>
+        <button id="support-draft" type="button" class="primary">Open editable email</button>
+      </div>
+    </dialog>
+
     <div id="result-modal" class="terms-gate" hidden>
       <div class="terms-backdrop"></div>
       <section class="terms-modal result-modal">
@@ -645,6 +660,7 @@
         </div>
         <ul id="result-modal-list" class="recommendations result-list"></ul>
         <div class="terms-actions result-actions">
+          <button id="result-help" class="secondary" type="button">Get help</button>
           <button id="result-modal-secondary" class="secondary" type="button" hidden>Open OneDrive</button>
           <button id="result-modal-close" class="primary" type="button">Close</button>
         </div>

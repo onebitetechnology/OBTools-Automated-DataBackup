@@ -5,6 +5,7 @@ const { automationStore, healthTasks, serializeReader, startHealthRuntime, creat
 const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
+const {createCustomerCare, contactsFor} = require('./customer-care');
 const path = require("path");
 const { spawn } = require("child_process");
 const { inspectSnapshotsAtBaseRoot } = require("./backup-safety");
@@ -125,19 +126,6 @@ function showMainWindow() {
     mainWindow.restore();
   }
   mainWindow.focus();
-}
-
-function readLogTail(filePath, maxLines = 80) {
-  if (!fs.existsSync(filePath)) {
-    return "File not found.";
-  }
-
-  try {
-    const lines = fs.readFileSync(filePath, "utf8").replace(/\r/g, "").split("\n").filter(Boolean);
-    return lines.slice(-maxLines).join("\n") || "File is empty.";
-  } catch (error) {
-    return `Could not read log: ${error.message}`;
-  }
 }
 
 app.disableHardwareAcceleration();
@@ -338,12 +326,7 @@ function normalizeConfigForMain(config) {
     normalizedRetention.days = 1;
   }
 
-  const normalizedSupport = {
-    name: String(config?.support?.name || config?.businessName || "One Bite Technology").trim(),
-    phone: String(config?.support?.phone || "").trim(),
-    email: String(config?.support?.email || "jeff@onebitetechnology.ca").trim(),
-    contactUrl: String(config?.support?.contactUrl || "").trim()
-  };
+  const normalizedSupport = contactsFor(config?.support);
 
   const normalizedLicensing = {
     enabled: false,
@@ -613,16 +596,6 @@ function appMeta() {
   };
 }
 
-function supportContact(config = null) {
-  const normalized = normalizeConfigForMain(config || {});
-  return normalized.support || {
-    name: normalized.businessName || "One Bite Technology",
-    phone: "",
-    email: "jeff@onebitetechnology.ca",
-    contactUrl: ""
-  };
-}
-
 function automationSettingsChanged(previousConfig, nextConfig) {
   return Boolean(
     previousConfig?.schedule?.enabled !== nextConfig?.schedule?.enabled ||
@@ -655,34 +628,7 @@ function summarizeProtectionForTray(config, status) {
 }
 
 function contactSupportFromTray() {
-  try {
-    const { configPath } = dataPaths();
-    const config = normalizeConfigForMain(readJson(configPath));
-    const support = supportContact(config);
-
-    if (support.contactUrl && /^https:\/\//i.test(support.contactUrl)) {
-      shell.openExternal(support.contactUrl);
-      return;
-    }
-
-    if (support.email) {
-      const subject = encodeURIComponent(`DataSafe Support Request (${app.getVersion()})`);
-      const body = encodeURIComponent([
-        `Hi ${support.name || "Support Team"},`,
-        "",
-        "I need help with DataSafe on this PC.",
-        "",
-        `App version: ${app.getVersion()}`,
-        ""
-      ].join("\n"));
-      shell.openExternal(`mailto:${support.email}?subject=${subject}&body=${body}`);
-      return;
-    }
-  } catch (error) {
-    writeLauncherLog(`Tray support action failed: ${error.message}`);
-  }
-
-  showMainWindow();
+  openGuidance('support:show');
 }
 
 function updateTrayStatus({ notify = false } = {}) {
@@ -780,81 +726,6 @@ function ensureTray() {
   } catch (error) {
     writeLauncherLog(`Tray initialization failed: ${error.message}`);
   }
-}
-
-function buildSupportBundle(config, status) {
-  const { userDataDir } = dataPaths();
-  const bundlePath = path.join(userDataDir, "obtools-support-request.txt");
-  const runtimePath = runtimeLogPath();
-  const launcherPath = launcherLogPath();
-  const osLabel = `${os.type()} ${os.release()} (${os.arch()})`;
-  const channel = sanitizeUpdateChannel(config?.updates?.channel, app.getVersion());
-  const destinationRoot = resolveDestinationBasePath(config?.destination) || "Not configured";
-  const enabledJobs = (config?.jobs || []).filter((job) => job.enabled).map((job) => `${job.name || "Unnamed"} :: ${job.path || "(empty path)"}`);
-  const recentSnapshots = (status?.recentSnapshots || []).slice(0, 5);
-  const support = supportContact(config);
-
-  const bundle = [
-    "DataSafe Support Request",
-    "=======================================",
-    "",
-    `Generated: ${new Date().toISOString()}`,
-    `App version: ${app.getVersion()}`,
-    `Update channel: ${channel}`,
-    `Platform: ${process.platform}`,
-    `OS: ${osLabel}`,
-    `Support name: ${support.name || "Not configured"}`,
-    `Support phone: ${support.phone || "Not configured"}`,
-    `Support email: ${support.email || "Not configured"}`,
-    `Support link: ${support.contactUrl || "Not configured"}`,
-    `Licensing enabled: ${config?.licensing?.enabled ? "Yes" : "No (testing mode)"}`,
-    `Licensing service URL: ${config?.licensing?.serviceUrl || "Not configured"}`,
-    `Licensing customer reference: ${config?.licensing?.customerReference || "Not configured"}`,
-    `Licensing status: ${status?.licensing?.state || "disabled"}`,
-    "",
-    "Current backup status",
-    "---------------------",
-    `Last backup at: ${status?.lastBackupAt || "Never"}`,
-    `Last backup result: ${status?.lastBackupResult || "unknown"}`,
-    `Last backup message: ${status?.lastBackupMessage || "None"}`,
-    `Destination status: ${status?.destinationStatus || "Unknown"}`,
-    `Cloud summary: ${status?.cloud?.summary || "Not checked"}`,
-    "",
-    "Configured backup destination",
-    "-----------------------------",
-    `Resolved destination: ${destinationRoot}`,
-    `Folder mode: ${config?.destination?.folderMode || "managed"}`,
-    `Retention plan: ${retentionSummary(config?.retention)}`,
-    "",
-    "Enabled backup items",
-    "--------------------",
-    ...(enabledJobs.length ? enabledJobs : ["None"]),
-    "",
-    "Recent snapshots",
-    "----------------",
-    ...(recentSnapshots.length ? recentSnapshots : ["None"]),
-    "",
-    `Logs folder: ${userDataDir}`,
-    `Runtime log: ${runtimePath}`,
-    `Launcher log: ${launcherPath}`,
-    "",
-    "Recent runtime log lines",
-    "------------------------",
-    readLogTail(runtimePath, 80),
-    "",
-    "Recent launcher log lines",
-    "-------------------------",
-    readLogTail(launcherPath, 80),
-    ""
-  ].join("\n");
-
-  fs.writeFileSync(bundlePath, bundle, "utf8");
-  return {
-    bundlePath,
-    userDataDir,
-    runtimePath,
-    launcherPath
-  };
 }
 
 function deriveDestinationStatus(message, ok) {
@@ -1989,14 +1860,15 @@ const backupService = createBackupService({
   now: () => new Date(), newId: () => crypto.randomUUID()
 });
 
-const alerts = createAlerts(Notification, () => {
+function openGuidance(channel) {
   healthRuntime.open();
   const contents = mainWindow?.webContents;
   if (!contents) return;
-  const guide = () => { if (!contents.isDestroyed()) contents.send('health:guide'); };
+  const guide = () => { if (!contents.isDestroyed()) contents.send(channel); };
   if (contents.isLoadingMainFrame()) contents.once('did-finish-load', guide);
   else guide();
-});
+}
+const alerts = createAlerts(Notification, () => openGuidance('health:guide'));
 const backupController = createBackupController({
   service: backupService,
   now: () => new Date(),
@@ -2978,84 +2850,52 @@ ipcMain.handle("updates:open-releases", async () => {
   }
 });
 
-ipcMain.handle("support:open-email", async () => {
+const customerCare = createCustomerCare({
+  readSupport: () => readJson(dataPaths().configPath).support,
+  hasMail: () => Boolean(app.getApplicationNameForProtocol('mailto:')),
+  openExternal: url => shell.openExternal(url)
+});
+
+async function supportState() {
+  const config = readJson(dataPaths().configPath);
+  const status = readJson(dataPaths().statusPath);
+  const incremental = getBackupFormat(config) === 2;
+  const projection = incremental ? await backupService.getState() : {};
+  const catalog = projection.catalog;
+  if (catalog && catalog.destinationId !== config.destination.id) return {};
+  const health = incremental ? await backupController.getHealth(projection) : {
+    ...summarizeProtectionForTray(config, status), enabled:config.schedule?.enabled === true, schedule:config.schedule
+  };
+  const attempt = incremental ? projection.lastAttempt : {outcome:status.lastBackupResult};
+  const connected = incremental
+    ? catalog?.connection === 'connected' && catalog.volumeMatch === true && !catalog.lastKnown
+    : status.destinationStatus === 'Connected';
+  const drive = health.issues.find(issue => ['offline','wrong-drive'].includes(issue)) || (connected ? 'connected' : 'unknown');
+  let freeBytes;
+  const root = resolveDestinationRoot(config.destination);
+  if (drive === 'connected' && /^[a-z]:\\$/i.test(root)) {
+    try {
+      const stats = await fs.promises.statfs(root);
+      freeBytes = stats.bavail * stats.bsize;
+    } catch { /* Show unknown rather than guessing. */ }
+  }
+  return {health, attempt, drive, freeBytes};
+}
+
+let supportRevision = 0;
+ipcMain.handle('support:prepare', async () => {
+  const revision = ++supportRevision;
   try {
-    const { configPath, statusPath, userDataDir } = dataPaths();
-    const config = normalizeConfigForMain(readJson(configPath));
-    const status = reconcileStatusWithDisk(config, readJson(statusPath));
-    const supportBundle = buildSupportBundle(config, status);
-    const support = supportContact(config);
-    const channel = sanitizeUpdateChannel(config?.updates?.channel, app.getVersion());
-
-    const subject = encodeURIComponent(`DataSafe Feature Request / Bug Report (${app.getVersion()})`);
-    const body = encodeURIComponent([
-      `Hi ${support.name || "Support Team"},`,
-      "",
-      "Please describe the feature request or bug below:",
-      "",
-      "What happened:",
-      "",
-      "What you expected:",
-      "",
-      "Steps to reproduce (if applicable):",
-      "",
-      "Please attach these files from the logs folder if possible:",
-      `- ${path.basename(supportBundle.bundlePath)}`,
-      `- ${path.basename(supportBundle.runtimePath)}`,
-      `- ${path.basename(supportBundle.launcherPath)}`,
-      "",
-      `App version: ${app.getVersion()}`,
-      `Update channel: ${channel}`,
-      `Logs folder: ${userDataDir}`,
-      `Support phone: ${support.phone || "Not configured"}`,
-      "",
-      "The app has already created a support summary file in that folder to make this easier.",
-      ""
-    ].join("\n"));
-
-    await shell.openPath(userDataDir);
-    const mailClient = support.email && process.platform === "win32"
-      ? app.getApplicationNameForProtocol("mailto:") || ""
-      : support.email
-        ? "default-mail-client"
-        : "";
-
-    if (support.email && mailClient) {
-      await shell.openExternal(`mailto:${support.email}?subject=${subject}&body=${body}`);
-      return {
-        ok: true,
-        message: `Prepared a support email for ${support.name || "your support team"} and opened the logs folder. Please attach ${path.basename(supportBundle.bundlePath)} plus any relevant log files from ${userDataDir}.`
-      };
-    }
-
-    if (support.contactUrl) {
-      await shell.openExternal(support.contactUrl);
-      return {
-        ok: true,
-        message: `Opened the support link for ${support.name || "your support team"} and the logs folder. If needed, copy the details from ${path.basename(supportBundle.bundlePath)} into the web contact form and attach the log files from ${userDataDir}.`
-      };
-    }
-
-    return {
-      ok: true,
-      message: `Opened the logs folder and prepared ${path.basename(supportBundle.bundlePath)}. Email ${support.email || "your support team"}${support.phone ? ` or call ${support.phone}` : ""} and include your app version plus the files from ${userDataDir}.`
-    };
-  } catch (error) {
-    const config = (() => {
-      try {
-        const { configPath } = dataPaths();
-        return normalizeConfigForMain(readJson(configPath));
-      } catch (_innerError) {
-        return normalizeConfigForMain({});
-      }
-    })();
-    const support = supportContact(config);
-    return {
-      ok: false,
-      message: `Could not prepare the support request automatically. Please contact ${support.name || "your support team"}${support.email ? ` at ${support.email}` : ""}${support.phone ? ` or ${support.phone}` : ""}${support.contactUrl ? `, or use ${support.contactUrl}` : ""}, and include your app version plus the files from the logs folder. ${error.message}`
-    };
+    const state = await supportState().catch(() => ({}));
+    if (revision !== supportRevision) throw Error();
+    return customerCare.prepareSupport({...state, version:app.getVersion(), windows:os.release()});
+  } catch {
+    throw Error('Could not prepare support details.');
   }
 });
+ipcMain.handle('support:cancel', (_event,id) => customerCare.cancelSupport(id));
+ipcMain.handle('support:draft', (_event,id) => customerCare.openDraft(id));
+ipcMain.handle('support:contact', (_event,id) => customerCare.openContact(id));
 
 ipcMain.handle("logs:open-folder", async () => {
   const { userDataDir } = dataPaths();

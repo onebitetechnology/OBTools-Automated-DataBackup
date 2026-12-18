@@ -21,6 +21,7 @@ module.exports = {
     "backup-health.js",
     "backup-controller.js",
     "health-runtime.js",
+    "customer-care.js",
     "backup-view.js",
     "index.html",
     "main.js",

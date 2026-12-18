@@ -23,7 +23,15 @@ contextBridge.exposeInMainWorld("onebiteDesktop", {
   downloadUpdate: () => ipcRenderer.invoke("updates:download"),
   installUpdate: () => ipcRenderer.invoke("updates:install"),
   openReleasesPage: () => ipcRenderer.invoke("updates:open-releases"),
-  openSupportEmail: () => ipcRenderer.invoke("support:open-email"),
+  prepareSupport: () => ipcRenderer.invoke("support:prepare"),
+  openDraft: id => ipcRenderer.invoke("support:draft", id),
+  openContact: id => ipcRenderer.invoke("support:contact", id),
+  cancelSupport: id => ipcRenderer.invoke("support:cancel", id),
+  onSupport: callback => {
+    const listener = () => callback();
+    ipcRenderer.on("support:show", listener);
+    return () => ipcRenderer.removeListener("support:show", listener);
+  },
   openLogsFolder: () => ipcRenderer.invoke("logs:open-folder"),
   onUpdateStatus: (callback) => {
     const listener = (_event, status) => callback(status);
