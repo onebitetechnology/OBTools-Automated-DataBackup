@@ -16,10 +16,32 @@ function Assert-DataSafeRecoveryRelative($Value) {
   }
 }
 
-function Get-DataSafeRecoveryChildren($Path,[int]$Max) {
+function Assert-DataSafeRecoverySources($Manifest) {
+  foreach ($source in $Manifest.sources) {
+    # Check short-name suffixes lexically; the original drive may belong to another PC.
+    if ($source.path -match '~[0-9]+(?:\.|[\\/]|$)') { throw 'Ambiguous source alias.' }
+  }
+}
+
+$script:RecoveryCapacityIssues=@{
+  RecordLimit='A backup record exceeds the 32 MiB guided restore limit.'
+  CombinedLimit='Combined backup records exceed the 256 MiB guided restore limit.'
+  CountLimit='Guided restore supports up to 4096 backup records per metadata folder.'
+}
+
+function Get-DataSafeRecoveryBudget([long]$Remaining,[long]$Size) {
+  if ($Size -gt 32MB) { throw 'RecordLimit' }
+  if ($Size -gt $Remaining) { throw 'CombinedLimit' }
+  return $Remaining-$Size
+}
+
+function Get-DataSafeRecoveryChildren($Path,[int]$Max,[switch]$Metadata) {
   Assert-DataSafeNoReparsePath $Path
   foreach ($child in [IO.Directory]::EnumerateFileSystemEntries((ConvertTo-DataSafeExtendedPath $Path))) {
-    if (--$Max -lt 0) { throw 'Too many backup records.' }
+    if (--$Max -lt 0) {
+      if ($Metadata) { throw 'CountLimit' }
+      throw 'Too many backup records.'
+    }
     ConvertFrom-DataSafeExtendedPath $child
   }
 }
@@ -89,7 +111,11 @@ function New-DataSafeRecoveryEntry($Repo,$Entry,$Group,$Version,$Date,$Location,
       $available=$null -ne $file -and $file.Length -eq $Entry.length
     }
   } catch { $available=$false }
-  $source=$Entry.versionLocation.Substring(14,$Entry.versionLocation.Length-15-$Entry.relativePath.Length)
+  $prefix='Latest Backup/'
+  $suffix='/'+$Entry.relativePath
+  if (-not $Entry.versionLocation.StartsWith($prefix,[StringComparison]::Ordinal) -or
+      -not $Entry.versionLocation.EndsWith($suffix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid source location.' }
+  $source=$Entry.versionLocation.Substring($prefix.Length,$Entry.versionLocation.Length-$prefix.Length-$suffix.Length)
   [pscustomobject]@{
     key=Get-DataSafeAppOpaqueId ($Repo.ComputerId+'|'+$TransactionId+'|'+$Location)
     group=$Group; source=$source; relativePath=$Entry.relativePath; kind=$Entry.entryType
@@ -109,27 +135,24 @@ function Read-DataSafeRecoverySet($Repo,$Pc) {
   $journals=@{}
   $budget=256MB
   foreach ($dir in $Repo.ManifestRoot,$Repo.TransactionRoot) {
-    foreach ($path in @(Get-DataSafeRecoveryChildren $dir 4096 | Sort-Object)) {
+    foreach ($path in @(Get-DataSafeRecoveryChildren $dir 4096 -Metadata | Sort-Object)) {
       $leaf=[IO.Path]::GetFileName($path)
       if ($leaf -cnotmatch '\A[0-9a-f-]{36}\.json\z') { throw 'Unexpected metadata.' }
       Assert-DataSafeComputerId $leaf.Substring(0,36)
       Assert-DataSafeNoReparsePath $path
       $size=[IO.FileInfo]::new((ConvertTo-DataSafeExtendedPath $path)).Length
-      $budget-=$size
-      if ($size -gt 32MB -or $budget -lt 0) { throw 'Oversized metadata.' }
+      $budget=Get-DataSafeRecoveryBudget $budget $size
       if ($dir -eq $Repo.ManifestRoot) {
         $manifest=Read-DataSafeRecoveryRecord $path
         Assert-DataSafeTransactionManifestFields $manifest
-        foreach ($source in $manifest.sources) {
-          if ($source.path -match '~') { throw 'Ambiguous source alias.' }
-        }
+        Assert-DataSafeRecoverySources $manifest
         continue
       }
       $tx=Read-DataSafeRecoveryRecord $path
       if ($tx.state -cnotin 'committed','rolledBack') { throw 'Unresolved transaction.' }
       foreach ($m in $tx.previousManifest,$tx.currentManifest) {
         if ($null -eq $m) { continue }
-        foreach ($source in $m.sources) { if ($source.path -match '~') { throw 'Ambiguous source alias.' } }
+        Assert-DataSafeRecoverySources $m
         foreach ($entry in $m.entries) { Assert-DataSafeRecoveryRelative $entry.versionLocation }
       }
       $snapshot=ConvertTo-Json (ConvertTo-DataSafeValidatedManifest $tx.currentManifest) -Depth 12 -Compress
@@ -206,7 +229,12 @@ function Get-DataSafeRecoveryIndex([string]$DriveRoot) {
       Read-DataSafeRecoverySet (Read-DataSafeRepository $root) $pc
     } catch {
       Write-Verbose "$($_.Exception.Message) $($_.ScriptStackTrace)"
-      $pc.issues=@('This backup is incomplete, busy or unreadable. Reconnect the drive or finish any backup, then refresh.')
+      if ($script:RecoveryCapacityIssues.ContainsKey($_.Exception.Message)) {
+        $pc.state='capacity'
+        $pc.issues=@($script:RecoveryCapacityIssues[$_.Exception.Message])
+      } else {
+        $pc.issues=@('This backup is incomplete, busy or unreadable. Reconnect the drive or finish any backup, then refresh.')
+      }
     }
   }
   return [pscustomobject]@{volumeId=$volume;pcs=$pcs.ToArray()}

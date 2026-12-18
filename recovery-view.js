@@ -158,7 +158,9 @@ function createRecoveryView({document, desktop, getHelp}) {
         list();
       }, "recover-route");
       pick.disabled = item.state !== "ready";
-      if (pick.disabled) warn("This backup is incomplete or unreadable. Reconnect the drive or choose another backup.");
+      if (item.state === "capacity") {
+        warn("This backup is too large for guided restore in this beta. In File Explorer, open DataSafe Backups on the backup drive, then the computer folder. Copy files from Latest Backup or individual older copies from Earlier Versions to a new local folder. Manual copies are not verified by DataSafe.");
+      } else if (pick.disabled) warn("This backup is incomplete or unreadable. Reconnect the drive or choose another backup.");
       issues(item.issues);
     });
     button(actions, "Refresh or change drive", choose);

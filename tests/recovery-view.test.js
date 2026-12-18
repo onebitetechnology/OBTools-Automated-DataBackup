@@ -86,6 +86,18 @@ test('dashboard and Settings open before any saved setup loads; Escape closes an
   }
 });
 
+test('capacity explains manual recovery without suggesting damage or opening anything',async()=>{
+  const h=fixture({chooseRecoveryDrive:async()=>({ok:true,sessionId:'session',pcs:[
+    {name:'Office',state:'capacity',issues:['Backup records exceed 256 MiB.']}
+  ]})});
+  await h.click('Recover an earlier version');
+  assert.ok(h.find('Office').disabled);
+  assert.match(h.text(),/256 MiB/);
+  assert.match(h.text(),/File Explorer.*DataSafe Backups.*Latest Backup.*Earlier Versions/);
+  assert.doesNotMatch(h.text(),/reconnect|incomplete|damaged|unreadable/i);
+  assert.deepEqual(h.calls,[]);
+});
+
 test('history keeps selections across search pages and uses the chosen same-name PC',async()=>{
   const h=fixture({listRecovery:async p=>{
     h.calls.push(p);

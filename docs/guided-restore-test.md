@@ -5,6 +5,23 @@ incremental backup (format 2), and a local, nonsynced destination on a different
 volume. Never disconnect a working backup, change a customer's settings or
 delete real files to simulate a failure.
 
+### Guided restore capacity in this beta
+
+For each PC, guided restore reads up to 4096 records in each of the manifests
+and transactions folders, up to 32 MiB per record and 256 MiB combined across
+both folders. These limits apply to backup metadata, not the size of your
+personal files. Even healthy backups can exceed them as history grows.
+
+On a disposable set above a limit, check that the PC is disabled, the limit is
+identified and no damage or reconnect warning appears. Nothing should open
+automatically. In File Explorer, open DataSafe Backups on the drive, then the
+computer folder. Copy (don't move) files from Latest Backup to a new local
+folder. Earlier Versions contains individual older copies, not full snapshots.
+Manual copies lack guided hash verification. Do not delete backup records to
+reduce the size.
+
+### Recovery walkthrough
+
 1. Prepare two completed test backups. In the first, include a nested file, an
    empty folder, a document containing “first” and another containing “keep”.
    In the test source only, change “first” to “second” and remove the “keep”

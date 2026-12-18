@@ -139,6 +139,45 @@ function Test-GuidedIndex {
     }
   } finally { Remove-AppFixture $f }
 }
+if ('Tilde' -match $CasePattern) {
+  $f=New-AppFixture $WindowsRoot
+  try {
+    $r=Initialize-DataSafeRepository $f.Destination 'Catalog PC' ([guid]::NewGuid().ToString('D'))
+    $books=Join-Path $f.Root 'Books ~ Notes'
+    [IO.Directory]::Move($f.Source,$books)
+    $f.Config.jobs[0].path=$books
+    $f.Config.jobs[0].relativeDestination=@('My Books','Notes')
+    $null=Add-GuidedCommit $f $r
+    $pc=(Get-DataSafeRecoveryIndex $f.Destination).pcs[0]
+    Assert-Guided ($pc.state -eq 'ready' -and $pc.entries[0].source -ceq 'My Books/Notes') 'Lost literal tilde or nested source'
+    $reason=try { Assert-DataSafeRecoverySources @{sources=@(@{path='Q:\BOOKS~1\Notes'})} } catch { $_.Exception.Message }
+    Assert-Guided ($reason -match 'alias') 'Accepted short alias'
+    Write-Host 'PASS Tilde'
+  } finally { Remove-AppFixture $f }
+}
+if ('Capacity' -match $CasePattern) {
+  $f=New-AppFixture $WindowsRoot
+  try {
+    $r=Initialize-DataSafeRepository $f.Destination 'Catalog PC' ([guid]::NewGuid().ToString('D'))
+    $null=Add-GuidedCommit $f $r
+    function Assert-Capacity($limit) {
+      $pc=(Get-DataSafeRecoveryIndex $f.Destination).pcs[0]
+      Assert-Guided ($pc.state -eq 'capacity' -and !$pc.entries.Count -and $pc.issues[0] -match $limit -and $pc.issues[0] -notmatch 'reconnect|incomplete|damaged') "Wrong $limit guidance: $($pc.issues)"
+    }
+    $extra=Join-Path $r.ManifestRoot ([guid]::NewGuid().ToString()+'.json')
+    $stream=[IO.File]::Create($extra)
+    try { $stream.SetLength(32MB+1) } finally { $stream.Dispose() }
+    Assert-Capacity '32 MiB'
+    for ($i=0;$i -lt 4095;$i++) {
+      [IO.File]::Create((Join-Path $r.ManifestRoot ([guid]::NewGuid().ToString()+'.json'))).Dispose()
+    }
+    Assert-Capacity '4096'
+    Assert-Guided ((Get-DataSafeRecoveryBudget 32MB 32MB) -eq 0) 'Rejected exact budget'
+    $reason=try { Get-DataSafeRecoveryBudget 1 2 } catch { $_.Exception.Message }
+    Assert-Guided ($script:RecoveryCapacityIssues[$reason] -match '256 MiB') 'Missing combined budget guidance'
+    Write-Host 'PASS Capacity'
+  } finally { Remove-AppFixture $f }
+}
 if ('Index' -match $CasePattern) { Test-GuidedIndex; Write-Host 'PASS Index' }
 
 function Assert-Rejected([scriptblock]$Action) {
