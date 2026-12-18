@@ -6,6 +6,7 @@ param(
   [switch]$AllowNewDestination,
   [switch]$ManualBetaRun,
   [switch]$ScheduledAppRun,
+  [string]$ScheduledIntentHash,
   [string]$AppOperationId
 )
 
@@ -552,7 +553,7 @@ function Invoke-IncrementalBackup($Config, $Status) {
   foreach ($field in @{
     backupFormatVersion = 2; scanCounts = [PSCustomObject]@{ files=0; directories=0; sourceErrors=0 }
     copyBytes = [long]0; historyCounts = [PSCustomObject]@{ previousVersions=0; deletedFiles=0 }
-    transactionId = $null; recoveryAction = 'none'; warnings = @(); freshScan = $false; verifiedAt = $null
+    transactionId = $null; recoveryAction = 'none'; warnings = @(); freshScan = $false; verifiedAt = $null; scheduledFailure = $null
   }.GetEnumerator()) { $Status | Add-Member -NotePropertyName $field.Key -NotePropertyValue $field.Value -Force }
   $jobs = @($Config.jobs | Where-Object { $_.enabled })
   Test-BackupJobPlan $jobs -Incremental
@@ -577,7 +578,7 @@ function Invoke-IncrementalBackup($Config, $Status) {
   # on removable media. The repository API atomically creates/validates it.
   $identityPath = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ConfigPath))) 'incremental-computer-id.json'
   if ($ScheduledAppRun) {
-    $repo = Read-DataSafeScheduledRepository $Config $ConfigPath $StatusPath $AppOperationId
+    $repo = Read-DataSafeScheduledRepository $Config $ConfigPath $StatusPath $AppOperationId $ScheduledIntentHash
   } else {
     $computerId = Get-DataSafeComputerId $identityPath
     $computerName = [string](Get-DataSafeProperty $Config 'computerName' $env:COMPUTERNAME)
@@ -634,7 +635,7 @@ function Invoke-IncrementalBackup($Config, $Status) {
     deletedFiles=@($plan.Operations | Where-Object { $_.kind -ceq 'delete' -and $_.oldEntry.entryType -ceq 'file' }).Count
   }
   if ($ScheduledAppRun) {
-    $validated = Read-DataSafeScheduledRepository $Config $ConfigPath $StatusPath $AppOperationId
+    $validated = Read-DataSafeScheduledRepository $Config $ConfigPath $StatusPath $AppOperationId $ScheduledIntentHash
     if ($validated.Root -cne $repo.Root) { throw 'Scheduled destination changed during scan.' }
   }
   $transaction = New-DataSafeTransaction $repo $plan
@@ -714,7 +715,7 @@ try {
   }
   if ($ScheduledAppRun) {
     if (!$script:explicitAppV2 -or $ManualBetaRun -or $AllowNewDestination) { throw 'Invalid scheduled invocation.' }
-    $null = Read-DataSafeScheduledRepository $config $ConfigPath $StatusPath $AppOperationId
+    $null = Read-DataSafeScheduledRepository $config $ConfigPath $StatusPath $AppOperationId $ScheduledIntentHash
   }
   if ($script:explicitAppV2) {
     Assert-DataSafeAppDestination $config (Get-DataSafeAppVolumeUniqueId (Resolve-DataSafeDestination $destination)) ([bool]$ManualBetaRun) ([bool]$ScheduledAppRun)

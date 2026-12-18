@@ -108,17 +108,32 @@ function Assert-DataSafeAppDestination($Config, [string]$ActualVolumeUniqueId, [
   }
 }
 
-function Read-DataSafeScheduledRepository($Config,[string]$Snapshot,[string]$StatusFile,[string]$OperationId) {
+function Read-DataSafeScheduledRepository($Config,[string]$Snapshot,[string]$StatusFile,[string]$OperationId,[string]$IntentHash) {
   $local = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($StatusFile))
   $statePath = Join-Path $local 'backup-automation.json'
   $livePath = Join-Path $local 'config.json'
   foreach ($path in @($statePath,$livePath,$Snapshot,$StatusFile)) { Assert-DataSafeNoReparsePath $path }
-  $state = Read-Json $statePath
+  # Bind to the exact record approved in the serialized main process. Hash
+  # and parse a single read: replacement between two reads must not qualify.
+  if ($IntentHash -cnotmatch '^[0-9a-f]{64}$') { throw 'Scheduled intent digest is required.' }
+  $bytes = [IO.File]::ReadAllBytes($statePath)
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','') }
+  finally { $sha.Dispose() }
+  if ($actual -ine $IntentHash) { throw 'Scheduled intent changed.' }
+  $json = [Text.Encoding]::UTF8.GetString($bytes)
+  $state = if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
+    ConvertFrom-Json -InputObject $json -DateKind String
+  } else { ConvertFrom-Json -InputObject $json }
   $approval = $state.enrollment
   $pending = $state.journal.pending
   $status = Read-Json $StatusFile
   $clean = $status.appBackups.PSObject.Properties[$Config.destination.id].Value.lastClean
   if ($state.version -ne 1 -or $approval.enabled -isnot [bool] -or !$approval.enabled -or
+      $state.checksum -isnot [string] -or $state.checksum -cnotmatch '^[0-9a-f]{64}$' -or
+      $approval.destinationHash -isnot [string] -or $approval.destinationHash -cnotmatch '^[0-9a-f]{64}$' -or
+      $pending.startedAt -isnot [string] -or $pending.startedAt -cnotmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$' -or
+      $state.journal.attempts -notin @(1,2,3) -or $state.journal.receipts -isnot [array] -or
       $pending.operationId -isnot [string] -or $pending.operationId -cne $OperationId -or
       $pending.configHash -isnot [string] -or $pending.configHash -ine (Get-DataSafeSha256 $Snapshot) -or
       $state.journal.slotId -cnotmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d$' -or

@@ -113,6 +113,7 @@ test('coalesced wakes commit intent before scheduled-only launch and revoke befo
   const [[r,state]]=f.calls;
   assert.equal(r.scheduledAppRun,true); assert.ok(!r.manualBetaRun && !r.allowNewDestination);
   assert.equal(state.journal.pending.operationId,r.operationId);
+  assert.equal(r.scheduledIntentHash,require('node:crypto').createHash('sha256').update(JSON.stringify(state)).digest('hex'));
   assert.equal(state.journal.pending.priorTransactionId,'old');
   assert.equal(state.journal.slotId,'2026-02-06T10:00');
   assert.equal((await f.c.getHealth()).lastSuccessAt,new Date(f.now).toISOString());

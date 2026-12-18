@@ -168,7 +168,7 @@ function createBackupController(ports) {
       const prior = journal.slotId===slotId ? journal : {receipts:journal.receipts,attempts:0};
       const started = {...prior,slotId,attempts:prior.attempts+1,pending};
       const saved = await save(enrollment,started);
-      const request = {...enrollment,operationId:pending.operationId};
+      const request = {...enrollment,operationId:pending.operationId,scheduledIntentHash:hash(saved)};
       dispatching = {saved,request,journal:started,clean:lastClean,input};
       try { await service.runScheduled(request,slotId); }
       finally { dispatching=null; }

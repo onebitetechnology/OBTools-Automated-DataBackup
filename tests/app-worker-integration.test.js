@@ -81,15 +81,32 @@ test('actual copied worker connects to the app service', { timeout: 600000, skip
     assert.equal(Object.keys(h.bytes(authority.repository.HistoryRoot)).length, 0);
   });
   await t.test('ScheduledOnlyExistingVerifiedRepository', async () => {
-    const {lastClean}=await h.service.getState({refresh:true});
-    const config=h.config(), operationId=crypto.randomUUID();
-    const state={ version:1, enrollment:{ ...lastClean, enabled:true, schedule:{frequency:'daily',time:'10:00'}, enrolledAt:lastClean.verifiedAt },
-      journal:{slotId:'2026-02-01T10:00', attempts:1, receipts:[], pending:{operationId,
-        priorTransactionId:lastClean.transactionId, priorManifestId:lastClean.currentManifestId,
-        configHash:crypto.createHash('sha256').update(JSON.stringify(config)).digest('hex')} } };
-    const run=selected=>h.script('backup-engine.ps1',selected,['-ScheduledAppRun','-AppOperationId',operationId]);
+    const current=await h.service.getState({refresh:true});
+    const {lastClean}=current, config=h.config();
+    const persist=value=>fs.writeFileSync(h.owned('backup-automation.json'),JSON.stringify(value));
+    let state=null, request, now=Date.now();
+    const controller=require('../backup-controller').createBackupController({
+      service:{getState:()=>current,runScheduled:r=>{ request=r; }},
+      readConfig:h.config, readStatus:()=>h.json(h.statusPath), now:()=>new Date(now),
+      tasks:{install:()=>{},inspect:()=>({verified:true})}, notify:()=>false,
+      store:{read:()=>state,write:value=>{state=structuredClone(value);persist(state);}}
+    });
+    await controller.enable((await controller.review()).reviewId,{frequency:'daily',time:'10:00'});
+    now+=2*86400000;
+    await controller.tick();
+    const {operationId,scheduledIntentHash}=request;
+    const run=(selected,digest=scheduledIntentHash)=>h.script('backup-engine.ps1',selected,['-ScheduledAppRun','-AppOperationId',operationId,
+      ...(digest?['-ScheduledIntentHash',digest]:[])]);
     const before=h.inventory(h.drive);
-    fs.writeFileSync(h.owned('backup-automation.json'),JSON.stringify(state));
+    assert.equal((await run(config,null)).data.outcome,'blocked');
+    for(const change of [s=>delete s.checksum,s=>delete s.enrollment.destinationHash,
+      s=>delete s.journal.pending.startedAt,s=>s.journal.attempts=2]){
+      const damaged=structuredClone(state);
+      change(damaged);
+      persist(damaged);
+      assert.equal((await run(config)).data.outcome,'blocked');
+    }
+    persist(state);
     const changed={...config,jobs:[{...config.jobs[0],path:h.root}]};
     h.writeConfig(changed);
     try { assert.equal((await run(config)).data.outcome,'blocked'); }
@@ -163,6 +180,9 @@ test('actual copied worker connects to the app service', { timeout: 600000, skip
     const pointerBefore = fs.readFileSync(h.pointerPath()), latestBefore = h.latestBytes();
     const config = h.config(); const prior = (await h.service.getState({ refresh: true })).lastCommitted;
     h.writeConfig({ ...config, jobs: [{ ...config.jobs[0], path: h.owned('missing-source') }] });
+    // A failed scheduled run persisted a space diagnostic. A later manual
+    // source failure must not inherit it.
+    fs.writeFileSync(h.statusPath,JSON.stringify({...h.json(h.statusPath),lastBackupResult:'error',scheduledFailure:'low-space'}));
     const missing = await h.run();
     assert.equal(missing.lastAttempt.outcome, 'failed'); assert.equal(missing.lastAttempt.scanCounts.sourceErrors, 1);
     assert.equal(missing.lastAttempt.failureCode, 'source');

@@ -227,7 +227,8 @@ function createBackupService(ports) {
         if (!same(await ports.readConfig(), config)) throw new Error('Configuration changed before backup started.');
         workerStarted = true;
         const response = await ports.runWorker({ config: clone(config), operationId, manualBetaRun: !scheduled,
-          scheduledAppRun: Boolean(scheduled), allowNewDestination: Boolean(allowNewDestination), onProgress: progress => {
+          scheduledAppRun: Boolean(scheduled), scheduledIntentHash: scheduled?.enrollment.scheduledIntentHash,
+          allowNewDestination: Boolean(allowNewDestination), onProgress: progress => {
           if (progress?.operationId !== operationId || progress.destinationId !== destinationId || progress.backupFormatVersion !== 2 || progress.phase === 'complete') return;
           // Progress itself is not commit evidence; even phase-local 100% is
           // only a stage update. Check current selection before publication.
