@@ -924,6 +924,8 @@ function showResultModal({ title, message, diagnostic = "", list = [], secondary
     });
   }
 
+  el.resultModalSecondary.className = secondaryAction?.primary ? "primary" : "secondary";
+  el.resultModalClose.className = secondaryAction?.primary ? "secondary" : "primary";
   if (secondaryAction) {
     el.resultModalSecondary.hidden = false;
     el.resultModalSecondary.textContent = secondaryAction.label;
@@ -2024,7 +2026,7 @@ async function reviewAutomatic() {
     list:["Drive: " + drive, ...sources.map(source => "Source: " + source),
       `${when} at ${schedule.time} local time`, "Missed backup reminders: " + (schedule.reminders ? "on" : "off")],
     closeLabel:"Cancel",
-    secondaryAction:{label:"Enable automatic backups", onClick:async () => {
+    secondaryAction:{label:"Enable automatic backups", primary:state.health?.enabled === false, onClick:async () => {
       closeResultModal();
       if (selection !== enrollmentSelection(collectConfig())) return;
       await automaticAction(() => api.enableAutomatic({reviewId, schedule}));

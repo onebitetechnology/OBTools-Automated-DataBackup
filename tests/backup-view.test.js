@@ -162,14 +162,26 @@ test('automatic settings require review, cancel does not enable, and off is sepa
   h.node('automatic-reminders').checked=true;
   await h.node('automatic-review').click();
   const copy=h.node('result-modal-list').children.map(item=>item.textContent).join(' ');
+  const assertEmphasis = (action, cancel) => {
+    assert.equal(h.node('result-modal-secondary').className, action);
+    assert.equal(h.node('result-modal-close').className, cancel);
+  };
+  assertEmphasis('primary', 'secondary');
   for(const part of ['USB X:', 'Documents','Tuesday','19:30','local']) assert.ok(copy.includes(part),copy);
   await h.node('result-modal-close').click();
   assert.equal(calls.length,0);
+  h.run("showResultModal({title:'Warning', message:'Try again', secondaryAction:{label:'Retry', onClick:async()=>{}}})");
+  assertEmphasis('secondary', 'primary');
+  await h.node('result-modal-close').click();
   await h.node('automatic-review').click();
   await h.node('result-modal-secondary').click(); await settle();
   assert.equal(calls[0].reviewId,'token');
   assert.equal(calls[0].schedule.reminders,true);
   assert.equal(h.node('automatic-off').hidden,false);
+  await h.node('automatic-review').click();
+  assertEmphasis('secondary', 'primary');
+  await h.node('result-modal-close').click();
+  assert.equal(calls.length,1);
   await h.node('automatic-off').click();
   assert.equal(calls[1],'off');
 });
