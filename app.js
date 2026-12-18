@@ -1641,6 +1641,7 @@ function startBackgroundUpdateChecks() {
 
 function setActionButtonsDisabled(disabled) {
   state.actionInFlight = disabled;
+  updateSaveButton();
   el.runBackup.disabled = disabled;
   el.runCloudCheck.disabled = disabled;
   el.installAutomation.disabled = disabled;
@@ -1841,6 +1842,7 @@ function renderJobs() {
       pathInput.value = job.path;
       await syncJobTypeFromPath(job, typeDisplayInput);
       updateJobCardSummary(card, job);
+      updateSaveButton();
     });
 
     card.querySelector("[data-action='remove']").addEventListener("click", () => {
@@ -1857,6 +1859,7 @@ function renderJobs() {
       updateJobCardSummary(card, job);
     });
   });
+  updateSaveButton();
 }
 
 function isIncremental() {
@@ -2190,7 +2193,7 @@ async function enrollIncrementalTest() {
     if (state.config.destination.id !== destinationId) return;
     clearBackupSelection();
     state.config = normalizeConfig(payload.config); state.status = normalizeStatus(payload.status);
-    applyBackupProjection(payload); renderConfig(); renderStatus();
+    applyBackupProjection(payload); renderConfig({saved:true}); renderStatus();
     showResultModal({ title: "Incremental Beta Ready", message: "Automatic tasks are off. Your previous settings are saved. Select Run backup to copy your sample files." });
   } finally { el.betaConfirmManual.checked = false; el.betaConfirmLimitations.checked = false; setActionButtonsDisabled(false); }
 }
@@ -2280,6 +2283,7 @@ function renderStatus() {
 }
 
 function openSettingsDrawer(panelId = state.settingsActivePanelId || "automation-section") {
+  updateSaveButton();
   setActiveSettingsPanel(panelId);
   el.settingsDrawer.hidden = false;
   document.body.classList.add("settings-open");
@@ -2601,7 +2605,15 @@ function renderHeaderBranding() {
   }
 }
 
-function renderConfig() {
+let savedSettings = null;
+let savingSettings = false;
+
+function updateSaveButton() {
+  el.saveConfig.disabled = savedSettings === null || savingSettings || state.actionInFlight ||
+    JSON.stringify(collectConfig()) === savedSettings;
+}
+
+function renderConfig({saved = false} = {}) {
   const { destination, retention, schedule, reminders, cloudCheck, updates, preferences, support, licensing } = state.config;
   state.updateChannelDraft = updates?.channel || "beta";
   state.appearanceDraftLogoDataUrl = state.config?.appearance?.headerLogoDataUrl || "";
@@ -2694,6 +2706,10 @@ function renderConfig() {
   renderMeta();
   renderTermsGate();
   renderBetaControls();
+  // Compare the same normalized values Save submits. Repainting a draft
+  // (e.g. after browsing for a drive) must not count as persisting it.
+  if (saved) savedSettings = JSON.stringify(collectConfig());
+  updateSaveButton();
 }
 
 function collectConfig() {
@@ -2794,7 +2810,7 @@ async function load() {
       force: event?.driveChanged === true && isIncremental()
     }).catch(() => {}));
   }
-  renderConfig();
+  renderConfig({saved:true});
   renderStatus();
   refreshStorageAnalysis().catch(() => {
     state.storage = null;
@@ -2915,7 +2931,7 @@ async function saveConfig(showAutomationPrompt = true, options = {}) {
   state.meta = payload.meta || state.meta;
   state.driveInsights = payload.driveInsights || null;
   applyBackupProjection(payload);
-  renderConfig();
+  renderConfig({saved:true});
   renderStatus();
   await refreshStorageAnalysis().catch(() => {
     state.storage = null;
@@ -2946,7 +2962,7 @@ async function acceptTerms() {
     state.status = normalizeStatus(payload.status);
     state.meta = payload.meta || state.meta;
     applyBackupProjection(payload);
-    renderConfig();
+    renderConfig({saved:true});
     renderStatus();
     setTimeout(() => {
       maybeShowInitialAutomationPrompt();
@@ -3443,14 +3459,29 @@ async function uploadHeaderLogo() {
 
   state.appearanceDraftLogoDataUrl = result.dataUrl || "";
   renderHeaderBranding();
+  updateSaveButton();
 }
 
 function clearHeaderLogo() {
   state.appearanceDraftLogoDataUrl = "";
   renderHeaderBranding();
+  updateSaveButton();
 }
 
-el.saveConfig.addEventListener("click", saveConfig);
+el.settingsDrawer.addEventListener("input", updateSaveButton);
+el.settingsDrawer.addEventListener("change", updateSaveButton);
+el.jobsList.addEventListener("input", updateSaveButton);
+el.saveConfig.addEventListener("click", async () => {
+  if (el.saveConfig.disabled) return;
+  savingSettings = true;
+  updateSaveButton();
+  try {
+    await saveConfig();
+  } finally {
+    savingSettings = false;
+    updateSaveButton();
+  }
+});
 automatic("frequency").addEventListener("change", renderBetaControls);
 automatic("review").addEventListener("click", () => automaticAction(reviewAutomatic));
 automatic("off").addEventListener("click", () => automaticAction(() => window.onebiteDesktop.disableAutomatic()));

@@ -111,6 +111,14 @@ button.danger,
   color: var(--pro-red);
 }
 
+#save-config:disabled {
+  background: #48505a;
+  border-color: #48505a;
+  color: #e0e4e9;
+  opacity: 1;
+  box-shadow: none;
+}
+
 button:disabled {
   opacity: 0.42;
   cursor: not-allowed;

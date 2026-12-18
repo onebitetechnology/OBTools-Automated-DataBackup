@@ -143,6 +143,40 @@ test('Public sources refuse enrollment without changing jobs; foreign catalog an
   result = view.projectBackupView(f); assert.equal(result.snapshotCount, 0); assert.notEqual(result.title, 'Your backup is up to date'); assert.equal(result.repositories.length, 0);
 });
 
+test('Save changes follows edits, undo, failed saves and successful saves, not automatic review fields', async () => {
+  const f = fixture();
+  f.config.jobs = [{id:'one',name:'Test',type:'folder',path:'C:\\Test',enabled:true}];
+  const h = renderer(f); await settle();
+  const save = h.node('save-config'), drawer = h.node('settings-drawer');
+  const phone = h.node('support-phone'), original = phone.value;
+  assert.equal(save.disabled, true);
+  h.node('automatic-time').value = '09:20';
+  drawer.listeners.change();
+  assert.equal(save.disabled, true);
+  phone.value = '555-0100';
+  drawer.listeners.input();
+  assert.equal(save.disabled, false);
+  phone.value = original;
+  drawer.listeners.input();
+  assert.equal(save.disabled, true);
+  h.run("state.config.jobs[0].enabled = false; renderJobs()");
+  assert.equal(save.disabled, false);
+  h.run("state.config.jobs[0].enabled = true; renderJobs()");
+  assert.equal(save.disabled, true);
+  phone.value = '555-0100';
+  drawer.listeners.change();
+  const originalSave = h.api.saveConfig;
+  h.api.saveConfig = async () => { throw new Error('Write failed'); };
+  await assert.rejects(h.run('saveConfig(false)'), /Write failed/);
+  assert.equal(save.disabled, false);
+  h.api.saveConfig = originalSave;
+  await save.click();
+  assert.equal(save.disabled, true);
+  phone.value = original;
+  drawer.listeners.input();
+  assert.equal(save.disabled, false);
+});
+
 test('automatic settings require review, cancel does not enable, and off is separate',async()=>{
   const f=fixture();
   f.health={enabled:false,issues:['manual'],level:'info',title:'Manual backups',action:'Run backup.'};
