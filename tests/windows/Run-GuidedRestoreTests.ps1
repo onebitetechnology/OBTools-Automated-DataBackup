@@ -137,3 +137,166 @@ function Test-GuidedIndex {
   } finally { Remove-AppFixture $f }
 }
 if ('Index' -match $CasePattern) { Test-GuidedIndex; Write-Host 'PASS Index' }
+
+function Assert-Rejected([scriptblock]$Action) {
+  try { $null=& $Action } catch { return }
+  throw "Unexpectedly accepted: $Action"
+}
+function Test-GuidedCopy {
+  $f=New-AppFixture $WindowsRoot
+  try {
+    $id=[guid]::NewGuid().ToString('D')
+    $r=Initialize-DataSafeRepository $f.Destination 'Catalog PC' $id
+    $out=$f.Root+'\target'
+    $null=[IO.Directory]::CreateDirectory("$out\Recovered files")
+    [IO.File]::WriteAllText("$out\Recovered files\a.txt",'existing')
+    $null=[IO.Directory]::CreateDirectory("$($f.Source)\empty")
+    $null=[IO.Directory]::CreateDirectory("$($f.Source)\sub")
+    [IO.File]::WriteAllText("$($f.Source)\sub\a.txt",'nested')
+    $null=[IO.Directory]::CreateDirectory("$($f.Source)\gone")
+    [IO.File]::WriteAllText("$($f.Source)\gone\old.txt",'older')
+    $first=Add-GuidedCommit $f $r
+    [IO.File]::Delete("$($f.Source)\gone\old.txt")
+    [IO.Directory]::Delete("$($f.Source)\gone")
+    [IO.File]::Delete("$($f.Source)\b.txt")
+    [IO.File]::WriteAllText("$($f.Source)\a.txt",'latest')
+    $null=Add-GuidedCommit $f $r $first
+    $idx=Get-DataSafeRecoveryIndex $f.Destination
+    $entries=$idx.pcs[0].entries
+    $latest=@($entries | Where-Object group -eq latest)
+    $a=$latest | Where-Object relativePath -eq a.txt
+    $selection=@{computerId=$id;group='latest';all=$true;keys=@()}
+    $targetVolume='another'
+    function Get-DataSafeRecoveryTargetVolume($Path) { $targetVolume }
+    function Get-DataSafeRecoverySyncRoots { $f.Root+'\sync' }
+    foreach ($scriptFile in 'DataSafe.RecoveryIndex.ps1','DataSafe.RecoveryCopy.ps1','guided-restore.ps1') {
+      [IO.File]::Copy((Join-Path $WindowsRoot $scriptFile),(Join-Path $f.Bin $scriptFile))
+    }
+    [IO.File]::AppendAllText("$($f.Bin)\DataSafe.RecoveryCopy.ps1",@'
+function Get-DataSafeRecoveryVolume { 'fixture-volume' }
+function Get-DataSafeRecoveryTargetVolume { 'fixture-out' }
+function Get-DataSafeRecoverySyncRoots {}
+'@)
+    function Request($req) {
+      $path="$($f.Root)\request.json"
+      [IO.File]::WriteAllText($path,($req | ConvertTo-Json -Depth 10))
+      $result=& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File "$($f.Bin)\guided-restore.ps1" -RequestPath $path
+      $record=@($result | Where-Object { $_ -like '__OB_RESULT__:*' })
+      Assert-Guided ($record.Count -eq 1) "Missing worker result: $result"
+      $response=ConvertFrom-Json ($record[0].Substring(14))
+      Assert-Guided (-not (Get-DataSafeProperty $response error)) "Worker failure: $record"
+      $response
+    }
+    $req=@{action='discover';driveRoot=$f.Destination}
+    $found=Request $req
+    $req.action='list'; $req.volumeId=$found.volumeId; $req.authorityDigest=$found.pcs[0].authorityDigest
+    $req.computerId=$id; $req.group='latest'
+    $roots=Request $req
+    Assert-Guided ($roots.rows[0].source -eq 'Docs' -and $roots.rows[0].relativePath -eq '') 'No drive navigation'
+    $req.action='plan'; $req.targetParent=$out; $req.all=$false; $req.keys=@($roots.rows[0].key)
+    $planned=Request $req
+    $result=Request @{action='run';plan=$planned.plan;allowPartial=$false}
+    Assert-Guided ($result.verified -eq 4 -and [IO.File]::ReadAllText("$($result.outputFolder)\Docs\a.txt") -ceq 'latest') 'Worker run'
+    $before=Get-AppFixtureInventory $f
+    $review=New-DataSafeRecoveryPlan $idx $selection $out
+    Assert-Guided ((Get-AppFixtureInventory $f) -ceq $before -and $review.summary.fileCount -eq 4 -and $review.summary.bytes -eq 32) 'Preview wrote or included history'
+    $targetVolume='fixture-volume'
+    Assert-Rejected { New-DataSafeRecoveryPlan $idx $selection $out }
+    $targetVolume='swapped'
+    Assert-Rejected { Invoke-DataSafeRecoveryPlan $review.plan $false }
+    $targetVolume='another'
+    $null=[IO.Directory]::CreateDirectory("$($f.Root)\sync")
+    Assert-Rejected { New-DataSafeRecoveryPlan $idx $selection "$($f.Root)\sync" }
+    [IO.Directory]::Move($out,$out+'2')
+    $null=[IO.Directory]::CreateDirectory($out)
+    Assert-Rejected { Invoke-DataSafeRecoveryPlan $review.plan $false }
+    [IO.Directory]::Delete($out)
+    [IO.Directory]::Move($out+'2',$out)
+    $done=Invoke-DataSafeRecoveryPlan $review.plan $false
+    $folder=$done.outputFolder
+    Assert-Guided ($done.status -eq 'complete' -and $done.verified -eq 4 -and $done.failed -eq 0 -and $done.skipped -eq 0 -and [IO.Directory]::Exists("$folder\Docs\empty") -and [IO.File]::ReadAllText("$folder\Docs\a.txt") -ceq 'latest' -and [IO.File]::ReadAllText("$folder\Docs\sub\a.txt") -ceq 'nested' -and [IO.File]::ReadAllText("$out\Recovered files\a.txt") -ceq 'existing') 'Latest recovery or isolation'
+    Assert-Rejected { Invoke-DataSafeRecoveryPlan $review.plan $false }
+    $sub=@($latest | Where-Object relativePath -like 'sub*')
+    $pick=@{computerId=$id;group='latest';all=$false;keys=$sub.key}
+    $review=New-DataSafeRecoveryPlan $idx $pick $out
+    Assert-Guided ($review.summary.fileCount -eq 1) 'Overlapping selections'
+    foreach ($e in ($entries | Where-Object group -eq history)) {
+      $pick.group='history'; $pick.keys=@($e.key)
+      $review=New-DataSafeRecoveryPlan $idx $pick $out
+      $done=Invoke-DataSafeRecoveryPlan $review.plan $false
+      if ($e.relativePath -like 'gone*') {
+        Assert-Guided ($review.summary.partialHistory -eq ($e.kind -eq 'directory') -and $done.verified -eq 1 -and [IO.File]::ReadAllText("$($done.outputFolder)\Docs\gone\old.txt") -ceq 'older') 'Partial archived folder'
+      } else {
+        Assert-Guided ($done.verified -eq 1 -and [IO.File]::ReadAllText("$($done.outputFolder)\Docs\$($e.relativePath)") -eq ('original-'+$e.relativePath[0])) 'Historical bytes'
+      }
+    }
+    & {
+      function Get-DataSafeFreeBytes($Path) { 1 }
+      Assert-Guided (-not (New-DataSafeRecoveryPlan $idx $selection $out).summary.canRun) 'Full disk'
+    }
+    & {
+      function Get-DataSafeDestinationCapabilities { Get-DataSafeFilesystemCapabilities FAT32 }
+      $a.size=4294967296L
+      try {
+        $fat=New-DataSafeRecoveryPlan $idx $selection $out
+        Assert-Guided ($fat.summary.skipped -eq 1 -and $fat.summary.issues[0] -match 'too large') 'FAT32 overflow'
+      } finally { $a.size=6 }
+    }
+    $long=$out+'\'+('x'*130)
+    $null=[IO.Directory]::CreateDirectory($long)
+    $review=New-DataSafeRecoveryPlan $idx $selection $long
+    $interrupted=& {
+      function Write-Host { throw 'interruption' }
+      Invoke-DataSafeRecoveryPlan $review.plan $false
+    }
+    Assert-Guided ($interrupted.verified -eq 1 -and $interrupted.failed -eq 3 -and $interrupted.status -eq 'incomplete') 'Interrupted copy totals'
+    $retry=Invoke-DataSafeRecoveryPlan (New-DataSafeRecoveryPlan $idx $selection $long).plan $false
+    Assert-Guided ($retry.verified -eq 4 -and $retry.outputFolder -ne $interrupted.outputFolder -and (Test-DataSafeDirectory $interrupted.outputFolder)) 'Long path retry'
+    $review=New-DataSafeRecoveryPlan $idx $selection $out
+    [IO.File]::WriteAllText($a.physicalPath,'broken')
+    $done=Invoke-DataSafeRecoveryPlan $review.plan $false
+    Assert-Guided ($done.verified -eq 3 -and $done.failed -eq 1 -and $done.status -eq 'incomplete' -and -not [IO.File]::Exists("$($done.outputFolder)\Docs\a.txt")) 'Hash mismatch published'
+    $locked=[IO.File]::Open($a.physicalPath,'Open','Read','None')
+    try {
+      $review=New-DataSafeRecoveryPlan $idx $selection $out
+      Assert-Guided ($review.summary.skipped -eq 1) 'Locked file'
+    } finally { $locked.Dispose() }
+    [IO.File]::Delete($a.physicalPath)
+    $idx=Get-DataSafeRecoveryIndex $f.Destination
+    $pick.group='latest'; $pick.keys=@($a.key)
+    Assert-Guided (-not (New-DataSafeRecoveryPlan $idx $pick $out).summary.canRun) 'No available files'
+    $review=New-DataSafeRecoveryPlan $idx $selection $out
+    Assert-Rejected { Invoke-DataSafeRecoveryPlan $review.plan $false }
+    $done=Invoke-DataSafeRecoveryPlan $review.plan $true
+    Assert-Guided ($done.verified -eq 3 -and $done.skipped -eq 1 -and $done.failed -eq 0 -and $done.status -eq 'incomplete') 'Omission misreported'
+    $review=New-DataSafeRecoveryPlan $idx $selection $out
+    [IO.File]::WriteAllText("$($r.Root)\.datasafe\current-manifest.json",'{}')
+    Assert-Rejected { Invoke-DataSafeRecoveryPlan $review.plan $true }
+  } finally { Remove-AppFixture $f }
+}
+if ('Copy' -match $CasePattern) {
+  . (Join-Path $WindowsRoot 'DataSafe.RecoveryCopy.ps1')
+  Test-GuidedCopy
+  Write-Host 'PASS Copy'
+}
+if ('CopyBoundary' -match $CasePattern) {
+  . (Join-Path $WindowsRoot 'DataSafe.RecoveryCopy.ps1')
+  $f=New-AppFixture $WindowsRoot
+  try {
+    $junction=$f.Root+'\substitute'
+    $null=New-Item -ItemType Junction -Path $junction -Target $f.Source
+    try {
+      Assert-Rejected { [RecoveryTree]::new($junction).Dispose() }
+      Assert-Rejected { [RecoveryTree]::Read("$junction\a.txt").Dispose() }
+    } finally { [IO.Directory]::Delete($junction) }
+    $pc=[pscustomobject]@{computerId='pc';state='ready';entries=@(foreach ($day in 1,2) {
+      [pscustomobject]@{key="key$day";source='Docs';group='history';kind='file';relativePath='top/sub/a.txt';version='replaced';size=1;available=$true;createdUtc="2026-01-0$($day)T10:00:00.0000000Z";localLabel="day $day"}
+    })}
+    $parents=@(Get-DataSafeRecoveryParents $pc)
+    $folders=@($parents | Where-Object relativePath -eq 'top/sub')
+    Assert-Guided ($folders.Count -eq 2 -and $folders[0].key -ne $folders[1].key) 'Missing dated folder choices'
+    $picked=@(Resolve-DataSafeRecoverySelection $pc @{group='history';all=$false;keys=@($folders[1].key)})
+    Assert-Guided ($picked.Count -eq 1 -and $picked[0].key -eq 'key2') 'History folder mixed dates'
+    Write-Host 'PASS CopyBoundary'
+  } finally { Remove-AppFixture $f }
+}
