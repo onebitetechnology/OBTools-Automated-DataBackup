@@ -13,6 +13,7 @@ function launch({ owner=true, background=true, run }={}) {
   let idle, timer;
   app.requestSingleInstanceLock = () => owner;
   app.quit = () => { app.emit('before-quit', {preventDefault(){}}); events.push('quit'); };
+  app.exit = code => events.push('exit:' + code);
   app.whenReady = async () => {};
   const runtime = startHealthRuntime({
     app, powerMonitor, argv: background ? ['app','--health-check'] : ['app'],
@@ -25,11 +26,23 @@ function launch({ owner=true, background=true, run }={}) {
   return {app, powerMonitor, events, runtime, idle:()=>idle?.(), timer:()=>timer?.()};
 }
 
+test('a missed background backup exits nonzero; an ordinary check quits normally',async()=>{
+  for(const missed of [true,false]){
+    const events=[];
+    const app=Object.assign(new EventEmitter(),{requestSingleInstanceLock:()=>true,whenReady:async()=>{},
+      exit:code=>events.push(code),quit:()=>events.push(0)});
+    startHealthRuntime({app,argv:['--health-check'],powerMonitor:new EventEmitter(),
+      tick:async()=>({missed}),deferExit:fn=>fn(),onError:assert.fail});
+    await flush();
+    assert.deepEqual(events,[missed?1:0]);
+  }
+});
+
 test('late background launch checks once without UI then exits; crash never loops', async () => {
   for (const fail of [false,true]) {
     const h = launch({run(){ if (fail) throw Error(); }});
     await flush(); h.idle();
-    assert.deepEqual(h.events, fail ? ['startup','failed','quit'] : ['startup','quit']);
+    assert.deepEqual(h.events, fail ? ['startup','failed','exit:1'] : ['startup','quit']);
   }
   const other = launch({owner:false});
   await flush();

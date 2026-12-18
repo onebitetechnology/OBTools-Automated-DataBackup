@@ -28,6 +28,14 @@ Check Install $true
 Check Inspect $true
 Check Install $true
 $good=$fixture.task.Xml
+function CheckClock($zone,$after,$now,$time,$expected,$slot,$weekday='daily') {
+    $clock=Get-BackupCalendar $after $now $time $weekday ([TimeZoneInfo]::FindSystemTimeZoneById($zone))
+    if ($clock.dueAt -ne $expected -or $clock.slotId -cne $slot) { throw "Wrong calendar: $($clock | ConvertTo-Json)" }
+}
+. $manager -Action Inspect -Executable $exe | Out-Null
+CheckClock 'Canada Central Standard Time' 1797606697000 1797607350000 '09:20' 1797607200000 '2026-12-18T09:20'
+CheckClock 'Eastern Standard Time' 1772902800000 1772953200000 '02:30' 1772953200000 '2026-03-08T02:30'
+CheckClock 'Eastern Standard Time' 1793462400000 1793515500000 '01:30' 1793511000000 '2026-11-01T01:30' 'Sunday'
 $x=([xml]$good).Task
 if ($x.Actions.Exec.Command -ne $exe -or $x.Actions.Exec.Arguments -ne '--health-check' -or
     $x.Principals.Principal.LogonType -ne 'InteractiveToken' -or $x.Principals.Principal.RunLevel -ne 'LeastPrivilege' -or

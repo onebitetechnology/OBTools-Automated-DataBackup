@@ -1,13 +1,50 @@
 param(
     [ValidateSet('Inspect','Install','Remove')][string]$Action = 'Inspect',
     [Parameter(Mandatory)][string]$Executable,
-    [string]$ConfigPath, [string]$StatusPath
+    [string]$ConfigPath, [string]$StatusPath,
+    [long]$AfterMs, [string]$LocalTime, [string]$Weekday='daily',
+    [long]$VerifiedMs, [long]$AttemptMs
 )
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
 $name = "DataSafe-Health-$sid"
 $marker = "ca.onebitetechnology.backupcompanion/health/v1/$sid"
+
+function Get-BackupCalendar([long]$After,[long]$NowMs,$Time,$Day,$Zone) {
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $span = [TimeSpan]::ParseExact($Time,'hh\:mm',$culture)
+    $result = @{slotId=$null; checkedAt=$NowMs}
+    # First missed time anchors reminders; only the latest due slot runs.
+    foreach ($direction in 1,-1) {
+        $anchor = if ($direction -eq 1) { $After } else { $NowMs }
+        $date = [TimeZoneInfo]::ConvertTime([DateTimeOffset]::FromUnixTimeMilliseconds($anchor),$Zone).Date
+        for ($i=0; $i -le 7; $i++) {
+            $wall = $date.AddDays($i*$direction).Add($span)
+            if ($Day -ne 'daily' -and $wall.DayOfWeek.ToString() -ne $Day) { continue }
+            $label = $wall.ToString("yyyy-MM-dd'T'HH:mm",$culture)
+            # Advance through a skipped hour, or take the earlier UTC instant
+            # of a repeated hour. Keep the original local label in the journal.
+            while ($Zone.IsInvalidTime($wall)) { $wall = $wall.AddMinutes(1) }
+            $offset = $Zone.GetUtcOffset($wall)
+            if ($Zone.IsAmbiguousTime($wall)) {
+                $offset = $Zone.GetAmbiguousTimeOffsets($wall) | Sort-Object -Descending | Select-Object -First 1
+            }
+            $at = [DateTimeOffset]::new($wall,$offset).ToUnixTimeMilliseconds()
+            if ($direction -eq 1 -and $at -gt $After) {
+                $result.dueAt = $at
+                $result.dueOffset = [int]$offset.TotalMinutes
+                if ($at -gt $NowMs) { return $result }
+                break
+            }
+            if ($direction -eq -1 -and $at -le $NowMs) {
+                $result.slotId = $label
+                return $result
+            }
+        }
+    }
+    throw 'Unable to resolve Windows backup schedule.'
+}
 
 function IsCurrentUser($value) {
     return ($value -eq $sid -or $value -eq $identity.Name)
@@ -87,4 +124,12 @@ try {
     }
     $verified = if ($Action -eq 'Remove') { $state -eq 'missing' } else { $state -eq 'verified' }
 } catch { $verified = $false }
-'__OB_RESULT__:' + (@{verified=$verified} | ConvertTo-Json -Compress)
+$response = @{verified=$verified}
+if ($Action -eq 'Inspect' -and $LocalTime) {
+    $zone = [TimeZoneInfo]::Local
+    $clock = Get-BackupCalendar $AfterMs ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) $LocalTime $Weekday $zone
+    $clock.verifiedOffset = [int]$zone.GetUtcOffset([DateTimeOffset]::FromUnixTimeMilliseconds($VerifiedMs)).TotalMinutes
+    $clock.attemptOffset = [int]$zone.GetUtcOffset([DateTimeOffset]::FromUnixTimeMilliseconds($AttemptMs)).TotalMinutes
+    $response.calendar = $clock
+}
+'__OB_RESULT__:' + ($response | ConvertTo-Json -Compress)

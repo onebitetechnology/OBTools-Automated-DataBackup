@@ -2252,10 +2252,14 @@ const healthRuntime = startHealthRuntime({
       return withMainBackupOperation(async () => {
         if (isQuitting) return;
         const summary = await backupController.tick(reason);
+        if (summary.enabled || summary.checkFailed) {
+          writeLauncherLog(`Backup check (${reason}): ${summary.checkFailed ? 'unavailable' : summary.missed ? 'missed' : 'checked'}; due=${summary.dueAt}; last verified=${summary.lastSuccessAt}; issues=${summary.issues.join(',')}`);
+        }
         if (mainWindow && !mainWindow.isDestroyed()) {
           displayHealth(readJson(dataPaths().configPath), summary);
           mainWindow.webContents.send('status:changed', {healthChanged:true});
         }
+        return summary;
       });
     }
   },

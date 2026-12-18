@@ -153,6 +153,17 @@ test('fail closed on unknown evidence, unsafe media and setup loss', () => {
   assert.equal(nextAction(input).reason, 'integrity');
 });
 
+test('unconfirmed attempted slot warns once even with routine reminders off',()=>{
+  const input=fixture();
+  input.config.reminders.enabled=false;
+  input.journal={slotId:nextAction(input).slotId,attempts:1};
+  const health=assessHealth(input);
+  assert.equal(health.title,'Scheduled backup not confirmed');
+  assert.ok(health.notificationKey);
+  input.journal.receipts=health.notificationReceipts;
+  assert.equal(assessHealth(input).notificationKey,null);
+});
+
 test('urgent failures survive muted reminders; transient retries only at +15/+60', () => {
   const input = fixture(due + 15 * minute);
   input.config.reminders.enabled = false;

@@ -49,6 +49,42 @@ function fixture() {
   return f;
 }
 
+test('Windows 09:20 is due at 15:20Z even when Electron disagrees; a missed run catches up once', async()=>{
+  const f=fixture();
+  f.now=Date.parse('2026-12-18T15:11:37Z');
+  const clock={dueAt:Date.parse('2026-12-18T15:20:00Z'),slotId:null,dueOffset:-360};
+  f.ports.tasks.inspect=({after}={})=>({verified:true,calendar:after>=clock.dueAt ?
+    {dueAt:clock.dueAt+86400000,slotId:null,dueOffset:-360}:clock});
+  await f.c.enable((await f.c.review()).reviewId,{frequency:'daily',time:'09:20',reminders:false});
+  f.now=clock.dueAt-1000;
+  assert.equal((await f.c.tick()).dueAt,'2026-12-18T15:20:00.000Z');
+  assert.equal(f.calls.length,0);
+  clock.slotId='2026-12-18T09:20';
+  f.now+=151000;
+  f.catalog.connection='disconnected';
+  const missed=await f.c.tick();
+  assert.equal(missed.missed,true);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.alerts.length,0);
+  f.catalog.connection='connected';
+  f.restart();
+  assert.equal((await f.c.tick()).missed,false);
+  await f.c.tick();
+  assert.equal(f.calls.length,1);
+  assert.equal(f.state.journal.slotId,'2026-12-18T09:20');
+});
+
+test('queued dispatch rechecks Windows time if the zone changed',async()=>{
+  const f=fixture();
+  await f.due();
+  let reads=0;
+  f.ports.tasks.inspect=()=>({verified:true,calendar:++reads===1 ?
+    {dueAt:f.now,slotId:'2026-02-01T10:00',dueOffset:0} :
+    {dueAt:f.now+3600000,slotId:null,dueOffset:-60}});
+  await f.c.tick();
+  assert.equal(f.calls.length,0);
+});
+
 test('inspection rejection replaces cached health, blocks writes and deduplicates until recovery',async()=>{
   const f=fixture();
   await f.due();

@@ -34,13 +34,26 @@ function slotNear(epoch, schedule, forward) {
   }
 }
 
-function calendar(now, enrollment, clean) {
+function calendar(now, enrollment, clean, taskState) {
   const start = timestamp(enrollment?.enrolledAt, now);
   const schedule = enrollment?.schedule;
   if (start == null || !['daily', 'weekly'].includes(schedule?.frequency) ||
       (schedule.frequency === 'weekly' && !weekdays.includes(schedule.dayOfWeek)) ||
       typeof schedule.time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(schedule.time)) return {};
-  const first = slotNear(Math.max(start, clean ?? start), schedule, true);
+  const after = Math.max(start, clean ?? start);
+  // The Windows adapter always supplies this property, explicitly null on
+  // failure. Never substitute Electron's potentially different time zone.
+  if (taskState && Object.hasOwn(taskState,'calendar')) {
+    const clock = taskState.calendar;
+    if (!Number.isSafeInteger(clock?.dueAt) || clock.dueAt <= after ||
+        clock.dueAt > after + 8 * day || !Number.isInteger(clock.dueOffset) ||
+        Math.abs(clock.dueOffset) > 840) return {};
+    const due = clock.dueAt <= Math.min(now,clock.checkedAt ?? now);
+    if (due && (typeof clock.slotId !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(clock.slotId) ||
+        !clock.slotId.endsWith(schedule.time))) return {};
+    return {dueAt:clock.dueAt,slotId:due ? clock.slotId : null};
+  }
+  const first = slotNear(after, schedule, true);
   const latest = first.at <= now ? slotNear(now, schedule, false) : null;
   return { dueAt: first.at, slotId: latest?.id ?? null };
 }
@@ -56,6 +69,7 @@ const guidance = {
   failed: ['Backup failed', 'Review your backup settings before trying again.'],
   partial: ['Backup incomplete', 'Review files that could not be backed up.'],
   never: ['No verified backup on record', 'Run a manual backup.'],
+  missed: ['Scheduled backup not confirmed', 'Run a backup now. If it fails, contact support.'],
   late: ['Backup overdue', 'Check the drive and run a backup now.'],
   manual: ['Manual backups', 'Run a backup when your files change.'],
   running: ['Backup in progress', 'Keep the drive connected.'],
@@ -108,7 +122,7 @@ function evaluate(input) {
   const issues = new Set();
   const clean = incremental ? timestamp(lastClean?.verifiedAt, now) :
     timestamp(status.lastBackupResult === 'success' ? status.lastBackupAt : raw.legacyCleanAt?.[id], now, true);
-  const { dueAt, slotId } = automatic ? calendar(now, enrollment, clean) : {};
+  const { dueAt, slotId } = automatic ? calendar(now, enrollment, clean, taskState) : {};
   if (incremental) {
     const repository = checkRepository(input, automatic);
     if (repository) issues.add(repository);
@@ -173,6 +187,7 @@ function assessHealth(input) {
   const { issues, automatic, clean, dueAt, slotId, journal, outstanding, failedAt } = evaluate(input);
   const running = Boolean(activeOperation);
   const late = Boolean(slotId && !running && now >= dueAt + 15 * minute);
+  if (!running && slotId && journal.slotId >= slotId && !issues.size) issues.add('missed');
   const urgent = [...issues].filter(issue => !['manual', 'never'].includes(issue));
   if (late) issues.add('late');
   const primary = running ? 'running' : [...issues][0] || 'ready';
@@ -194,13 +209,15 @@ function assessHealth(input) {
   const fresh = immediate.find(key => !seen.has(key));
   let notificationKey = null;
   if (automatic && !running) {
-    if (fresh && (outstanding || journal.pending || (enabled && (slotId || issues.has('setup') || input.catalog?.inspectionFailed)))) {
+    if (fresh && (outstanding || journal.pending || !dueAt || issues.has('missed') || (enabled && (slotId || issues.has('setup') || input.catalog?.inspectionFailed)))) {
       notificationKey = fresh;
     } else if (enabled && late && !covered) notificationKey = reminder;
   }
   const notificationReceipts = notificationKey ? [...immediate, ...(slotId ? [reminder] : [])] : [];
   const elapsed = late && stage ? ' Overdue by ' + Math.floor((now - dueAt) / day) + ' days.' : '';
+  const clock = input.taskState?.calendar;
   return { issues: [...issues], title, action, message: title + '.' + elapsed + ' ' + action + ' Get help in DataSafe.',
+    dueOffset:clock?.dueOffset, verifiedOffset:clock?.verifiedOffset, attemptOffset:clock?.attemptOffset,
     level, lastSuccessAt: iso(clean), dueAt: iso(dueAt), slotId: slotId ?? null,
     notificationKey, notificationReceipts };
 }

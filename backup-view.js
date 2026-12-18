@@ -39,11 +39,11 @@
   function projectHealth(health, attempt) {
     const {level, issues, title, action, lastSuccessAt, dueAt} = health;
     const tone = ["red", "critical", "error"].includes(level) ? "error" : ["info","good"].includes(level) ? "good" : "warning";
-    const late = issues.includes("late") ? ` Overdue since ${localTime(dueAt) || "the missed backup"}.` : "";
+    const late = issues.includes("late") ? ` Overdue since ${localTime(dueAt,health.dueOffset) || "the missed backup"}.` : "";
     const outcome = attempt?.outcome === "committed" && issues.includes("partial") ? "incomplete scan" : attempt?.outcome;
     return {title:level === "critical" ? "Critical: " + title : title, tone, message:action + late,
-      last:localTime(lastSuccessAt) || "No confirmed date",
-      attempt:outcome ? `Latest attempt: ${outcome.replaceAll("-", " ")} · ${localTime(attempt.attemptedAt) || "Time unavailable"}` : "No attempt recorded"};
+      last:localTime(lastSuccessAt,health.verifiedOffset) || "No confirmed date",
+      attempt:outcome ? `Latest attempt: ${outcome.replaceAll("-", " ")} · ${localTime(attempt.attemptedAt,health.attemptOffset) || "Time unavailable"}` : "No attempt recorded"};
   }
 
   function projectBackupView({ config, catalog, lastAttempt, activeOperation, meta, health } = {}) {

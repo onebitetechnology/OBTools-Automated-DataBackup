@@ -55,9 +55,17 @@ function createBackupController(ports) {
     queue = result.catch(()=>{});
     return result;
   };
-  const inspect = async () => {
-    try { return await tasks.inspect(); } catch { return {verified:false}; }
+  const inspect = async timing => {
+    try { return await tasks.inspect(timing); } catch { return {verified:false,calendar:null}; }
   };
+  function inspectSchedule(enrollment,state) {
+    const verifiedMs = Date.parse(state.lastClean?.verifiedAt) || 0;
+    return inspect({
+      after:Math.max(Date.parse(enrollment.enrolledAt), verifiedMs),
+      schedule:enrollment.schedule, verifiedMs,
+      attemptMs:Date.parse(state.lastAttempt?.attemptedAt) || 0
+    });
+  }
   let lastInspection;
   async function read(projection) {
     let saved;
@@ -74,14 +82,14 @@ function createBackupController(ports) {
       if (projection?.activeOperation && same(lastInspection?.enrollment,enrollment)) {
         taskState = lastInspection.taskState;
       } else {
-        taskState = await inspect();
+        taskState = await inspectSchedule(enrollment,state);
         lastInspection = {enrollment,taskState};
       }
     }
     const cleanupNeeded = !invalid && !enrollment && saved?.cleanupNeeded === true;
     const input = { ...state, config, status:await ports.readStatus(), now:now(), enrollment, journal, taskState, invalid, cleanupNeeded };
     if (enrollment && (hash(config.destination)!==enrollment.destinationHash ||
-        (state.catalog?.state==='committed' && !ready(input)))) input.taskState = {verified:false};
+        (state.catalog?.state==='committed' && !ready(input)))) input.taskState = {...taskState,verified:false};
     return input;
   }
   function health(input) {
@@ -156,8 +164,10 @@ function createBackupController(ports) {
     dispatching = null;
     if (!intent || !same(intent.request,enrollment) || slotId!==intent.journal.slotId ||
         !same(intent.saved,await store.read()) || hash(config)!==intent.journal.pending.configHash ||
-        (await inspect())?.verified!==true || !same(before.lastClean,intent.clean)) return false;
-    const input = { ...intent.input,...before,config,now:now(),activeOperation:null };
+        !same(before.lastClean,intent.clean)) return false;
+    const taskState = await inspectSchedule(intent.input.enrollment,before);
+    if (taskState?.verified!==true) return false;
+    const input = { ...intent.input,...before,taskState,config,now:now(),activeOperation:null };
     const decision = nextAction(input);
     return ready(input) && decision.action==='run' && decision.slotId===slotId;
   }
@@ -210,7 +220,12 @@ function createBackupController(ports) {
         await save(input.enrollment,{...input.journal,receipts});
       }
     }
-    return health(input);
+    const summary = health(input);
+    // A wake is not proof of protection. Reassess after any dispatch so a
+    // successful catch-up never reports the old slot as missed.
+    summary.missed = Boolean(summary.enabled && summary.slotId && !input.activeOperation);
+    summary.checkFailed = input.invalid || (summary.enabled && !summary.dueAt);
+    return summary;
   }
   async function getHealth(projection) { return health(await read(projection)); }
   return {review:()=>serial(review), enable:(id,s)=>serial(()=>enable(id,s)), disable:()=>serial(disable),

@@ -34,14 +34,21 @@ function automationStore(directory) {
 }
 
 function healthTasks(installedWindows, executable, run) {
-  async function request(action) {
+  async function request(action, timing) {
+    const args = ['-Action', action, '-Executable', executable];
+    if (timing) {
+      const {after,schedule,verifiedMs,attemptMs} = timing;
+      args.push('-AfterMs',String(after),'-LocalTime',schedule.time,'-Weekday',
+        schedule.frequency === 'weekly' ? schedule.dayOfWeek : 'daily',
+        '-VerifiedMs',String(verifiedMs),'-AttemptMs',String(attemptMs));
+    }
     const result = installedWindows && await run('manage-health-task.ps1',
-      ['-Action', action, '-Executable', executable], { onProgress: () => {} });
+      args, { onProgress: () => {} });
     const verified = result?.ok && result.data?.verified === true;
     if (!verified && action !== 'Inspect') throw Error('Windows task could not be verified.');
-    return { verified: Boolean(verified) };
+    return { verified: Boolean(verified), calendar: result?.data?.calendar ?? null };
   }
-  return { inspect:()=>request('Inspect'), install:()=>request('Install'), remove:()=>request('Remove') };
+  return { inspect:timing=>request('Inspect',timing), install:()=>request('Install'), remove:()=>request('Remove') };
 }
 
 // Forced reads supersede one another in the catalog reader. Queue only
@@ -59,6 +66,7 @@ function startHealthRuntime({ app, powerMonitor, argv = [], open, tick, onError,
   setTimer = setInterval, deferExit = fn => setTimeout(fn, 1000) }) {
   let ready = false, interactive = false, quitting = false, active = false, pending;
   let requested = !argv.includes('--health-check');
+  let failed = false;
   const runtime = { open: show, get interactive() { return interactive; } };
   if (!app.requestSingleInstanceLock?.()) {
     app.quit();
@@ -82,12 +90,18 @@ function startHealthRuntime({ app, powerMonitor, argv = [], open, tick, onError,
     while (pending && !quitting) {
       const current = pending;
       pending = null;
-      try { await tick(current); } catch (error) { onError(error); }
+      try {
+        const result = await tick(current);
+        failed = Boolean(result?.missed || result?.checkFailed);
+      } catch (error) { failed = true; onError(error); }
     }
     active = false;
     if (quitting) app.quit();
     else if (!interactive) deferExit(() => {
-      if (!quitting && !interactive && !active) app.quit();
+      if (!quitting && !interactive && !active) {
+        if (failed) app.exit(1);
+        else app.quit();
+      }
     });
   }
   app.on('before-quit', event => {
