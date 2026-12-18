@@ -5,6 +5,9 @@ $ErrorActionPreference='Stop'
 . (Join-Path $WindowsRoot 'DataSafe.RecoveryIndex.ps1')
 
 function Assert-Guided($Condition,$Reason) { if (-not $Condition) { throw $Reason } }
+function Test-GuidedBytes([string]$Path,[string]$Value) {
+  return [Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($Path),[Text.Encoding]::UTF8.GetBytes($Value))
+}
 function Get-DataSafeRecoveryVolume([string]$DriveRoot) {
   Assert-AppFixtureRoot ([IO.Path]::GetDirectoryName($DriveRoot)) | Out-Null
   return [IO.File]::ReadAllText((Join-Path ([IO.Path]::GetDirectoryName($DriveRoot)) volume.txt))
@@ -213,7 +216,7 @@ function Get-DataSafeRecoverySyncRoots {}
     $req.action='plan'; $req.targetParent=$out; $req.all=$false; $req.keys=@($roots.rows[0].key)
     $planned=Request $req
     $result=Request @{action='run';plan=$planned.plan;allowPartial=$false}
-    Assert-Guided ($result.verified -eq 4 -and [IO.File]::ReadAllText("$($result.outputFolder)\Docs\a.txt") -ceq 'latest') 'Worker run'
+    Assert-Guided ($result.verified -eq 4 -and (Test-GuidedBytes "$($result.outputFolder)\Docs\a.txt" 'latest')) 'Worker run'
     $req.all=$true; $req.keys=@()
     $planned=Request $req
     $allResult=Request @{action='run';plan=$planned.plan;allowPartial=$false}
@@ -223,7 +226,7 @@ function Get-DataSafeRecoverySyncRoots {}
       [IO.Directory]::Exists("$docs\empty")) 'Worker all-latest set'
     $expected=@{'a.txt'='latest';'c.txt'='original-c';'d.txt'='original-d';'sub\a.txt'='nested'}
     foreach ($name in $expected.Keys) {
-      Assert-Guided ([IO.File]::ReadAllText("$docs\$name") -ceq $expected[$name]) "Wrong latest: $name"
+      Assert-Guided (Test-GuidedBytes "$docs\$name" $expected[$name]) "Wrong latest: $name"
     }
     $req.action='list'; $req.group='history'; $req.source='Docs'; $req.all=$false
     $history=Request $req
@@ -236,10 +239,10 @@ function Get-DataSafeRecoverySyncRoots {}
       $planned=Request $req
       $saved=Request @{action='run';plan=$planned.plan;allowPartial=$false}
       Assert-Guided ($saved.status -eq 'complete' -and $saved.verified -eq 1 -and
-        [IO.File]::ReadAllText("$($saved.outputFolder)\Docs\$($case.name)") -ceq $case.value) 'Wrong worker history bytes'
+        (Test-GuidedBytes "$($saved.outputFolder)\Docs\$($case.name)" $case.value)) 'Wrong worker history bytes'
     }
     Assert-Guided ((Get-AppFixtureInventory $drive) -ceq $original -and -not [IO.File]::Exists($f.ConfigPath) -and
-      -not [IO.Directory]::Exists($f.Source) -and [IO.File]::ReadAllText("$out\Recovered files\a.txt") -ceq 'existing') 'Worker changed backup, original location or existing files'
+      -not [IO.Directory]::Exists($f.Source) -and (Test-GuidedBytes "$out\Recovered files\a.txt" 'existing')) 'Worker changed backup, original location or existing files'
     $before=Get-AppFixtureInventory $f
     $review=New-DataSafeRecoveryPlan $idx $selection $out
     Assert-Guided ((Get-AppFixtureInventory $f) -ceq $before -and $review.summary.fileCount -eq 4 -and $review.summary.bytes -eq 32) 'Preview wrote or included history'
