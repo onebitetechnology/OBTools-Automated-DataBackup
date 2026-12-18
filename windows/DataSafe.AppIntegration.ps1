@@ -172,6 +172,8 @@ function Get-DataSafeAppRepositoryProjection($Repository,$CurrentComputerId) {
   $repo=$Repository
   $record=[PSCustomObject]@{
     computerId=$repo.ComputerId; computerName=$repo.ComputerName
+    folderName=[IO.Path]::GetFileName($repo.Root)
+    createdOffsetMinutes=$null
     ownedByCurrentComputer=($null -ne $CurrentComputerId -and $repo.ComputerId -ieq $CurrentComputerId)
     state='invalid';currentManifestId=$null;currentTransactionId=$null;committedAt=$null;backupCreatedAt=$null
     locations=@();capabilities=(New-DataSafeAppCapabilities)
@@ -192,6 +194,7 @@ function Get-DataSafeAppRepositoryProjection($Repository,$CurrentComputerId) {
       $record.currentManifestId='sha256:'+$pointer.sha256
       $record.currentTransactionId=$pointer.transactionId
       $record.backupCreatedAt=$manifest.createdUtc
+      $record.createdOffsetMinutes=[int][DateTimeOffset]::Parse($manifest.createdUtc,[Globalization.CultureInfo]::InvariantCulture).ToLocalTime().Offset.TotalMinutes
     }
     foreach ($extended in [IO.Directory]::GetFileSystemEntries((ConvertTo-DataSafeExtendedPath $repo.ManifestRoot))) {
       $path=ConvertFrom-DataSafeExtendedPath $extended; Assert-DataSafeNoReparsePath $path

@@ -26,6 +26,7 @@ function createBackupCatalogReader({ inspectLegacy, runReadOnly, now = () => new
     const previous = cache.get(ctx.id);
     if (result.connection === 'disconnected') {
       if (previous?.key === ctx.key) {
+        result.currentComputerId = previous.value.currentComputerId;
         result.repositories = clone(previous.value.repositories);
         result.legacySnapshots = clone(previous.value.legacySnapshots);
         result.latestCommittedAt = previous.value.latestCommittedAt;

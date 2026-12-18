@@ -598,6 +598,7 @@ function startStatusWatcher() {
 
 function appMeta() {
   return {
+    computerName: process.env.COMPUTERNAME || os.hostname(),
     version: app.getVersion(),
     isPackaged: app.isPackaged,
     updateStatus

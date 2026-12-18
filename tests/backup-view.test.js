@@ -247,6 +247,37 @@ test('a current same-destination refresh and matching progress still apply after
   assert.equal(h.run('state.backupProgress.phase'), 'scanning');
   assert.equal(h.run('getBackupProgressView().indeterminate'), true);
 });
+test('dashboard shows a local creation time and never invents a completion', async () => {
+  const f = fixture(), repo = f.catalog.repositories[0];
+  repo.backupCreatedAt = '2026-12-18T00:30:07.6502626Z';
+  const h = renderer(f); await settle();
+  const local = new Intl.DateTimeFormat(undefined, { dateStyle:'medium', timeStyle:'short' }).format(new Date(repo.backupCreatedAt));
+  assert.equal(h.node('last-backup').textContent, 'Backup created: ' + local);
+  repo.createdOffsetMinutes = -360;
+  const windowsTime = new Intl.DateTimeFormat(undefined, { dateStyle:'medium', timeStyle:'short', timeZone:'UTC' }).format(new Date('2026-12-17T18:30:07Z'));
+  assert.equal(view.projectBackupView(f).backupTimeLabel, 'Backup created: ' + windowsTime);
+  repo.committedAt = '2026-12-18T00:35:00Z';
+  assert.match(view.projectBackupView(f).backupTimeLabel, /^Completed: .*2026/);
+  repo.committedAt = repo.backupCreatedAt = 'invalid';
+  assert.doesNotMatch(view.projectBackupView(f).backupTimeLabel, /invalid/i);
+});
+test('dashboard uses this PC’s actual backup folder in all three locations', async () => {
+  const f = fixture();
+  f.catalog.repositories[0].folderName = 'Test PC (2)';
+  const h = renderer(f); await settle();
+  for (const id of ['destination-health-summary','destination-final-summary','beta-summary']) {
+    assert.ok(h.node(id).textContent.includes('X:\\DataSafe Backups\\Test PC (2)\\Latest Backup'), id);
+  }
+});
+test('dashboard never treats offline or mismatched media as zero backups', async () => {
+  for (const connection of ['disconnected','connected']) {
+    const f = fixture();
+    Object.assign(f.catalog, {connection, volumeMatch:false, currentComputerId:null, repositories:[]});
+    const h = renderer(f); await settle();
+    assert.equal(h.node('snapshot-count').textContent, connection === 'disconnected' ? 'Drive disconnected' : 'Unavailable');
+    assert.equal(h.node('run-backup').disabled, true);
+  }
+});
 test('drive changes disable backup on removal and only re-enable for the matched volume', async () => {
   const h = renderer(); await settle();
   const fresh = fixture();

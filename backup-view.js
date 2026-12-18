@@ -22,7 +22,21 @@
     return ` ${c.files} ${c.files === 1 ? "file" : "files"} checked: ${c.added} added, ${c.contentChanged} content changed, ${c.metadataChanged} metadata only, ${c.unchanged} unchanged. ${attempt.copyBytes} ${attempt.copyBytes === 1 ? "byte" : "bytes"} copied.`;
   }
 
-  function projectBackupView({ config, catalog, lastAttempt, activeOperation } = {}) {
+  function localTime(value, offsetMinutes) {
+    if (!value) return "";
+    const date = new Date(value);
+    const options = { dateStyle: "medium", timeStyle: "short" };
+    // Windows may know a local time zone that Electron's ICU does not.
+    if (Number.isInteger(offsetMinutes) && Math.abs(offsetMinutes) <= 840) {
+      date.setTime(date.getTime() + offsetMinutes * 60000);
+      options.timeZone = "UTC";
+    }
+    return Number.isFinite(date.getTime())
+      ? new Intl.DateTimeFormat(undefined, options).format(date)
+      : "";
+  }
+
+  function projectBackupView({ config, catalog, lastAttempt, activeOperation, meta } = {}) {
     const backupFormatVersion = format(config);
     const destinationId = config?.destination?.id;
     const valid = catalog?.schema === "datasafe.app-catalog" && catalog.formatVersion === 1 && catalog.destinationId === destinationId && catalog.backupFormatVersion === backupFormatVersion;
@@ -100,9 +114,19 @@
         : "Leave the backup files in place and contact One Bite Technology for help.";
     }
     if (operation && connected) { title = "Backup in progress"; tone = "warning"; message = "Manual incremental backup. Elapsed time is shown; a copy ETA is not available."; }
-    const backupTimeLabel = own?.committedAt ? `Committed at: ${own.committedAt}` : own?.backupCreatedAt ? `Backup created: ${own.backupCreatedAt} (not a completion time)` : "Completion time unavailable";
+    const offline = current?.connection === "disconnected" || current?.lastKnown;
+    const known = connected || offline ? own : null;
+    const completed = localTime(known?.committedAt);
+    const created = localTime(known?.backupCreatedAt, known?.createdOffsetMinutes);
+    const backupTimeLabel = completed ? `Completed: ${completed}` : created ? `Backup created: ${created}` : "Time unavailable";
+    const folder = known?.folderName || known?.computerName || config?.computerName || meta?.computerName;
+    const base = (config?.destination?.driveLetter || "?").replace(/:$/, "") + ":\\DataSafe Backups";
+    const layout = folder && !/[<>:"/\\|?*\x00-\x1f]/.test(folder) && !/^\.+$/.test(folder)
+      ? base + "\\" + folder + "\\Latest Backup" : base;
     return {
       backupFormatVersion, title, message, tone, backupTimeLabel, repositories,
+      layout,
+      countStatus: offline ? "Drive disconnected" : current && !connected ? "Unavailable" : "",
       snapshotCount: v2 ? (saved ? 1 : 0) : (current?.legacySnapshots || []).length,
       canEnroll: !v2 && !enrollmentIssue,
       enrollmentIssue,

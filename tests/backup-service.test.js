@@ -41,6 +41,15 @@ test('enrollment preserves legacy records, source choices and full previous auto
   assert.equal(f.config.destination.volumeUniqueId, 'volume-A'); assert.equal(f.config.destination.manualBetaConfirmedAt, timestamp);
   assert.equal(f.refreshes.at(-1).c.destination.id, f.config.destination.id);
 });
+test('same letter replacement volume blocks a backup before the worker starts', async () => {
+  const f = fixture(true), s = f.service();
+  await s.getState();
+  f.ports.getVolumeIdentity = async () => ({ connected: true, volumeUniqueId: 'volume-B' });
+  const result = await s.runBackup();
+  assert.equal(result.lastAttempt.outcome, 'blocked');
+  assert.match(result.lastAttempt.message, /volume/i);
+  assert.equal(f.workerCalls.length, 0);
+});
 test('same volume cannot acquire duplicate v2 target regardless of base folder', async () => {
   const f = fixture(); f.config.knownDestinations.push({ ...beta, baseFolder: 'different' });
   await assert.rejects(enroll(f.service()), /already|duplicate/i); assert.equal(f.tasks.length, 0); assert.equal(f.config.destination.id, legacy.id);

@@ -1962,7 +1962,7 @@ function renderBetaControls() {
     const choices = v2 && state.config.betaTest?.previousAutomation || { schedule: state.config.schedule, reminders: state.config.reminders, cloudChecks: state.config.cloudCheck };
     const automationCopy = `Schedule: ${choices.schedule?.enabled ? `enabled (${choices.schedule.frequency || "saved cadence"}, ${choices.schedule.dayOfWeek || ""} ${choices.schedule.time || "saved time"})` : "disabled"}; reminders: ${choices.reminders?.enabled ? `enabled (after ${choices.reminders.staleDays || "saved"} days)` : "disabled"}; cloud checks: ${choices.cloudChecks?.enabled ? "enabled" : "disabled"}`;
     const drive = state.config.destination.driveLetter?.replace(":", "") || "?";
-    el.betaSummary.textContent = `${drive}: — saved name: ${state.config.destination.label || "not set"}. Catalog: ${state.catalog?.connection || "not checked"}. ${v2 ? "Incremental layout" : "Future layout"}: ${drive}:\\DataSafe Backups\\<PC>\\Latest Backup. Enrollment freshly checks and binds Windows volume identity; the saved name is not proof of hardware identity. ${v2 ? "Previous" : "Current saved"} automation choices — ${automationCopy}. Use custom generated sample sources. Save source/settings edits before enrollment. ${view.enrollmentIssue}`;
+    el.betaSummary.textContent = `${drive}: — saved name: ${state.config.destination.label || "not set"}. Catalog: ${state.catalog?.connection || "not checked"}. ${v2 ? "Incremental layout" : "Future layout"}: ${view.layout}. Enrollment freshly checks and binds Windows volume identity; the saved name is not proof of hardware identity. ${v2 ? "Previous" : "Current saved"} automation choices — ${automationCopy}. Use custom generated sample sources. Save source/settings edits before enrollment. ${view.enrollmentIssue}`;
   }
   if (el.enrollIncremental) el.enrollIncremental.disabled = busy || !desktop || !view.canEnroll || !el.betaConfirmManual?.checked || !el.betaConfirmLimitations?.checked;
   for (const input of [el.betaConfirmManual, el.betaConfirmLimitations]) if (input) input.disabled = busy || v2 || !desktop;
@@ -1980,7 +1980,7 @@ function renderBetaControls() {
     el.settingsRetentionSummary.textContent = "Unavailable in incremental beta";
     el.destinationIntegritySummary.textContent = "Verify is unavailable in incremental beta; no manual integrity check is offered.";
     el.destinationIntegritySummary.classList.remove("integrity-success", "integrity-error");
-    const layout = `${state.config.destination.driveLetter || "?"}:\\DataSafe Backups\\<PC>\\Latest Backup`;
+    const layout = view.layout;
     el.destinationFinalSummary.textContent = layout;
     el.destinationHealthSummary.textContent = layout;
     el.destinationModeSummary.textContent = "Drive-root incremental layout; manual testing only.";
@@ -2102,7 +2102,7 @@ function renderStatus() {
   if (projected) {
     el.lastBackup.textContent = projected.backupTimeLabel;
     el.lastBackupDetail.textContent = projected.backupTimeLabel;
-    el.snapshotCount.textContent = String(projected.snapshotCount);
+    el.snapshotCount.textContent = projected.countStatus || String(projected.snapshotCount);
     if (!window.onebiteDesktop) el.protectionMessage.textContent = "Preview: incremental actions require the installed Windows app.";
   }
   if (el.snapshotCountLabel) el.snapshotCountLabel.textContent = projected ? "Complete latest backups (this PC)" : "Snapshots kept";

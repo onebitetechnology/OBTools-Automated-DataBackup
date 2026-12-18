@@ -35,8 +35,9 @@ test('forced refresh supersedes older response for the same destination', async 
 test('disconnected catalog is last known, disables capabilities and adds no integrity claim', async () => {
   let result = catalog('a'); const reader = createBackupCatalogReader({ runReadOnly: async () => result });
   await reader.refresh(config('a'));
-  result = { ...catalog('a'), connection: 'disconnected', state: 'disconnected', volumeMatch: null, repositories: [] };
+  result = { ...catalog('a'), connection: 'disconnected', state: 'disconnected', volumeMatch: null, currentComputerId: null, repositories: [] };
   const disconnected = await reader.refresh(config('a'), { force: true });
+  assert.equal(disconnected.currentComputerId, 'pc');
   assert.equal(disconnected.lastKnown, true); assert.equal(disconnected.repositories[0].currentManifestId, 'manifest');
   assert.equal(disconnected.repositories[0].capabilities.browse, false); assert.equal(disconnected.repositories[0].capabilities.manualBackup, false);
   assert.equal(disconnected.integrity, undefined); assert.equal(disconnected.latestCommittedAt, null);
