@@ -227,7 +227,9 @@ function Get-DataSafeRecoveryPage($Index,$Query) {
       -not $e.relativePath.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { continue }
     if ($q.search) {
       if ($e.relativePath.IndexOf($q.search,[StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-    } elseif ($e.relativePath.Substring($prefix.Length).Contains('/')) { continue }
+    } elseif ($q.group -eq 'latest' -and $e.relativePath.Substring($prefix.Length).Contains('/')) { continue }
+    # History is a flat list of saved relative paths within the requested
+    # scope. An unchanged parent has no archive record to navigate through.
     if ($rows.Count -eq 100) { $next=$i; break }
     $rows.Add(($e | Select-Object key,group,source,relativePath,kind,version,createdUtc,localLabel,size,available))
   }

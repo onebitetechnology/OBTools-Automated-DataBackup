@@ -24,9 +24,12 @@ function Test-GuidedIndex {
     $r=Initialize-DataSafeRepository $f.Destination 'Catalog PC' $id
     $empty='empty['+[char]0x732b+']'
     $null=[IO.Directory]::CreateDirectory((Join-Path $f.Source $empty))
+    $null=[IO.Directory]::CreateDirectory((Join-Path $f.Source sub))
+    $nested=Join-Path $f.Source 'sub/a.txt'
+    [IO.File]::Move((Join-Path $f.Source a.txt),$nested)
     $first=Add-GuidedCommit $f $r
     [IO.File]::Delete((Join-Path $f.Source b.txt))
-    [IO.File]::WriteAllText((Join-Path $f.Source a.txt),'new-a')
+    [IO.File]::WriteAllText($nested,'new-a')
     $null=Add-GuidedCommit $f $r $first
     $other=Initialize-DataSafeRepository $f.Destination 'Catalog PC' ([guid]::NewGuid().ToString('D'))
     $null=Add-GuidedCommit $f $other
@@ -43,17 +46,51 @@ function Test-GuidedIndex {
     foreach ($file in [IO.Directory]::GetFiles((Split-Path $journal))) {
       $raw=[IO.File]::ReadAllText($file)
       [IO.File]::WriteAllText($file,$raw.Replace($f.Destination.Replace('\','\\'),'Q:\\Users\\Former\\drive'))
+      $rewritten=ConvertFrom-DataSafeTransactionJson ([IO.File]::ReadAllText($file))
+      $oldRoot='Q:\Users\Former\drive\DataSafe Backups\Catalog PC'
+      Assert-Guided ($rewritten.repositoryRoot -ceq $oldRoot) 'Fixture repository was not relocated'
+      foreach ($op in $rewritten.operations) {
+        foreach ($field in 'currentPath','oldCurrentPath','historyPath','stagedPath') {
+          if ($null -ne $op.$field) { Assert-Guided ($op.$field.StartsWith($oldRoot+'\')) "Unchanged $field" }
+        }
+      }
     }
     $before=Get-AppFixtureInventory $f
-    $idx=Get-DataSafeRecoveryIndex $drive
+    # Intercept both PS drive resolution and the common .NET I/O boundary.
+    $idx=& {
+      $attempts=[Collections.Generic.List[string]]::new()
+      $extend=(Get-Command ConvertTo-DataSafeExtendedPath).ScriptBlock
+      function Assert-SelectedPath([string]$Path) {
+        $ordinary=ConvertFrom-DataSafeExtendedPath $Path
+        foreach ($forbidden in 'Q:\',$f.Destination,$f.Source) {
+          if ($ordinary.StartsWith($forbidden,[StringComparison]::OrdinalIgnoreCase)) {
+            $attempts.Add($ordinary)
+            throw 'Access to recorded drive or profile'
+          }
+        }
+      }
+      function ConvertTo-DataSafeExtendedPath([string]$Path) {
+        Assert-SelectedPath $Path
+        & $extend $Path
+      }
+      function Join-Path([string]$Path,[string]$ChildPath) {
+        Assert-SelectedPath $Path
+        Microsoft.PowerShell.Management\Join-Path $Path $ChildPath
+      }
+      $index=Get-DataSafeRecoveryIndex $drive
+      Assert-Guided ($attempts.Count -eq 0) "Probed recorded roots: $attempts"
+      $index
+    }
     Assert-Guided (@($idx.pcs | Where-Object { $_.state -eq 'ready' -and $_.name -eq 'Catalog PC' }).Count -eq 2) 'Independent same-name PCs must be readable'
     $pc=$idx.pcs | Where-Object computerId -eq $id
     $latest=@($pc.entries | Where-Object group -eq latest)
-    Assert-Guided ($latest.Count -eq 4 -and $latest.relativePath -contains $empty -and $latest.relativePath -notcontains 'b.txt') 'Latest mixed in history or omitted directories'
-    Assert-Guided (($latest | Where-Object relativePath -eq a.txt).size -eq 5) 'Wrong latest revision'
+    Assert-Guided ($latest.Count -eq 5 -and $latest.relativePath -contains $empty -and $latest.relativePath -notcontains 'b.txt') 'Latest mixed in history or omitted directories'
+    Assert-Guided (($latest | Where-Object relativePath -eq 'sub/a.txt').size -eq 5) 'Wrong latest revision'
     $deleted=$pc.entries | Where-Object version -eq deleted
     $old=$pc.entries | Where-Object version -eq replaced
-    Assert-Guided ($deleted.relativePath -eq 'b.txt' -and $old.relativePath -eq 'a.txt' -and $old.size -eq 10 -and $old.available) 'Wrong history'
+    Assert-Guided ($deleted.relativePath -eq 'b.txt' -and $old.relativePath -eq 'sub/a.txt' -and $old.size -eq 10 -and $old.available) 'Wrong history'
+    $history=Get-DataSafeRecoveryPage $idx @{computerId=$id;group='history';source='Docs'}
+    Assert-Guided ($history.rows.key -contains $old.key) 'History browse hid nested version under unchanged folder'
     $query=@{computerId=$id;group='latest';source='Docs';search='['}
     $page=Get-DataSafeRecoveryPage $idx $query
     Assert-Guided ($page.rows.Count -eq 1 -and $page.rows[0].relativePath -eq $empty -and ($page | ConvertTo-Json -Depth 8) -notmatch 'physicalPath|sha256|[A-Z]:') 'Literal search or projection'
