@@ -1,0 +1,177 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { sourceFingerprint } = require('../backup-service');
+const { assessHealth, nextAction } = require('../backup-health');
+
+process.env.TZ = 'America/New_York';
+const due = Date.parse('2026-01-05T14:00:00Z'); // Monday 09:00
+const minute = 60000;
+const day = 1440 * minute;
+
+function fixture(now = due) {
+  const config = { destination: { id: 'disk', volumeUniqueId: 'vol', backupFormatVersion: 2 },
+    jobs: [{ enabled: true, source: 'docs' }], reminders: { enabled: true } };
+  const binding = { computerId: 'pc', folderName: 'repo', destinationId: 'disk',
+    volumeUniqueId: 'vol', sourceFingerprint: sourceFingerprint(config) };
+  return { config, now, taskState: { verified: true },
+    enrollment: { ...binding, enabled: true, enrolledAt: '2026-01-04T17:00:00Z',
+      schedule: { frequency: 'daily', time: '09:00' } },
+    lastClean: { ...binding, verifiedAt: '2026-01-01T12:00:00Z', committedAt: null,
+      transactionId: 'tx', currentManifestId: 'm' },
+    catalog: { connection: 'connected', destinationId: 'disk', currentComputerId: 'pc',
+      volumeMatch: true, state: 'committed', warnings: [], repositories: [{ ownedByCurrentComputer: true,
+        computerId: 'pc', folderName: 'repo', state: 'committed', currentTransactionId: 'tx', currentManifestId: 'm' }] } };
+}
+
+test('first wake runs at due; grace delays only reminders; active work silences them', () => {
+  assert.equal(nextAction(fixture(due - 1)).nextEligibleAt, '2026-01-05T14:00:00.000Z');
+  assert.equal(nextAction(fixture()).action, 'run');
+  assert.equal(assessHealth(fixture(due + 15 * minute - 1)).notificationKey, null);
+  const input = fixture(due + 15 * minute);
+  assert.ok(assessHealth(input).notificationKey);
+  input.activeOperation = {};
+  assert.equal(nextAction(input).action, 'wait');
+  assert.equal(assessHealth(input).notificationKey, null);
+});
+
+test('sleep coalesces runs but never shifts the escalation anchor; receipts survive restart', () => {
+  const receipts = [];
+  for (const [days, level] of [[0,'late'], [3,'yellow'], [7,'orange'], [14,'red'], [30,'critical'], [37,'critical']]) {
+    const input = { ...fixture(due + (days ? days * day : 15 * minute)), journal: { receipts } };
+    const health = assessHealth(input);
+    assert.equal(health.dueAt, '2026-01-05T14:00:00.000Z');
+    assert.equal(health.level, level);
+    assert.ok(health.notificationKey);
+    receipts.push(...health.notificationReceipts);
+    assert.equal(assessHealth(structuredClone(input)).notificationKey, null);
+    if (days === 37) assert.equal(nextAction(input).slotId, '2026-02-11T09:00');
+  }
+});
+
+test('weekly success exactly on due skips that slot; catch-up clears overdue', () => {
+  const input = fixture(due + 10 * day);
+  input.enrollment.schedule = { frequency: 'weekly', dayOfWeek: 'Monday', time: '09:00' };
+  input.lastClean.verifiedAt = '2026-01-05T14:00:00Z';
+  assert.equal(assessHealth(input).level, 'yellow');
+  assert.equal(nextAction(input).slotId, '2026-01-12T09:00');
+  input.lastClean.verifiedAt = '2026-01-15T14:00:00Z';
+  assert.equal(assessHealth(input).notificationKey, null);
+  assert.equal(nextAction(input).nextEligibleAt, '2026-01-19T14:00:00.000Z');
+});
+
+test('spring gap starts at first valid minute and repeated hour uses only one slot', () => {
+  const spring = fixture(Date.parse('2026-03-08T07:00:00Z'));
+  spring.enrollment.enrolledAt = '2026-03-07T17:00:00Z';
+  spring.enrollment.schedule.time = '02:30';
+  assert.equal(assessHealth(spring).dueAt, '2026-03-08T07:00:00.000Z');
+  const fall = fixture(Date.parse('2026-11-01T06:45:00Z'));
+  fall.enrollment.enrolledAt = '2026-10-31T17:00:00Z';
+  fall.enrollment.schedule.time = '01:30';
+  assert.equal(assessHealth(fall).dueAt, '2026-11-01T05:30:00.000Z');
+  fall.journal = { slotId: '2026-11-01T01:30', attempts: 1 };
+  assert.notEqual(nextAction(fall).action, 'run');
+  fall.now -= day;
+  assert.notEqual(nextAction(fall).action, 'run');
+});
+
+test('offline blocks immediately and consumes missed receipt; reconnect retains partial issue', () => {
+  const input = fixture();
+  input.lastAttempt = { outcome: 'committed-with-warning', message: 'SECRET' };
+  const offline = { ...input, catalog: { connection: 'disconnected', lastKnown: true } };
+  const alert = assessHealth(offline);
+  assert.ok(alert.notificationKey);
+  assert.equal(nextAction(offline).reason, 'offline');
+  input.now += 16 * minute;
+  input.journal = { receipts: alert.notificationReceipts };
+  const health = assessHealth(input);
+  assert.ok(health.issues.includes('partial'));
+  assert.ok(!health.issues.includes('offline'));
+  assert.ok(!JSON.stringify(health).includes('SECRET'));
+  assert.equal(health.notificationKey, null);
+  assert.equal(nextAction(input).action, 'run');
+});
+
+test('manual and legacy never launch; legacy success and integrity are independent', () => {
+  const input = fixture();
+  delete input.enrollment;
+  delete input.lastClean;
+  assert.ok(assessHealth(input).issues.includes('never'));
+  assert.ok(assessHealth(input).issues.includes('manual'));
+  assert.equal(assessHealth(input).dueAt, null);
+  assert.notEqual(nextAction(input).action, 'run');
+  input.config.destination.backupFormatVersion = 1;
+  input.status = { lastBackupAt: '2026-01-04T13:00:00-05:00', lastBackupResult: 'success', integrity: { level: 'error' } };
+  assert.equal(assessHealth(input).lastSuccessAt, '2026-01-04T18:00:00.000Z');
+  assert.ok(assessHealth(input).issues.includes('integrity'));
+  assert.notEqual(nextAction(input).action, 'run');
+});
+
+test('fail closed on unknown evidence, unsafe media and setup loss', () => {
+  for (const value of ['2025-02-30T12:00:00Z', '2026-01-06T00:00:00Z', '2025-12-01', null]) {
+    const input = fixture();
+    input.lastClean.verifiedAt = value;
+    assert.equal(assessHealth(input).lastSuccessAt, null);
+    assert.equal(nextAction(input).action, 'blocked');
+  }
+  const input = fixture();
+  assert.equal(nextAction({ ...input, taskState: null }).reason, 'setup');
+  assert.equal(nextAction({ ...input, journal: { pending: true } }).action, 'reconcile');
+  input.catalog.volumeMatch = false;
+  assert.equal(nextAction(input).reason, 'wrong-drive');
+  input.catalog.volumeMatch = true;
+  input.catalog.repositories[0].currentTransactionId = 'unknown';
+  assert.equal(nextAction(input).reason, 'integrity');
+});
+
+test('urgent failures survive muted reminders; transient retries only at +15/+60', () => {
+  const input = fixture(due + 15 * minute);
+  input.config.reminders.enabled = false;
+  assert.equal(assessHealth(input).notificationKey, null);
+  input.journal = { slotId: '2026-01-05T09:00', attempts: 1, firstFailureAt: '2026-01-05T14:00:00Z' };
+  for (const failureCode of ['access','low-space','interrupted','failed']) {
+    input.journal.failureCode = failureCode;
+    assert.equal(nextAction(input).action, 'blocked');
+    assert.ok(assessHealth(input).issues.includes(failureCode));
+    assert.ok(assessHealth(input).notificationKey);
+  }
+  input.journal.failureCode = 'busy';
+  assert.equal(nextAction(input).action, 'run');
+  input.journal.attempts++;
+  assert.equal(nextAction(input).nextEligibleAt, '2026-01-05T15:00:00.000Z');
+  input.now += 45 * minute;
+  assert.equal(nextAction(input).action, 'run');
+  input.journal.attempts++;
+  assert.equal(nextAction(input).action, 'blocked');
+});
+
+test('older reminders stay consumed after sleeping through a threshold then rolling the clock back', () => {
+  const input = fixture(due + 14 * day);
+  input.journal = { receipts: assessHealth(input).notificationReceipts };
+  input.now -= day;
+  assert.equal(assessHealth(input).notificationKey, null);
+  input.journal.slotId = '2026-01-19T09:00';
+  assert.equal(nextAction(input).reason, 'clock');
+});
+
+test('recovery is not clean, changed sources require setup and untrusted schedules cannot run', () => {
+  const input = fixture();
+  input.lastAttempt = { operationId: 'new', outcome: 'committed', freshScan: false };
+  assert.ok(assessHealth(input).issues.includes('partial'));
+  assert.equal(nextAction(input).action, 'blocked');
+  delete input.lastAttempt;
+  input.enrollment.schedule.time = ['09:00'];
+  assert.equal(nextAction(input).reason, 'setup');
+  input.enrollment.schedule.time = '09:00';
+  input.config.jobs[0].source = 'pictures';
+  assert.equal(nextAction(input).reason, 'setup');
+});
+
+test('legacy preserves drive guidance without issuing incremental reminders', () => {
+  const input = fixture();
+  input.config.destination.backupFormatVersion = 1;
+  input.status = { destinationStatus: 'Drive Not Connected' };
+  assert.ok(assessHealth(input).issues.includes('offline'));
+  input.status.destinationStatus = 'Destination Not Recognized';
+  assert.ok(assessHealth(input).issues.includes('wrong-drive'));
+  assert.equal(assessHealth(input).notificationKey, null);
+});

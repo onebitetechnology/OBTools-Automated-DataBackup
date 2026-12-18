@@ -1,0 +1,198 @@
+const { getBackupFormat } = require('./backup-format');
+const { sourceFingerprint } = require('./backup-service');
+
+const minute = 60000;
+const day = 1440 * minute;
+const iso = value => value == null ? null : new Date(value).toISOString();
+const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+function timestamp(value, now, legacy = false) {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT[0-2]\d:\d\d:\d\d(?:\.\d{1,7})?(?:Z|[+-]\d\d:\d\d)$/.test(value) ||
+      (!legacy && !value.endsWith('Z'))) return null;
+  const ms = Date.parse(value);
+  const wall = Date.parse(value.slice(0, 19) + 'Z');
+  return ms <= now && Number.isFinite(wall) && iso(wall).startsWith(value.slice(0, 19)) ? ms : null;
+}
+
+// Use UTC arithmetic only for calendar labels. Local construction takes the
+// earlier occurrence in a fold. A skipped minute moves to the gap's end.
+function slotNear(epoch, schedule, forward) {
+  const local = new Date(epoch);
+  const label = new Date(Date.UTC(local.getFullYear(), local.getMonth(), local.getDate()));
+  const [hour, min] = schedule.time.split(':').map(Number);
+  for (let i = 0; i <= 7; i++, label.setUTCDate(label.getUTCDate() + (forward ? 1 : -1))) {
+    if (schedule.frequency === 'weekly' && weekdays[label.getUTCDay()] !== schedule.dayOfWeek) continue;
+    const date = new Date(label.getUTCFullYear(), label.getUTCMonth(), label.getUTCDate(), hour, min);
+    if (date.getHours() !== hour || date.getMinutes() !== min) {
+      for (let n = 0; n < 1440 && new Date(date.getTime() - minute).getTimezoneOffset() === date.getTimezoneOffset(); n++) {
+        date.setTime(date.getTime() - minute);
+      }
+    }
+    if ((date.getTime() > epoch) === forward) {
+      return { at: date.getTime(), id: label.toISOString().slice(0, 10) + 'T' + schedule.time };
+    }
+  }
+}
+
+function calendar(now, enrollment, clean) {
+  const start = timestamp(enrollment?.enrolledAt, now);
+  const schedule = enrollment?.schedule;
+  if (start == null || !['daily', 'weekly'].includes(schedule?.frequency) ||
+      (schedule.frequency === 'weekly' && !weekdays.includes(schedule.dayOfWeek)) ||
+      typeof schedule.time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(schedule.time)) return {};
+  const first = slotNear(Math.max(start, clean ?? start), schedule, true);
+  const latest = first.at <= now ? slotNear(now, schedule, false) : null;
+  return { dueAt: first.at, slotId: latest?.id ?? null };
+}
+
+const guidance = {
+  offline: ['Backup drive disconnected', 'Connect your backup drive.'],
+  'wrong-drive': ['Different drive connected', 'Connect the drive you chose for backups.'],
+  setup: ['Automatic backups need attention', 'Review automatic backups in Settings.'],
+  integrity: ['Backup verification needs attention', 'Get help checking the saved backup.'],
+  interrupted: ['Backup interrupted', 'Review the unfinished backup before trying again.'],
+  'low-space': ['Not enough space', 'Get help checking available backup space.'],
+  access: ['Access denied', 'Check permission to read your files and write to the drive.'],
+  failed: ['Backup failed', 'Review your backup settings before trying again.'],
+  partial: ['Backup incomplete', 'Review files that could not be backed up.'],
+  never: ['No verified backup on record', 'Run a manual backup.'],
+  late: ['Backup overdue', 'Check the drive and run a backup now.'],
+  manual: ['Manual backups', 'Run a backup when your files change.'],
+  running: ['Backup in progress', 'Keep the drive connected.'],
+  ready: ['Last backup confirmed', 'Keep the backup drive connected.']
+};
+
+function failure(code) {
+  if (['access', 'low-space', 'interrupted', 'integrity'].includes(code)) return code;
+  if (['source', 'warning', 'partial', 'committed-with-warning'].includes(code)) return 'partial';
+  return 'failed';
+}
+
+function checkRepository({ config, catalog, lastClean, enrollment }, automatic) {
+  if (catalog?.connection === 'disconnected') return 'offline';
+  if (catalog?.volumeMatch === false) return 'wrong-drive';
+  if (catalog?.state === 'recovery-required') return 'interrupted';
+  if (!lastClean && ['empty', 'identity-missing'].includes(catalog?.state)) return 'never';
+  if (catalog?.connection !== 'connected' || catalog.lastKnown || catalog.volumeMatch !== true ||
+      catalog.state !== 'committed' || catalog.destinationId !== config.destination?.id ||
+      !Array.isArray(catalog.repositories) || !Array.isArray(catalog.warnings) || catalog.warnings.length) return 'integrity';
+  const owned = catalog.repositories.filter(repo => repo?.ownedByCurrentComputer);
+  const repo = owned[0];
+  if (owned.length !== 1 || repo.state !== 'committed' || !repo.computerId ||
+      repo.computerId !== catalog.currentComputerId || !repo.folderName) return 'integrity';
+  if (!lastClean) return 'never';
+  const matches = record => record.destinationId === catalog.destinationId &&
+    record.computerId === repo.computerId && record.folderName === repo.folderName &&
+    record.volumeUniqueId === config.destination.volumeUniqueId &&
+    record.sourceFingerprint === sourceFingerprint(config);
+  if (!config.jobs?.some(job => job.enabled) || !config.destination.volumeUniqueId ||
+      !matches(lastClean) || (automatic && !matches(enrollment))) return 'setup';
+  if (!repo.currentTransactionId || repo.currentTransactionId !== lastClean.transactionId ||
+      !repo.currentManifestId || repo.currentManifestId !== lastClean.currentManifestId) return 'integrity';
+  return null;
+}
+
+function evaluate(input) {
+  const { config, now, lastClean, lastAttempt, enrollment, taskState } = input;
+  const status = input.status || {};
+  const journal = input.journal || {};
+  const incremental = getBackupFormat(config) === 2;
+  const automatic = incremental && enrollment?.enabled === true;
+  const issues = new Set();
+  const clean = incremental ? timestamp(lastClean?.verifiedAt, now) :
+    status.lastBackupResult === 'success' ? timestamp(status.lastBackupAt, now, true) : null;
+  const { dueAt, slotId } = automatic ? calendar(now, enrollment, clean) : {};
+  if (incremental) {
+    const repository = checkRepository(input, automatic);
+    if (repository) issues.add(repository);
+    if (automatic && (dueAt == null || taskState?.verified !== true)) issues.add('setup');
+    if (lastClean && clean == null) issues.add('integrity');
+    if (journal.pending) issues.add('interrupted');
+    if (lastAttempt?.outcome === 'committed' && (!lastAttempt.operationId || lastAttempt.operationId !== lastClean?.operationId)) {
+      issues.add('partial');
+    }
+  } else {
+    if (status.destinationStatus === 'Drive Not Connected') issues.add('offline');
+    if (status.destinationStatus === 'Destination Not Recognized') issues.add('wrong-drive');
+    if (['warning', 'error'].includes(status.integrity?.level)) issues.add('integrity');
+    if (status.lastBackupResult && status.lastBackupResult !== 'success') issues.add(failure(status.lastBackupResult));
+    if (status.lastBackupResult === 'success' && clean == null) issues.add('integrity');
+  }
+  const blocked = [...issues][0];
+  const failedAt = timestamp(journal.firstFailureAt, now);
+  const outstanding = automatic && journal.failureCode && (failedAt == null || clean == null || failedAt > clean);
+  if (outstanding) issues.add(failure(journal.failureCode));
+  if (incremental && lastAttempt && (!lastAttempt.operationId || lastAttempt.operationId !== lastClean?.operationId) &&
+      lastAttempt.outcome !== 'committed') issues.add(failure(lastAttempt.failureCode || lastAttempt.outcome));
+  if (clean == null) issues.add('never');
+  if (!automatic && (incremental || !config.schedule?.enabled)) issues.add('manual');
+  return { issues, automatic, clean, dueAt, slotId, blocked, failedAt, outstanding, journal };
+}
+
+function nextAction(input) {
+  const { now, activeOperation } = input;
+  const { automatic, slotId, dueAt, blocked, failedAt, journal, outstanding } = evaluate(input);
+  const decision = (action, reason, time) => ({ action, reason, slotId: slotId ?? null, nextEligibleAt: iso(time) });
+  if (activeOperation) return decision('wait', 'running');
+  if (!automatic) return decision('wait', 'manual');
+  if (journal.pending) return decision('reconcile', 'interrupted');
+  if (blocked) return decision('blocked', blocked);
+  if (!slotId) return decision('wait', 'scheduled', dueAt);
+  if (outstanding && !['busy', 'transient'].includes(journal.failureCode)) {
+    return decision('blocked', failure(journal.failureCode));
+  }
+  if (journal.slotId > slotId) return decision('blocked', 'clock');
+  if (journal.slotId === slotId) {
+    if (!outstanding || failedAt == null || ![1, 2].includes(journal.attempts)) {
+      return decision('blocked', 'attempted');
+    }
+    const retryAt = failedAt + (journal.attempts === 1 ? 15 : 60) * minute;
+    if (now < retryAt) return decision('wait', 'retry', retryAt);
+    return decision('run', 'retry', retryAt);
+  }
+  return decision('run', 'due', dueAt);
+}
+
+function milestone(days) {
+  if (days >= 30) return [30 + 7 * Math.floor((days - 30) / 7), 'critical'];
+  if (days >= 14) return [14, 'red'];
+  if (days >= 7) return [7, 'orange'];
+  if (days >= 3) return [3, 'yellow'];
+  return [0, 'late'];
+}
+
+function assessHealth(input) {
+  const { now, config, activeOperation, enrollment } = input;
+  const { issues, automatic, clean, dueAt, slotId, journal, outstanding, failedAt } = evaluate(input);
+  const running = Boolean(activeOperation);
+  const late = Boolean(slotId && !running && now >= dueAt + 15 * minute);
+  const urgent = [...issues].filter(issue => !['manual', 'never'].includes(issue));
+  if (late) issues.add('late');
+  const primary = running ? 'running' : [...issues][0] || 'ready';
+  const [title, action] = guidance[primary];
+  const [stage, severity] = milestone((now - dueAt) / day);
+  const level = late ? severity : urgent.length || issues.has('never') ? 'warning' : 'info';
+
+  // A receipt for immediate guidance also consumes the current reminder.
+  // Receipt scope never leaves the local controller.
+  const scope = JSON.stringify([enrollment?.computerId, config.destination?.id, iso(dueAt)]);
+  const prefix = scope + ':day:';
+  const reminder = prefix + stage;
+  const immediate = urgent.map(issue => scope + ':' + issue + ':' + (outstanding ? failedAt : ''));
+  const seen = new Set(Array.isArray(journal.receipts) ? journal.receipts : []);
+  const covered = [...seen].some(key => typeof key === 'string' && key.startsWith(prefix) && Number(key.slice(prefix.length)) >= stage);
+  const enabled = config.reminders?.enabled === true;
+  const fresh = immediate.find(key => !seen.has(key));
+  let notificationKey = null;
+  if (automatic && !running) {
+    if (fresh && (outstanding || journal.pending || (enabled && (slotId || issues.has('setup'))))) {
+      notificationKey = fresh;
+    } else if (enabled && late && !covered) notificationKey = reminder;
+  }
+  const notificationReceipts = notificationKey ? [...immediate, ...(slotId ? [reminder] : [])] : [];
+  return { issues: [...issues], title, action, message: title + '. ' + action + ' Get help in DataSafe.',
+    level, lastSuccessAt: iso(clean), dueAt: iso(dueAt), slotId: slotId ?? null,
+    notificationKey, notificationReceipts };
+}
+
+module.exports = { assessHealth, nextAction };
