@@ -1,6 +1,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {createCustomerCare, contactsFor} = require('../customer-care');
+test('malformed phone numbers fall back to support',()=>{
+  for(const phone of ['1......','(1) 2-3','1234567890123456']) assert.equal(contactsFor({phone}).phone,'587-290-0200');
+  assert.equal(contactsFor({phone:'+1 (403) 555-0132'}).phone,'+1 (403) 555-0132');
+});
 
 test('invalid recipients and ambiguous or unsafe links cannot launch', () => {
   for (const email of ['a@b.ca\r\nBcc:user@evil.ca','a@b.ca?cc=b','a%0a@b.ca','a@b.ca,b@c.ca','..@bad.ca','user@-bad.ca']) {

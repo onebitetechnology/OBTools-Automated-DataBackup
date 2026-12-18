@@ -23,7 +23,8 @@ function contactsFor(support = {}) {
     /^[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*$/i.test(parts[0]) && domain.test(parts[1]);
   return {
     name: typeof name === 'string' && /^[\p{L}\p{N} &'.,()-]{1,80}$/u.test(name) && name.trim() || defaults.name,
-    phone: typeof phone === 'string' && /^\+?[\d ().-]{7,30}$/.test(phone) && /\d/.test(phone) ? phone : defaults.phone,
+    phone: typeof phone === 'string' && /^\+?[\d ().-]{7,30}$/.test(phone) &&
+      /^\d{7,15}$/.test(phone.replace(/\D/g,'')) ? phone : defaults.phone,
     email: valid ? email : defaults.email,
     contactUrl: contactPage(contactUrl)
   };

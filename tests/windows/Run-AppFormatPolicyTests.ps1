@@ -189,6 +189,23 @@ function Acquire-DataSafeOperationLock([string]$LockPath) {
       Assert-True (-not [IO.Directory]::Exists((Join-Path $f.Drive 'DataSafe Backups'))) 'Ordinary legacy invocation created v2 repository.'
     }
   }
+  Test-Case 'LegacyCleanHistoryRequiresConfirmationAfterSwitch' {
+    Assert-True (Test-DataSafeStatusHasHistory ([PSCustomObject]@{priorBackupHistory=$true;lastBackupAt=$null;recentSnapshots=@()})) 'Missing history after drive switch.'
+  }
+  Test-Case 'LegacyCleanSurvivesFailureAndWarning' {
+    $f=New-Fixture
+    $f.Config.destination.backupFormatVersion=1
+    $id=$f.Config.destination.id
+    $clean=(Invoke-Worker $f 0 '-AllowNewDestination' -Legacy).lastBackupAt
+    $f.Config.jobs[0].path=Join-Path $f.Root 'missing'
+    $failed=Invoke-Worker $f 1 '' -Legacy
+    Assert-True ($failed.lastBackupResult -eq 'error' -and $failed.legacyCleanAt.$id -eq $clean) 'Failure lost clean time.'
+    $f.Config.jobs[0].path=$f.Source
+    $worker=Join-Path $f.Bin 'backup-engine.ps1'
+    Write-File $worker ([IO.File]::ReadAllText($worker).Replace('Prune-Snapshots $snapshotsRoot $retentionPolicy',"throw 'fixture retention failure'"))
+    $warning=Invoke-Worker $f 0 '' -Legacy
+    Assert-True ($warning.lastBackupResult -eq 'warning' -and $warning.legacyCleanAt.$id -eq $clean -and $warning.lastBackupAt -ne $clean) 'Warning replaced clean time.'
+  }
   Test-Case 'EitherV2AppSwitchRejectsLegacyBeforeUuidOrLockHandling' {
     foreach ($request in @('operation-only','manual-only')) {
       $f=New-Fixture; $f.Config.destination.backupFormatVersion=1

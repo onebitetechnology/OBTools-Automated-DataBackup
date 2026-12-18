@@ -1,6 +1,6 @@
 const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, shell, powerMonitor } = require("electron");
 const { createBackupController } = require("./backup-controller");
-const { assessHealth } = require("./backup-health");
+const { assessHealth, legacyStatusMatches } = require("./backup-health");
 const { automationStore, healthTasks, serializeReader, startHealthRuntime, createAlerts } = require("./health-runtime");
 const crypto = require("crypto");
 const fs = require("fs");
@@ -507,7 +507,7 @@ function statusSignature(status) {
   }
 }
 
-function publicStatus({appBackups, ...status}) {
+function publicStatus({appBackups, legacyCleanAt, legacyDestinationId, ...status}) {
   return status;
 }
 
@@ -829,7 +829,7 @@ function readDestinationMarker(config) {
 }
 
 function hasPreviousBackupHistory(status = {}) {
-  return Boolean(status?.lastBackupAt || (status?.recentSnapshots || []).length);
+  return Boolean(status?.priorBackupHistory || status?.lastBackupAt || (status?.recentSnapshots || []).length);
 }
 
 function checkDestinationContinuity(config, status, forceNewDestination = false) {
@@ -1021,10 +1021,13 @@ function snapshotCatalogEntry(snapshot) {
 }
 
 function reconcileStatusWithDisk(config, status) {
+  // Clearing another drive's dates must not waive new-drive confirmation.
+  if (hasPreviousBackupHistory(status)) status = {...status, priorBackupHistory:true};
   if (getBackupFormat(config) === 2) {
     // Legacy snapshot paths/status can never stand in for v2 commit evidence.
     const saved = status.appBackups?.[config.destination.id];
     return { ...defaultStatus(), ...status, recentSnapshots: [], snapshotCatalog: [],
+      legacyDestinationId: null,
       lastBackupAt: saved?.lastClean?.verifiedAt ?? null,
       lastBackupResult: saved?.lastAttempt?.outcome === 'committed'
         ? (saved.lastClean?.operationId && saved.lastClean.operationId === saved.lastAttempt.operationId ? 'success' : 'warning')
@@ -1033,11 +1036,20 @@ function reconcileStatusWithDisk(config, status) {
       lastBackupMessage: saved?.lastAttempt?.message || 'Incremental beta: refresh the catalog to inspect this destination.' };
   }
   const baseStatus = defaultStatus();
+  const id = config.destination.id;
+  if (!legacyStatusMatches(status, id)) {
+    status = {...status, lastBackupAt:null, lastBackupAttemptAt:null, lastBackupResult:null,
+      lastBackupMessage:baseStatus.lastBackupMessage, recentSnapshots:[],
+      destinationStatus:baseStatus.destinationStatus, integrity:baseStatus.integrity};
+  }
+  const legacyCleanAt = {...status.legacyCleanAt};
+  if (status.lastBackupResult === 'success' && status.lastBackupAt) legacyCleanAt[id] = status.lastBackupAt;
   const snapshotInfo = inspectSnapshots(config);
   const snapshotNames = snapshotInfo.snapshots.map((entry) => entry.name);
   const nextStatus = {
     ...baseStatus,
     ...status,
+    legacyDestinationId:id, legacyCleanAt,
     cloud: {
       ...baseStatus.cloud,
       ...(status?.cloud || {})
@@ -1058,17 +1070,6 @@ function reconcileStatusWithDisk(config, status) {
 
   if (snapshotNames.length) {
     nextStatus.recentSnapshots = snapshotNames;
-
-    if (!nextStatus.lastBackupAt) {
-      const newestSnapshot = snapshotInfo.snapshots[0];
-      if (newestSnapshot?.createdAt) {
-        nextStatus.lastBackupAt = new Date(newestSnapshot.createdAt).toISOString();
-      }
-    }
-
-    if (!nextStatus.lastBackupResult) {
-      nextStatus.lastBackupResult = "success";
-    }
 
     if (
       !nextStatus.lastBackupMessage ||
@@ -2324,19 +2325,21 @@ ipcMain.handle("config:save", (_event, config) => withMainBackupOperation(async 
   const { configPath, statusPath } = dataPaths();
   const previousConfig = normalizeConfigForMain(readJson(configPath));
   const previousStatus = readJson(statusPath);
+  if (!Object.hasOwn(previousStatus,'legacyDestinationId')) {
+    writeJson(statusPath, reconcileStatusWithDisk(previousConfig, previousStatus));
+  }
   const projection = await backupService.saveConfig(config);
   let normalizedConfig = normalizeConfigForMain(readJson(configPath));
   const syncedDestinations = syncKnownDestinationsInConfig(normalizedConfig);
   normalizedConfig = syncedDestinations.config;
   writeJson(configPath, normalizedConfig);
   configureAutoUpdates(normalizedConfig);
-  let status = previousStatus;
   let automation = null;
 
   if (getBackupFormat(previousConfig) === 1 && getBackupFormat(normalizedConfig) === 1 && automationSettingsChanged(previousConfig, normalizedConfig)) {
     const automationEnabled = Boolean(normalizedConfig?.schedule?.enabled || normalizedConfig?.reminders?.enabled);
     const result = await runPowerShell("install-scheduled-backup.ps1");
-    status = mergeStatus({
+    mergeStatus({
       automation: {
         installedAt: result.ok
           ? (automationEnabled ? new Date().toISOString() : null)
@@ -2350,6 +2353,9 @@ ipcMain.handle("config:save", (_event, config) => withMainBackupOperation(async 
     };
   }
 
+  const savedStatus = readJson(statusPath);
+  const status = reconcileStatusWithDisk(normalizedConfig, savedStatus);
+  if (statusSignature(savedStatus) !== statusSignature(status)) writeJson(statusPath, status);
   updateTrayStatus({ notify: true });
   return {
     config: normalizedConfig,

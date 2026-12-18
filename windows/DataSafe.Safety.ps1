@@ -520,6 +520,8 @@ function Test-DataSafeStatusHasHistory($Status) {
     return $false
   }
 
+  if (Get-DataSafeProperty $Status 'priorBackupHistory' $false) { return $true }
+
   if (-not [string]::IsNullOrWhiteSpace("$(Get-DataSafeProperty $Status 'lastBackupAt' '')")) {
     return $true
   }

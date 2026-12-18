@@ -90,6 +90,37 @@ function harness(t, v2 = true) {
     hold(script) { let started, release; const start = new Promise(r => { started = r; }); held = { script, started, gate: new Promise(r => { release = r; }) }; return { started: start, release }; },
     set resolveError(v) { resolveError = v; }, invoke: (name, payload) => { assert.ok(handlers.has(name), `Missing ${name}`); context.ipcPayload = payload; const localPayload = payload === undefined ? undefined : vm.runInContext('JSON.parse(JSON.stringify(ipcPayload))', context); return handlers.get(name)({}, localPayload); }, readConfig: () => JSON.parse(fs.readFileSync(configPath, 'utf8')) };
 }
+for (const beta of [true,false]) test(`switch from ${beta?'incremental':'legacy'} to empty legacy isolates saved health`,async t=>{
+  const h=harness(t,beta);
+  const at=new Date().toISOString();
+  const status=beta?{appBackups:{[id]:{lastClean:{verifiedAt:at,operationId:'op'},lastAttempt:{operationId:'op',outcome:'committed'}}}}:
+    {lastBackupAt:at,lastBackupResult:'success'};
+  fs.writeFileSync(path.join(h.root,'status.json'),JSON.stringify(status));
+  assert.equal((await h.invoke('state:get')).health.lastSuccessAt,at);
+  const destination={...h.legacy,id:crypto.randomUUID(),driveLetter:'Y'};
+  const saved=await h.invoke('config:save',{...h.readConfig(),destination});
+  for(const result of [saved,await h.invoke('state:get')]){
+    assert.equal(result.health.lastSuccessAt,null);
+    assert.equal(result.status.lastBackupAt,null);
+    assert.ok(result.health.issues.includes('never'));
+  }
+  assert.equal((await h.invoke('backup:run')).requiresConfirmation,true);
+  assert.equal((await h.invoke('config:save',h.config)).health.lastSuccessAt,at);
+});
+
+test('unreadable inspection replaces dashboard and tray evidence until refresh succeeds',async t=>{
+  const h=harness(t);
+  await h.invoke('state:get');
+  vm.runInContext("globalThis.savedPS=runPowerShell; runPowerShell=async()=>({ok:false})",h.context);
+  for (const result of [await h.invoke('backups:refresh'),await h.invoke('state:get')]) {
+    assert.ok(result.health.issues.includes('integrity'));
+    assert.equal(result.catalog.state,'invalid');
+    assert.equal(vm.runInContext("trayHealth.summary.title",h.context),result.health.title);
+  }
+  vm.runInContext('runPowerShell=savedPS',h.context);
+  assert.equal((await h.invoke('backups:refresh')).catalog.state,'committed');
+});
+
 test('generic saves cannot authorize scheduling and health IPC omits private evidence', async t => {
   const h=harness(t);
   const state=await h.invoke('config:save',{...h.config,enrollment:{enabled:true},reminders:{enabled:true}});

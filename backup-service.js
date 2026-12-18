@@ -73,7 +73,16 @@ function createBackupService(ports) {
     return records.get(id);
   }
   async function refreshCatalog(config, force) {
-    const value = await ports.catalogReader.refresh(config, { force });
+    let value;
+    try { value = await ports.catalogReader.refresh(config, { force }); }
+    catch (error) {
+      if (getBackupFormat(config) !== 2) throw error;
+      // A failed inspection is not cancellation. Replace the last green
+      // projection, including on cached reads, until a fresh read succeeds.
+      value = { schema:'datasafe.app-catalog', formatVersion:1, backupFormatVersion:2,
+        destinationId:config.destination.id, connection:'unknown', volumeMatch:null,
+        state:'invalid', repositories:[], warnings:[], inspectionFailed:true };
+    }
     if (value && await selected(config)) {
       catalog = value; selectedKey = key(config);
     }
@@ -85,7 +94,7 @@ function createBackupService(ports) {
     if (changed) { catalog = null; selectedKey = key(config); }
     let fresh;
     if (refresh || changed || strictFresh) fresh = await refreshCatalog(config, true);
-    else catalog = ports.catalogReader.peek(config.destination.id) || catalog;
+    else if (!catalog?.inspectionFailed) catalog = ports.catalogReader.peek(config.destination.id) || catalog;
     // A slower request must not assemble the old selection's records with a
     // new selection's catalog. Null refresh is cancellation, not empty history.
     if (!await selected(config)) return getState({ strictFresh });

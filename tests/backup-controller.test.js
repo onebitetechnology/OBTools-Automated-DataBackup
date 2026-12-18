@@ -49,6 +49,24 @@ function fixture() {
   return f;
 }
 
+test('inspection rejection replaces cached health, blocks writes and deduplicates until recovery',async()=>{
+  const f=fixture();
+  await f.due();
+  const refresh=f.ports.catalogReader.refresh;
+  f.ports.catalogReader.refresh=async()=>{throw Error('SECRET');};
+  const issue=await f.c.tick();
+  assert.ok(issue.issues.includes('integrity'));
+  assert.equal((await f.ports.service.getState()).catalog.state,'invalid');
+  f.restart();
+  await f.c.tick();
+  assert.equal(f.calls.length,0);
+  assert.equal(f.alerts.length,1);
+  assert.doesNotMatch(JSON.stringify(f.alerts),/SECRET/);
+  f.ports.catalogReader.refresh=refresh;
+  assert.equal((await f.c.tick()).level,'info');
+  assert.equal(f.calls.length,1);
+});
+
 test('incremental reminder consent survives restart independently of paused legacy tasks',async()=>{
   for(const reminders of [true,false]){
     const f=fixture();

@@ -74,6 +74,22 @@ test('spring gap starts at first valid minute and repeated hour uses only one sl
   assert.notEqual(nextAction(fall).action, 'run');
 });
 
+test('legacy error and warning keep only this destination’s clean date across reloads',()=>{
+  const input=fixture();
+  input.config.destination.backupFormatVersion=1;
+  for(const result of ['error','warning']){
+    input.status={legacyCleanAt:{disk:'2026-01-02T10:00:00Z'},lastBackupResult:result,lastBackupAt:'2026-01-03T10:00:00Z'};
+    const health=assessHealth(JSON.parse(JSON.stringify(input)));
+    assert.equal(health.lastSuccessAt,'2026-01-02T10:00:00.000Z');
+    assert.ok(health.issues.includes(result==='error'?'failed':'partial'));
+  }
+});
+test('offline escalation explains how long the backup has been overdue',()=>{
+  const input=fixture(due+14*day);
+  input.catalog.connection='disconnected';
+  assert.match(assessHealth(input).message,/14 days/);
+});
+
 test('offline blocks immediately and consumes missed receipt; reconnect retains partial issue', () => {
   const input = fixture();
   input.lastAttempt = { outcome: 'committed-with-warning', message: 'SECRET' };

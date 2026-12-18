@@ -123,6 +123,24 @@ function Show-BackupNotification(
   Write-Verbose "DataSafe notification suppressed for the headless worker: $Title - $Message"
 }
 
+function Set-BackupEvidenceOwner($Status) {
+  $id = $script:appDestinationId
+  if ($script:effectiveFormat -eq 1 -and $id) {
+    if (!$Status.PSObject.Properties['legacyCleanAt']) {
+      $Status | Add-Member legacyCleanAt ([PSCustomObject]@{})
+    }
+    $owner = $Status.PSObject.Properties['legacyDestinationId']
+    if (($owner -and $owner.Value -ceq $id) -or (!$owner -and !$Status.PSObject.Properties['appBackups'])) {
+      if ($Status.lastBackupResult -eq 'success' -and $Status.lastBackupAt) {
+        $Status.legacyCleanAt | Add-Member -NotePropertyName $id -NotePropertyValue $Status.lastBackupAt -Force
+      }
+    } else {
+      $Status.lastBackupAt = $null
+    }
+  } else { $id = $null }
+  $Status | Add-Member legacyDestinationId $id -Force
+}
+
 function Write-FailedBackupStatus([string]$Path, [string]$Message) {
   try {
     $status = Read-Json $Path
@@ -130,6 +148,7 @@ function Write-FailedBackupStatus([string]$Path, [string]$Message) {
     $status = New-DefaultStatus
   }
   if ($null -ne $script:incrementalStatus) { $status = $script:incrementalStatus }
+  Set-BackupEvidenceOwner $status
 
   if ($null -eq $status.PSObject.Properties["lastBackupAttemptAt"]) {
     $status | Add-Member -NotePropertyName "lastBackupAttemptAt" -NotePropertyValue $null
@@ -725,6 +744,7 @@ try {
   $status = Read-Json $StatusPath
 
   if ($script:effectiveFormat -eq 2) {
+    Set-BackupEvidenceOwner $status
     Invoke-IncrementalBackup $config $status
     Write-Json $StatusPath $status
     Write-ProgressMarker -Phase 'complete' -JobName '' -Step 4 -TotalSteps 4 -Detail $status.lastBackupMessage
@@ -783,9 +803,11 @@ try {
     $remainingSnapshots = @(Get-SnapshotEntries $snapshotsRoot)
   }
   $remaining = @($remainingSnapshots | Select-Object -ExpandProperty Name)
+  Set-BackupEvidenceOwner $status
   $status.lastBackupAt = (Get-Date).ToString("o")
-  if ($null -ne $status.PSObject.Properties["lastBackupAttemptAt"]) {
-    $status.lastBackupAttemptAt = $status.lastBackupAt
+  $status | Add-Member lastBackupAttemptAt $status.lastBackupAt -Force
+  if (!$retentionWarning -and $script:appDestinationId) {
+    $status.legacyCleanAt | Add-Member -NotePropertyName $script:appDestinationId -NotePropertyValue $status.lastBackupAt -Force
   }
   $status.lastBackupResult = if ($retentionWarning) { "warning" } else { "success" }
   $status.lastBackupMessage = if ($retentionWarning) { $retentionWarning } else { "Backup completed and verified to $baseRoot" }

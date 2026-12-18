@@ -92,15 +92,22 @@ function checkRepository({ config, catalog, lastClean, enrollment }, automatic) 
   return null;
 }
 
+// Only migrate untagged legacy evidence before any incremental activity.
+function legacyStatusMatches(status, id) {
+  return Object.hasOwn(status,'legacyDestinationId') ? Boolean(id && status.legacyDestinationId === id) : !status.appBackups;
+}
+
 function evaluate(input) {
   const { config, now, lastClean, lastAttempt, enrollment, taskState } = input;
-  const status = input.status || {};
+  const raw = input.status || {};
+  const id = config.destination?.id;
+  const status = legacyStatusMatches(raw, id) ? raw : {};
   const journal = input.journal || {};
   const incremental = getBackupFormat(config) === 2;
   const automatic = incremental && enrollment?.enabled === true;
   const issues = new Set();
   const clean = incremental ? timestamp(lastClean?.verifiedAt, now) :
-    status.lastBackupResult === 'success' ? timestamp(status.lastBackupAt, now, true) : null;
+    timestamp(status.lastBackupResult === 'success' ? status.lastBackupAt : raw.legacyCleanAt?.[id], now, true);
   const { dueAt, slotId } = automatic ? calendar(now, enrollment, clean) : {};
   if (incremental) {
     const repository = checkRepository(input, automatic);
@@ -187,14 +194,15 @@ function assessHealth(input) {
   const fresh = immediate.find(key => !seen.has(key));
   let notificationKey = null;
   if (automatic && !running) {
-    if (fresh && (outstanding || journal.pending || (enabled && (slotId || issues.has('setup'))))) {
+    if (fresh && (outstanding || journal.pending || (enabled && (slotId || issues.has('setup') || input.catalog?.inspectionFailed)))) {
       notificationKey = fresh;
     } else if (enabled && late && !covered) notificationKey = reminder;
   }
   const notificationReceipts = notificationKey ? [...immediate, ...(slotId ? [reminder] : [])] : [];
-  return { issues: [...issues], title, action, message: title + '. ' + action + ' Get help in DataSafe.',
+  const elapsed = late && stage ? ' Overdue by ' + Math.floor((now - dueAt) / day) + ' days.' : '';
+  return { issues: [...issues], title, action, message: title + '.' + elapsed + ' ' + action + ' Get help in DataSafe.',
     level, lastSuccessAt: iso(clean), dueAt: iso(dueAt), slotId: slotId ?? null,
     notificationKey, notificationReceipts };
 }
 
-module.exports = { assessHealth, nextAction };
+module.exports = { assessHealth, nextAction, legacyStatusMatches };
