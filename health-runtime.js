@@ -108,4 +108,45 @@ function startHealthRuntime({ app, powerMonitor, argv = [], open, tick, onError,
   return runtime;
 }
 
-module.exports = { startHealthRuntime, healthTasks, automationStore, serializeReader };
+// Windows can keep a notification in Action Center after its banner disappears.
+// Hold the background owner briefly, not the controller's backup queue.
+function createAlerts(Notification, open) {
+  const pending = new Set();
+  let idle, timer;
+  function scheduleExit() {
+    clearTimeout(timer);
+    if (idle && !pending.size) timer = setTimeout(() => {
+      if (!pending.size) idle();
+    }, 1000);
+  }
+  async function notify({title,message}) {
+    try {
+      if (!Notification.isSupported()) return false;
+      const toast = new Notification({ title, body: message });
+      return await new Promise(resolve => {
+        pending.add(toast);
+        let timeout;
+        function release() {
+          if (!pending.delete(toast)) return;
+          clearTimeout(timeout);
+          resolve(false);
+          scheduleExit();
+        }
+        timeout = setTimeout(release, 5000);
+        toast.once('show', () => {
+          if (!pending.has(toast)) return;
+          clearTimeout(timeout);
+          timeout = setTimeout(release, 120000);
+          resolve(true);
+        });
+        toast.once('failed', release);
+        toast.once('close', release);
+        toast.once('click', () => { release(); open(); });
+        try { toast.show(); } catch { release(); }
+      });
+    } catch { return false; }
+  }
+  return {notify, deferExit(fn) { idle = fn; scheduleExit(); }};
+}
+
+module.exports = { startHealthRuntime, healthTasks, automationStore, serializeReader, createAlerts };

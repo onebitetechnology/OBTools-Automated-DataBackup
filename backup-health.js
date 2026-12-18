@@ -178,10 +178,12 @@ function assessHealth(input) {
   const scope = JSON.stringify([enrollment?.computerId, config.destination?.id, iso(dueAt)]);
   const prefix = scope + ':day:';
   const reminder = prefix + stage;
-  const immediate = urgent.map(issue => scope + ':' + issue + ':' + (outstanding ? failedAt : ''));
+  // A toast speaks only for its primary issue. Hidden issues must still
+  // qualify when the customer resolves that first blocker.
+  const immediate = urgent.slice(0,1).map(issue => scope + ':' + issue + ':' + (outstanding ? failedAt : ''));
   const seen = new Set(Array.isArray(journal.receipts) ? journal.receipts : []);
   const covered = [...seen].some(key => typeof key === 'string' && key.startsWith(prefix) && Number(key.slice(prefix.length)) >= stage);
-  const enabled = config.reminders?.enabled === true;
+  const enabled = (enrollment?.reminders ?? config.reminders?.enabled) === true;
   const fresh = immediate.find(key => !seen.has(key));
   let notificationKey = null;
   if (automatic && !running) {

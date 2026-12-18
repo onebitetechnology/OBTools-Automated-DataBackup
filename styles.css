@@ -308,6 +308,17 @@ select {
   border-color: rgba(111, 191, 255, 0.22);
 }
 
+#automatic-settings[hidden], #legacy-settings[hidden], .beta-enrollment .checkbox[hidden] { display: none; }
+#latest-attempt, #health-details { margin: 6px 0 0 19px; font-size: .9rem; }
+#result-modal-list { overflow-wrap: anywhere; }
+#automatic-settings, #health-detail-copy { overflow-wrap: anywhere; }
+#automatic-settings { line-height: 1.5; }
+#health-details summary { cursor: pointer; }
+#backup-status-card[data-level="yellow"] { border-left: 7px solid #e4bd22; }
+#backup-status-card[data-level="orange"] { border-left: 7px solid #cf6500; }
+#backup-status-card[data-level="red"] { border-left: 7px solid #c62b31; }
+#backup-status-card[data-level="critical"] { border: 3px solid #a01122; }
+
 .status-warning {
   border-color: rgba(255, 205, 92, 0.42);
   box-shadow: 0 30px 80px rgba(1, 7, 24, 0.45), 0 0 0 1px rgba(255, 205, 92, 0.12);

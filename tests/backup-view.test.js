@@ -143,6 +143,62 @@ test('Public sources refuse enrollment without changing jobs; foreign catalog an
   result = view.projectBackupView(f); assert.equal(result.snapshotCount, 0); assert.notEqual(result.title, 'Your backup is up to date'); assert.equal(result.repositories.length, 0);
 });
 
+test('automatic settings require review, cancel does not enable, and off is separate',async()=>{
+  const f=fixture();
+  f.health={enabled:false,issues:['manual'],level:'info',title:'Manual backups',action:'Run backup.'};
+  const h=renderer(f);
+  h.api.reviewAutomatic=async()=>({reviewId:'token',drive:'USB X:',sources:['Documents']});
+  const calls=[];
+  h.api.enableAutomatic=async request=>{
+    calls.push(request);
+    return {...f.health,enabled:true,schedule:request.schedule,reminders:true,issues:[]};
+  };
+  h.api.disableAutomatic=async()=>{calls.push('off');return f.health;};
+  await settle();
+  assert.match(h.node('automatic-status').textContent,/manual/i);
+  h.node('automatic-frequency').value='weekly';
+  h.node('automatic-day').value='Tuesday';
+  h.node('automatic-time').value='19:30';
+  h.node('automatic-reminders').checked=true;
+  await h.node('automatic-review').click();
+  const copy=h.node('result-modal-list').children.map(item=>item.textContent).join(' ');
+  for(const part of ['USB X:', 'Documents','Tuesday','19:30','local']) assert.ok(copy.includes(part),copy);
+  await h.node('result-modal-close').click();
+  assert.equal(calls.length,0);
+  await h.node('automatic-review').click();
+  await h.node('result-modal-secondary').click(); await settle();
+  assert.equal(calls[0].reviewId,'token');
+  assert.equal(calls[0].schedule.reminders,true);
+  assert.equal(h.node('automatic-off').hidden,false);
+  await h.node('automatic-off').click();
+  assert.equal(calls[1],'off');
+});
+
+test('stale history never displaces critical setup guidance, verified date or latest failure',async()=>{
+  const f=fixture();
+  f.catalog.lastKnown=true;
+  f.health={enabled:true,issues:['setup','late'],level:'critical',title:'Automatic backups need attention',
+    action:'Review Settings.',lastSuccessAt:'2025-02-01T00:00:00Z',schedule:{frequency:'daily',time:'10:00'}};
+  f.lastAttempt={destinationId,backupFormatVersion:2,outcome:'failed',attemptedAt:'2026-01-01T00:00:00Z'};
+  const h=renderer(f); await settle();
+  assert.match(h.node('automatic-status').textContent,/repair/i);
+  assert.equal(h.node('backup-status-card').dataset.level,'critical');
+  assert.match(h.node('last-backup').textContent,/2025/);
+  assert.match(h.node('latest-attempt').textContent,/failed/i);
+  assert.doesNotMatch(h.node('settings-schedule-summary').textContent,/manual|protected/i);
+});
+
+test('legacy warnings never present an incomplete attempt as the last success',async()=>{
+  const f=fixture();
+  f.config.destination.backupFormatVersion=f.catalog.backupFormatVersion=1;
+  f.status.lastBackupAt='2026-01-10T12:00:00Z';
+  f.status.lastBackupResult='warning';
+  f.health={title:'Backup incomplete',action:'Review files.',level:'warning',lastSuccessAt:null,issues:['partial']};
+  const h=renderer(f); await settle();
+  assert.doesNotMatch(h.node('last-backup').textContent,/2026/);
+  assert.match(h.node('latest-attempt').textContent,/warning/);
+});
+
 class Element {
   constructor(id = '') { this.id = id; this.children = []; this.listeners = {}; this.hidden = false; this.value = ''; this.textContent = ''; this.checked = false; this.disabled = false; this.style = {}; this.dataset = {}; this.nodes = new Map(); this.classList = { add() {}, remove() {}, toggle() {} }; this.content = this; }
   set innerHTML(value) { this.children = []; this.value = ''; }

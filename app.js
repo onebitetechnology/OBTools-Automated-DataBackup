@@ -1866,6 +1866,7 @@ function backupView() {
 }
 
 function clearBackupSelection() {
+  state.health = null;
   state.catalogRequest++;
   state.catalog = null;
   state.lastAttempt = null;
@@ -1891,6 +1892,7 @@ function applyBackupProjection(payload) {
   // same-destination reads still holding a pre-terminal operation snapshot.
   state.catalogRequest++;
   state.catalog = catalog;
+  state.health = payload.health || null;
   state.lastAttempt = payload.lastAttempt?.destinationId === destinationId && payload.lastAttempt.backupFormatVersion === format ? payload.lastAttempt : null;
   const operation = payload.activeOperation;
   state.activeOperation = operation?.destinationId === destinationId && operation.backupFormatVersion === format && operation.operationId ? operation : null;
@@ -1941,12 +1943,104 @@ async function receiveBackupProgress(progress) {
   refreshBackupProgressModal();
 }
 
+const automatic = name => document.getElementById("automatic-" + name);
+
+function renderAutomaticControls(v2, busy) {
+  automatic("settings").hidden = !v2;
+  document.getElementById("legacy-settings").hidden = v2;
+  if (!v2) return;
+  const health = state.health;
+  const schedule = health?.schedule;
+  const enabled = health?.enabled;
+  const repair = health?.issues.includes("setup");
+  const key = JSON.stringify([state.config.destination.id, schedule, health?.reminders]);
+  if (key !== state.automaticKey) {
+    state.automaticKey = key;
+    automatic("frequency").value = schedule?.frequency || "daily";
+    automatic("day").value = schedule?.dayOfWeek || "Monday";
+    automatic("time").value = schedule?.time || "18:00";
+    automatic("reminders").checked = enabled ? health.reminders : true;
+  }
+  automatic("day").disabled = automatic("frequency").value !== "weekly";
+  automatic("off").hidden = !enabled && !repair;
+  automatic("off").disabled = busy || !window.onebiteDesktop?.disableAutomatic;
+  automatic("review").disabled = busy || !window.onebiteDesktop?.reviewAutomatic || !health;
+  automatic("review").textContent = repair ? "Review and repair setup" : "Review automatic backups";
+  const timing = schedule?.frequency === "weekly" ? "Weekly on " + schedule.dayOfWeek : "Daily";
+  const status = repair ? "Repair needed. Check your drive and saved sources. Review setup to restore a missing checker. If Windows disabled or changed it, get help."
+    : enabled ? `${timing} at ${schedule.time} local time. Reminders ${health.reminders ? "on" : "off"}.`
+    : health ? "Manual backups only." : "Automatic status unavailable. Check again in the installed Windows app.";
+  automatic("status").textContent = status;
+  el.settingsScheduleSummary.textContent = repair ? "Setup needs attention" : status;
+}
+
+async function automaticAction(action) {
+  if (!isIncremental() || state.actionInFlight || state.activeOperation) return;
+  const id = state.config.destination.id;
+  setActionButtonsDisabled(true);
+  try {
+    const health = await action();
+    if (health && id === state.config.destination.id) {
+      state.catalogRequest++;
+      state.health = health;
+      renderStatus();
+    }
+  } catch {
+    try {
+      const health = await window.onebiteDesktop.getHealth();
+      if (id === state.config.destination.id) {
+        state.catalogRequest++;
+        state.health = health;
+        renderStatus();
+      }
+    } catch { clearBackupSelection(); renderStatus(); }
+    showResultModal({title:"Check automatic backups", message:"Check the drive and complete a verified manual backup before setup. If Windows cannot verify or remove the checker, get help."});
+  } finally { setActionButtonsDisabled(false); }
+}
+
+async function reviewAutomatic() {
+  const api = window.onebiteDesktop;
+  const selection = enrollmentSelection(collectConfig());
+  const saved = await api.getState();
+  if (selection !== enrollmentSelection(normalizeConfig(saved.config))) {
+    showResultModal({title:"Save your choices", message:"Save your sources and drive before reviewing automatic backups."});
+    return;
+  }
+  const {reviewId, drive, sources} = await api.reviewAutomatic();
+  if (selection !== enrollmentSelection(collectConfig())) return;
+  const schedule = {frequency:automatic("frequency").value, dayOfWeek:automatic("day").value,
+    time:automatic("time").value, reminders:automatic("reminders").checked};
+  if (!schedule.time) {
+    showResultModal({title:"Select a local time", message:"Choose when to back up this PC."});
+    return;
+  }
+  const when = schedule.frequency === "weekly" ? "Weekly on " + schedule.dayOfWeek : "Daily";
+  showResultModal({
+    title:"Enable automatic backups?",
+    message:"Allow Windows to check every 15 minutes while signed in, even after Quit. Missed backups can run later.",
+    list:["Drive: " + drive, ...sources.map(source => "Source: " + source),
+      `${when} at ${schedule.time} local time`, "Missed backup reminders: " + (schedule.reminders ? "on" : "off")],
+    closeLabel:"Cancel",
+    secondaryAction:{label:"Enable automatic backups", onClick:async () => {
+      closeResultModal();
+      if (selection !== enrollmentSelection(collectConfig())) return;
+      await automaticAction(() => api.enableAutomatic({reviewId, schedule}));
+    }}
+  });
+}
+
+function openHealthHelp() {
+  openSettingsDrawer("support-section");
+}
+
 function renderBetaControls() {
   if (!state.config) return;
   const view = backupView();
   const v2 = isIncremental();
   const desktop = Boolean(window.onebiteDesktop?.enrollIncrementalTest);
   const busy = state.actionInFlight || Boolean(state.activeOperation);
+  renderAutomaticControls(v2, busy);
+  for (const input of [el.betaConfirmManual, el.betaConfirmLimitations]) input.closest("label").hidden = v2;
   if (el.knownDestinationSelect) {
     el.knownDestinationSelect.innerHTML = "";
     (state.config.knownDestinations || []).forEach(destination => {
@@ -1964,7 +2058,10 @@ function renderBetaControls() {
     const drive = state.config.destination.driveLetter?.replace(":", "") || "?";
     el.betaSummary.textContent = `${drive}: — saved name: ${state.config.destination.label || "not set"}. Catalog: ${state.catalog?.connection || "not checked"}. ${v2 ? "Incremental layout" : "Future layout"}: ${view.layout}. Enrollment freshly checks and binds Windows volume identity; the saved name is not proof of hardware identity. ${v2 ? "Previous" : "Current saved"} automation choices — ${automationCopy}. Use custom generated sample sources. Save source/settings edits before enrollment. ${view.enrollmentIssue}`;
   }
-  if (el.enrollIncremental) el.enrollIncremental.disabled = busy || !desktop || !view.canEnroll || !el.betaConfirmManual?.checked || !el.betaConfirmLimitations?.checked;
+  if (el.enrollIncremental) {
+    el.enrollIncremental.hidden = v2;
+    el.enrollIncremental.disabled = busy || !desktop || !view.canEnroll || !el.betaConfirmManual?.checked || !el.betaConfirmLimitations?.checked;
+  }
   for (const input of [el.betaConfirmManual, el.betaConfirmLimitations]) if (input) input.disabled = busy || v2 || !desktop;
   if (el.betaLimitations) el.betaLimitations.textContent = `${!desktop ? "Preview: real incremental enrollment, backup and browsing require the installed Windows app. " : ""}${view.limitations}`;
   if (el.betaLimitations) el.betaLimitations.hidden = !v2;
@@ -1983,7 +2080,7 @@ function renderBetaControls() {
     const layout = view.layout;
     el.destinationFinalSummary.textContent = layout;
     el.destinationHealthSummary.textContent = layout;
-    el.destinationModeSummary.textContent = "Drive-root incremental layout; manual testing only.";
+    el.destinationModeSummary.textContent = "Drive-root incremental layout.";
   } else {
     el.runBackup.disabled = busy;
     el.installAutomation.disabled = busy;
@@ -2043,7 +2140,16 @@ async function openBackupLocation(computerId, locationId) {
 
 function renderStatus() {
   const projected = isIncremental() ? backupView() : null;
-  const summary = projected || protectionSummary(state.status);
+  const health = state.health;
+  const attempt = projected ? state.lastAttempt : {outcome:state.status.lastBackupResult, attemptedAt:state.status.lastBackupAttemptAt};
+  const summary = health ? window.DataSafeBackupView.projectHealth(health, attempt) : projected || protectionSummary(state.status);
+  el.backupStatusCard.dataset.level = health?.level || "";
+  document.getElementById("latest-attempt").hidden = !health;
+  document.getElementById("health-details").hidden = !health;
+  if (health) {
+    document.getElementById("latest-attempt").textContent = summary.attempt;
+    document.getElementById("health-detail-copy").textContent = projected?.message || state.status.lastBackupMessage || summary.message;
+  }
   const cloudLevel = state.status.cloud?.level || "info";
   const cloudChecked = Boolean(state.status.cloud?.checkedAt);
   const cloudConfigurationFound = cloudChecked && cloudLevel === "info" && state.status.cloud?.verificationScope === "local-configuration";
@@ -2067,8 +2173,8 @@ function renderStatus() {
   }
   el.protectionState.textContent = summary.title;
   el.protectionMessage.textContent = summary.message;
-  el.lastBackup.textContent = formatDate(state.status.lastBackupAt);
-  el.lastBackupDetail.textContent = formatDate(state.status.lastBackupAt);
+  el.lastBackup.textContent = summary.last || formatDate(state.status.lastBackupAt);
+  el.lastBackupDetail.textContent = el.lastBackup.textContent;
   el.cloudSummary.textContent = state.status.cloud?.summary || "Cloud check has not been run yet.";
   el.cloudSummary.classList.toggle("warning-copy", state.status.cloud?.level === "warning");
   el.cloudSummary.classList.toggle("error-copy", state.status.cloud?.level === "error");
@@ -2100,8 +2206,8 @@ function renderStatus() {
 
   renderRestoreSection();
   if (projected) {
-    el.lastBackup.textContent = projected.backupTimeLabel;
-    el.lastBackupDetail.textContent = projected.backupTimeLabel;
+    el.lastBackup.textContent = summary.last || projected.backupTimeLabel;
+    el.lastBackupDetail.textContent = summary.last || projected.backupTimeLabel;
     el.snapshotCount.textContent = projected.countStatus || String(projected.snapshotCount);
     if (!window.onebiteDesktop) el.protectionMessage.textContent = "Preview: incremental actions require the installed Windows app.";
   }
@@ -2884,6 +2990,7 @@ async function invokeAction(path, options = {}) {
     state.meta = payload.meta || state.meta;
     state.driveInsights = payload.driveInsights || null;
     if (path === "/api/run-backup" || payload.catalog) applyBackupProjection(payload);
+    if (!isIncremental() && payload.health) state.health = payload.health;
     renderStatus();
     renderMeta();
 
@@ -3296,6 +3403,15 @@ function clearHeaderLogo() {
 }
 
 el.saveConfig.addEventListener("click", saveConfig);
+automatic("frequency").addEventListener("change", renderBetaControls);
+automatic("review").addEventListener("click", () => automaticAction(reviewAutomatic));
+automatic("off").addEventListener("click", () => automaticAction(() => window.onebiteDesktop.disableAutomatic()));
+document.getElementById("health-help").addEventListener("click", openHealthHelp);
+window.onebiteDesktop?.onHealthGuide?.(() => {
+  if (state.config) closeSettingsDrawer();
+  el.backupStatusCard.tabIndex = -1;
+  el.backupStatusCard.focus();
+});
 el.betaConfirmManual?.addEventListener("change", renderBetaControls);
 el.betaConfirmLimitations?.addEventListener("change", renderBetaControls);
 el.enrollIncremental?.addEventListener("click", () => enrollIncrementalTest().catch(error => {

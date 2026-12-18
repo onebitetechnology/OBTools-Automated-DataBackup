@@ -87,8 +87,22 @@ test('offline blocks immediately and consumes missed receipt; reconnect retains 
   assert.ok(health.issues.includes('partial'));
   assert.ok(!health.issues.includes('offline'));
   assert.ok(!JSON.stringify(health).includes('SECRET'));
-  assert.equal(health.notificationKey, null);
+  assert.match(health.notificationKey, /:partial:/);
   assert.equal(nextAction(input).action, 'run');
+});
+
+test('offline receipt covers only the displayed issue; urgent failures still alert on reconnect', () => {
+  for (const code of ['access','low-space']) {
+    const input = fixture();
+    input.journal = {failureCode:code, firstFailureAt:new Date(input.now).toISOString()};
+    const offline = {...input, catalog:{connection:'disconnected'}};
+    input.journal.receipts = assessHealth(offline).notificationReceipts;
+    assert.equal(assessHealth(offline).notificationKey,null);
+    const exposed = assessHealth(input);
+    assert.ok(exposed.notificationKey?.includes(code));
+    input.journal.receipts.push(...exposed.notificationReceipts);
+    assert.equal(assessHealth(input).notificationKey,null);
+  }
 });
 
 test('manual and legacy never launch; legacy success and integrity are independent', () => {

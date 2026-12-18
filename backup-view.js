@@ -36,7 +36,17 @@
       : "";
   }
 
-  function projectBackupView({ config, catalog, lastAttempt, activeOperation, meta } = {}) {
+  function projectHealth(health, attempt) {
+    const {level, issues, title, action, lastSuccessAt, dueAt} = health;
+    const tone = ["red", "critical", "error"].includes(level) ? "error" : ["info","good"].includes(level) ? "good" : "warning";
+    const late = issues.includes("late") ? ` Overdue since ${localTime(dueAt) || "the missed backup"}.` : "";
+    const outcome = attempt?.outcome === "committed" && issues.includes("partial") ? "incomplete scan" : attempt?.outcome;
+    return {title:level === "critical" ? "Critical: " + title : title, tone, message:action + late,
+      last:localTime(lastSuccessAt) || "No confirmed date",
+      attempt:outcome ? `Latest attempt: ${outcome.replaceAll("-", " ")} · ${localTime(attempt.attemptedAt) || "Time unavailable"}` : "No attempt recorded"};
+  }
+
+  function projectBackupView({ config, catalog, lastAttempt, activeOperation, meta, health } = {}) {
     const backupFormatVersion = format(config);
     const destinationId = config?.destination?.id;
     const valid = catalog?.schema === "datasafe.app-catalog" && catalog.formatVersion === 1 && catalog.destinationId === destinationId && catalog.backupFormatVersion === backupFormatVersion;
@@ -113,7 +123,8 @@
         ? "Keep the drive connected and select Run backup to recover the unfinished backup."
         : "Leave the backup files in place and contact One Bite Technology for help.";
     }
-    if (operation && connected) { title = "Backup in progress"; tone = "warning"; message = "Manual incremental backup. Elapsed time is shown; a copy ETA is not available."; }
+    if (operation && connected) { title = "Backup in progress"; tone = "warning"; message = "Incremental backup. Elapsed time is shown; a copy ETA is not available."; }
+    if (health && title === "Your backup is up to date") title = "Backup scan completed";
     const offline = current?.connection === "disconnected" || current?.lastKnown;
     const known = connected || offline ? own : null;
     const completed = localTime(known?.committedAt);
@@ -133,8 +144,8 @@
       canManualBackup: connected && (own ? Boolean(own.capabilities?.manualBackup) : ["empty", "identity-missing", "committed"].includes(current?.state) && (current.repositories || []).every(repository => repository.state === "committed" && !repository.ownedByCurrentComputer)),
       capabilities: { manualVerify: !v2, automaticRetention: !v2, legacyRestore: !v2 },
       storageEstimate: v2 ? "Incremental storage estimate not calculated" : "Legacy estimate",
-      limitations: "Manual testing only. Verify, assisted restore and automatic retention are unavailable for incremental beta. Browse ordinary files to recover them; full point-in-time restore, migration and deletion approval are not included."
+      limitations: "Verify, assisted restore and automatic retention are unavailable for incremental beta. Browse ordinary files to recover them; full point-in-time restore, migration and deletion approval are not included."
     };
   }
-  return { projectBackupView, projectBackupProgress };
+  return { projectBackupView, projectBackupProgress, projectHealth };
 });

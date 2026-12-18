@@ -1,6 +1,7 @@
 const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, shell, powerMonitor } = require("electron");
 const { createBackupController } = require("./backup-controller");
-const { automationStore, healthTasks, serializeReader, startHealthRuntime } = require("./health-runtime");
+const { assessHealth } = require("./backup-health");
+const { automationStore, healthTasks, serializeReader, startHealthRuntime, createAlerts } = require("./health-runtime");
 const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
@@ -522,9 +523,13 @@ function statusSignature(status) {
   }
 }
 
+function publicStatus({appBackups, ...status}) {
+  return status;
+}
+
 function publishStatusChanged(status) {
   const payload = {
-    status,
+    status: publicStatus(status),
     meta: appMeta()
   };
 
@@ -628,93 +633,24 @@ function automationSettingsChanged(previousConfig, nextConfig) {
   );
 }
 
+let trayHealth;
 function summarizeProtectionForTray(config, status) {
   if (getBackupFormat(config) === 2) {
+    if (trayHealth?.id === config.destination.id) return trayHealth.summary;
     const attempt = status.appBackups?.[config.destination.id]?.lastAttempt;
     if (attempt && attempt.outcome !== 'committed') {
-      return { level: 'warning', title: 'Incremental Beta Needs Attention', message: attempt.message || 'Review the latest manual backup attempt.' };
+      return { level: 'warning', title: 'Backup needs attention', message: 'Cleanup or backup may be incomplete. Check incremental history in DataSafe.' };
     }
-    return { level: 'info', title: 'Incremental Manual Beta',
-      message: attempt?.outcome === 'committed' ? 'Manual backup confirmed by the repository catalog. Automatic protection is paused.'
-        : 'Manual testing only. Refresh the incremental catalog to inspect this destination.' };
+    return { level: 'info', title: 'Checking backup health', message: 'Refresh the incremental catalog in DataSafe.' };
   }
+  const {title,action,issues,lastSuccessAt,level} = assessHealth({config, status, now:Date.now()});
   const staleDays = Math.max(Number(config?.reminders?.staleDays || 7) || 7, 1);
-  const message = String(status?.lastBackupMessage || "").trim();
-
-  if (status?.destinationStatus === "Drive Not Connected") {
-    return {
-      level: "warning",
-      title: "Backup Drive Missing",
-      message: "Reconnect the backup drive so DataSafe can protect this PC."
-    };
+  if (level === 'info' && lastSuccessAt && Date.now() - Date.parse(lastSuccessAt) > staleDays * 86400000) {
+    const advice = 'Check the backup drive and run a backup.';
+    return {title:'Last backup is over ' + staleDays + ' days old', action:advice, message:advice,
+      level:'warning', issues, lastSuccessAt};
   }
-
-  if (status?.destinationStatus === "Destination Not Recognized") {
-    return {
-      level: "warning",
-      title: "Check Backup Drive",
-      message: "The connected drive does not look like the expected DataSafe backup drive."
-    };
-  }
-
-  if (status?.integrity?.level === "error") {
-    return {
-      level: "error",
-      title: "Backup Verification Failed",
-      message: status.integrity.summary || "A saved snapshot failed its checksum verification."
-    };
-  }
-
-  if (status?.integrity?.level === "warning") {
-    return {
-      level: "warning",
-      title: "Backup Verification Needs Attention",
-      message: status.integrity.summary || "The latest backup integrity check needs review."
-    };
-  }
-
-  if (!status?.lastBackupAt) {
-    return {
-      level: "warning",
-      title: "First Backup Needed",
-      message: "Run the first DataSafe backup to finish protecting this PC."
-    };
-  }
-
-  if (status?.lastBackupResult === "warning") {
-    return {
-      level: "warning",
-      title: "Backup Completed With Warnings",
-      message: message || "Some files may need attention."
-    };
-  }
-
-  if (status?.lastBackupResult && status.lastBackupResult !== "success") {
-    return {
-      level: "error",
-      title: "Backup Failed",
-      message: message || "DataSafe could not complete the latest backup."
-    };
-  }
-
-  const lastBackupTime = new Date(status.lastBackupAt).getTime();
-  const backupAgeDays = Number.isFinite(lastBackupTime)
-    ? (Date.now() - lastBackupTime) / (1000 * 60 * 60 * 24)
-    : staleDays + 1;
-
-  if (backupAgeDays > staleDays) {
-    return {
-      level: "warning",
-      title: "Backup Overdue",
-      message: `The last backup is older than ${staleDays} day${staleDays === 1 ? "" : "s"}.`
-    };
-  }
-
-  return {
-    level: "good",
-    title: "Protected",
-    message: "DataSafe backups look healthy."
-  };
+  return {title, action, message:action, issues, lastSuccessAt, level: level === 'info' ? 'good' : level};
 }
 
 function contactSupportFromTray() {
@@ -812,18 +748,14 @@ function updateTrayStatus({ notify = false } = {}) {
 
   const signature = `${summary.level}:${summary.title}:${summary.message}`;
   if (
-    notify &&
+    notify && config && getBackupFormat(config) === 1 &&
     process.platform === "win32" &&
     summary.level !== "good" &&
     signature !== lastTrayNotificationSignature &&
     Notification.isSupported()
   ) {
     lastTrayNotificationSignature = signature;
-    new Notification({
-      title: summary.title,
-      body: `${summary.message} Contact One Bite if you need help.`,
-      icon: appIconPath()
-    }).show();
+    alerts.notify({title:summary.title, message:summary.message + ' Get help in DataSafe.'});
   }
 }
 
@@ -2051,6 +1983,14 @@ const backupService = createBackupService({
   now: () => new Date(), newId: () => crypto.randomUUID()
 });
 
+const alerts = createAlerts(Notification, () => {
+  healthRuntime.open();
+  const contents = mainWindow?.webContents;
+  if (!contents) return;
+  const guide = () => { if (!contents.isDestroyed()) contents.send('health:guide'); };
+  if (contents.isLoadingMainFrame()) contents.once('did-finish-load', guide);
+  else guide();
+});
 const backupController = createBackupController({
   service: backupService,
   now: () => new Date(),
@@ -2058,12 +1998,12 @@ const backupController = createBackupController({
   readStatus: () => readJson(dataPaths().statusPath),
   store: automationStore(() => dataPaths().userDataDir),
   tasks: healthTasks(app.isPackaged && process.platform === 'win32', process.execPath, runPowerShell),
-  notify: () => false // No receipt until alert delivery is connected.
+  notify: alerts.notify
 });
 
 function assertLegacyAction() {
   if (getBackupFormat(readJson(dataPaths().configPath)) !== 1) {
-    throw new Error('This action is unsupported for the manual-only incremental beta.');
+    throw new Error('This action is unsupported for the incremental beta.');
   }
 }
 
@@ -2082,12 +2022,33 @@ function withMainBackupOperation(action) {
   return operation;
 }
 
+let healthRevision = 0;
+function displayHealth(config, summary) {
+  healthRevision++;
+  trayHealth = {id:config.destination.id, summary};
+  updateTrayStatus();
+  return summary;
+}
+
+async function dashboardHealth(config, status, projection) {
+  if (getBackupFormat(config) !== 2) return summarizeProtectionForTray(config, status);
+  const revision = ++healthRevision;
+  const summary = await backupController.getHealth(projection);
+  if (revision === healthRevision) displayHealth(config, summary);
+  return summary;
+}
+
+function publicProjection({lastClean, ...projection}) {
+  return projection;
+}
+
 async function appStateWithBackup(projection) {
   const { config, status, inspectedDestinations } = readReconciledState();
   if (projection?.catalog && projection.catalog.destinationId !== config.destination.id) {
     return appStateWithBackup(await backupService.getState());
   }
-  return { config, status, meta: appMeta(), driveInsights: buildDriveInsights(config, inspectedDestinations), ...projection };
+  const health = await dashboardHealth(config, status, projection);
+  return { config, status:publicStatus(status), health, meta: appMeta(), driveInsights: buildDriveInsights(config, inspectedDestinations), ...publicProjection(projection) };
 }
 
 function watchDriveChanges(window) {
@@ -2401,6 +2362,7 @@ app.on("before-quit", () => {
 
 const healthRuntime = startHealthRuntime({
   app, powerMonitor, argv: process.argv,
+  deferExit: alerts.deferExit,
   open() {
     if (!mainWindow) ensureDataFiles();
     showMainWindow();
@@ -2408,7 +2370,14 @@ const healthRuntime = startHealthRuntime({
   },
   tick(reason) {
     if (app.isPackaged && process.platform === 'win32') {
-      return withMainBackupOperation(() => !isQuitting && backupController.tick(reason));
+      return withMainBackupOperation(async () => {
+        if (isQuitting) return;
+        const summary = await backupController.tick(reason);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          displayHealth(readJson(dataPaths().configPath), summary);
+          mainWindow.webContents.send('status:changed', {healthChanged:true});
+        }
+      });
     }
   },
   onError: error => writeLauncherLog(`Health check unavailable: ${error.message}`)
@@ -2437,6 +2406,32 @@ app.on("window-all-closed", () => {
     app.quit();
   }
 });
+
+function healthHandler(channel, action, failure) {
+  ipcMain.handle(channel, (_event, request) => withMainBackupOperation(async () => {
+    try {
+      const config = readJson(dataPaths().configPath);
+      if (getBackupFormat(config) !== 2) throw Error();
+      const result = await action(request);
+      return channel === 'health:review' ? result : displayHealth(config, result);
+    } catch {
+      throw Error(failure);
+    }
+  }));
+}
+
+healthHandler('health:get', () => backupController.getHealth(), 'Could not check backup health.');
+healthHandler('health:review', async () => {
+  const {reviewId, jobs, destination} = await backupController.review();
+  return {reviewId, drive: `${destination.driveLetter || '?'}: ${destination.label || ''}`.trim(),
+    sources:jobs.map(job => String(job.path || job.name || 'Unnamed item'))};
+}, 'Connect your selected drive and complete a verified manual backup before setup.');
+healthHandler('health:enable', ({reviewId, schedule}) => {
+  if (typeof reviewId !== 'string' || typeof schedule?.reminders !== 'boolean') throw Error();
+  return backupController.enable(reviewId, schedule);
+}, 'Could not confirm setup. Review your choices and check the Windows task.');
+healthHandler('health:disable', () => backupController.disable(),
+  'Could not verify removal of the Windows task. Check Settings and get help.');
 
 ipcMain.handle("state:get", async () => {
   // Reopening mid-backup must neither wait for the worker nor rewrite its inputs.
@@ -2480,11 +2475,12 @@ ipcMain.handle("config:save", (_event, config) => withMainBackupOperation(async 
   updateTrayStatus({ notify: true });
   return {
     config: normalizedConfig,
-    status,
+    status: publicStatus(status),
     meta: appMeta(),
     automation,
     driveInsights: buildDriveInsights(normalizedConfig, syncedDestinations.inspected),
-    ...projection
+    health: await dashboardHealth(normalizedConfig, status, projection),
+    ...publicProjection(projection)
   };
 }));
 
@@ -2808,7 +2804,8 @@ ipcMain.handle("backup:run", (_event, options = {}) => withMainBackupOperation(a
   const status = mergeStatus(statusPatch);
   updateTrayStatus({ notify: true });
   return {
-    status,
+    status: publicStatus(status),
+    health: summarizeProtectionForTray(updatedConfig, status),
     meta: appMeta(),
     driveInsights: buildDriveInsights(updatedConfig, inspectKnownDestinations(updatedConfig))
   };
@@ -2833,7 +2830,7 @@ ipcMain.handle("cloud:check", () => withMainBackupOperation(async () => {
   });
   updateTrayStatus({ notify: true });
   return {
-    status,
+    status: publicStatus(status),
     meta: appMeta()
   };
 }));
@@ -2855,7 +2852,7 @@ ipcMain.handle("automation:install", () => withMainBackupOperation(async () => {
   return {
     ok: result.ok,
     message: result.message,
-    status,
+    status: publicStatus(status),
     meta: appMeta()
   };
 }));

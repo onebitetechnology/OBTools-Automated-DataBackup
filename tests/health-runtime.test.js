@@ -62,6 +62,38 @@ test('interactive owner coalesces bursts and defers Quit until active work settl
   release(); await flush();
   assert.deepEqual(h.events,['window','startup','resume','quit']);
 });
+test('background toast holds idle exit across wakes and click promotes the owner',async()=>{
+  const h=launch();
+  const {createAlerts}=require('../health-runtime');
+  let toast;
+  class Notification extends EventEmitter {
+    constructor(){super();toast=this;}
+    static isSupported(){return true;}
+    show(){this.emit('show');}
+  }
+  const alerts=createAlerts(Notification,()=>h.runtime.open());
+  await flush();
+  alerts.deferExit(h.idle);
+  assert.equal(await alerts.notify({title:'Offline',message:'Connect.'}),true);
+  h.powerMonitor.emit('resume'); await flush();
+  alerts.deferExit(h.idle);
+  await new Promise(resolve=>setTimeout(resolve,1100));
+  assert.deepEqual(h.events,['startup','resume']);
+  toast.emit('click');
+  assert.equal(h.runtime.interactive,true);
+  h.idle();
+  assert.equal(h.events.at(-1),'window');
+});
+
+test('failed Windows toast never claims delivery',async()=>{
+  class Notification extends EventEmitter {
+    static isSupported(){return true;}
+    show(){this.emit('failed');}
+  }
+  const alerts=require('../health-runtime').createAlerts(Notification,()=>assert.fail());
+  assert.equal(await alerts.notify({title:'Offline',message:'Connect.'}),false);
+});
+
 test('store preserves exact bytes across replacements, only missing returns null', t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'health-store-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));

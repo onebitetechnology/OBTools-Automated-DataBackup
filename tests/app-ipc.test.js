@@ -65,6 +65,45 @@ function harness(t, v2 = true) {
     hold(script) { let started, release; const start = new Promise(r => { started = r; }); held = { script, started, gate: new Promise(r => { release = r; }) }; return { started: start, release }; },
     set resolveError(v) { resolveError = v; }, invoke: (name, payload) => { assert.ok(handlers.has(name), `Missing ${name}`); context.ipcPayload = payload; const localPayload = payload === undefined ? undefined : vm.runInContext('JSON.parse(JSON.stringify(ipcPayload))', context); return handlers.get(name)({}, localPayload); }, readConfig: () => JSON.parse(fs.readFileSync(configPath, 'utf8')) };
 }
+test('generic saves cannot authorize scheduling and health IPC omits private evidence', async t => {
+  const h=harness(t);
+  const state=await h.invoke('config:save',{...h.config,enrollment:{enabled:true},reminders:{enabled:true}});
+  assert.equal(state.health.enabled,false);
+  assert.equal((await h.invoke('state:get')).health.enabled,false);
+  assert.equal((await h.invoke('health:get')).enabled,false);
+  await assert.rejects(h.invoke('health:review'),/manual backup/i);
+  await assert.rejects(h.invoke('health:enable',{reviewId:'fake',schedule:{frequency:'daily',time:'12:00',reminders:true}}));
+  assert.equal(fs.existsSync(path.join(h.root,'backup-automation.json')),false);
+  vm.runInContext("backupController.review=async()=>({reviewId:'ok',destination:{label:'USB',volumeUniqueId:'SECRET'},jobs:[{path:'A',password:'SECRET'}]})",h.context);
+  const review=await h.invoke('health:review');
+  assert.deepEqual(Array.from(review.sources),['A']);
+  assert.doesNotMatch(JSON.stringify(review),/SECRET/);
+});
+
+test('controller evidence stays private in state, watcher and action responses', async t => {
+  const h=harness(t);
+  fs.writeFileSync(path.join(h.root,'status.json'), JSON.stringify({appBackups:{[id]:{lastClean:{sourceFingerprint:'SECRET'}}}}));
+  for(const response of [await h.invoke('state:get'),await h.invoke('config:save',h.config),await h.invoke('cloud:check')]){
+    assert.doesNotMatch(JSON.stringify(response),/SECRET/);
+  }
+  vm.runInContext('publishStatusChanged(readJson(dataPaths().statusPath))', h.context);
+  assert.doesNotMatch(JSON.stringify(h.events),/SECRET/);
+});
+
+test('legacy dashboard and tray share safe warning guidance without incremental checks',async t=>{
+  const h=harness(t,false);
+  fs.writeFileSync(path.join(h.root,'status.json'), JSON.stringify({
+    lastBackupAt:'2026-02-02T10:00:00Z',lastBackupResult:'warning',lastBackupMessage:'SECRET'
+  }));
+  const state=await h.invoke('state:get');
+  const tray=vm.runInContext('summarizeProtectionForTray(readJson(dataPaths().configPath), readJson(dataPaths().statusPath))',h.context);
+  assert.equal(state.health.title,tray.title);
+  assert.equal(state.health.lastSuccessAt,null);
+  assert.equal(state.health.level,'warning');
+  assert.doesNotMatch(JSON.stringify(tray),/SECRET/);
+  assert.ok(!h.calls.some(c=>c.script==='manage-health-task.ps1'));
+});
+
 test('actual restore and automation handlers fail closed for forged v2 requests', async t => {
   const h = harness(t); for (const name of ['restore:plan', 'restore:run', 'automation:install']) await assert.rejects(async () => h.invoke(name, { snapshotName: 'old', jobId: 'one', backupFormatVersion: 1, destinationId: legacyId }), /incremental|beta|unsupported/i);
   assert.equal(h.calls.length, 0);

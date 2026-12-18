@@ -58,15 +58,26 @@ function createBackupController(ports) {
   const inspect = async () => {
     try { return await tasks.inspect(); } catch { return {verified:false}; }
   };
-  async function read() {
+  let lastInspection;
+  async function read(projection) {
     let saved;
     try { saved = await store.read(); } catch { saved = false; }
     const invalid = saved !== null && !validState(saved);
     const { enrollment=null, journal={receipts:[]} } = invalid ? {} : saved || {};
     const config = await ports.readConfig();
-    const state = await service.getState({refresh:true,strictFresh:true});
+    const state = projection ?? await service.getState({refresh:true,strictFresh:true});
     if (!same(config,await ports.readConfig())) throw Error('Backup selection changed.');
-    const taskState = enrollment ? await inspect() : null;
+    // Reuse evidence only for a read-only progress projection. Authorizing
+    // a write and all ordinary health checks still inspect Windows afresh.
+    let taskState = null;
+    if (enrollment) {
+      if (projection?.activeOperation && same(lastInspection?.enrollment,enrollment)) {
+        taskState = lastInspection.taskState;
+      } else {
+        taskState = await inspect();
+        lastInspection = {enrollment,taskState};
+      }
+    }
     const input = { ...state, config, status:await ports.readStatus(), now:now(), enrollment, journal, taskState, invalid };
     if (enrollment && (hash(config.destination)!==enrollment.destinationHash ||
         (state.catalog?.state==='committed' && !ready(input)))) input.taskState = {verified:false};
@@ -79,7 +90,8 @@ function createBackupController(ports) {
       Object.assign(summary,{level:'warning',title:'Automatic backups need attention',
         action:'Review automatic backups in Settings.',message:'Review automatic backups in Settings. Get help in DataSafe.'});
     }
-    return {...summary, enabled:Boolean(input.enrollment), schedule:input.enrollment?.schedule || null};
+    return {...summary, enabled:Boolean(input.enrollment), schedule:scheduleOf(input.enrollment?.schedule),
+      reminders:(input.enrollment?.reminders ?? input.config.reminders?.enabled) === true};
   }
   function evidence(input) {
     if (input.activeOperation || input.journal.pending || !ready(input) ||
@@ -109,8 +121,13 @@ function createBackupController(ports) {
     validate(input);
     if ((await inspect())?.verified!==true) throw Error('Windows task could not be verified.');
     const enrollment = { enabled:true, schedule, enrolledAt:new Date(now()).toISOString(), destinationHash:hash(input.config.destination) };
+    enrollment.reminders = (requested.reminders ?? input.config.reminders?.enabled) === true;
     for (const k of fields) enrollment[k]=input.lastClean[k];
-    await save(enrollment,{receipts:[]});
+    const previous = input.enrollment;
+    const unchanged = previous && fields.every(k => previous[k] === enrollment[k]) &&
+      same(previous.schedule,schedule);
+    if (unchanged) enrollment.enrolledAt = previous.enrolledAt;
+    await save(enrollment,unchanged ? input.journal : {receipts:[]});
     return getHealth();
   }
   async function disable() {
@@ -184,7 +201,7 @@ function createBackupController(ports) {
     }
     return health(input);
   }
-  async function getHealth() { return health(await read()); }
+  async function getHealth(projection) { return health(await read(projection)); }
   return {review:()=>serial(review), enable:(id,s)=>serial(()=>enable(id,s)), disable:()=>serial(disable),
     tick:()=>serial(tick), getHealth, authorizeScheduled};
 }

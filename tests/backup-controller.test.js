@@ -49,6 +49,43 @@ function fixture() {
   return f;
 }
 
+test('incremental reminder consent survives restart independently of paused legacy tasks',async()=>{
+  for(const reminders of [true,false]){
+    const f=fixture();
+    f.config.reminders.enabled=false;
+    await f.c.enable((await f.c.review()).reviewId,{...schedule, reminders});
+    f.restart(); f.catalog.connection='disconnected'; f.now+=7200000;
+    const result=await f.c.tick();
+    assert.equal(f.alerts.length,Number(reminders));
+    assert.equal(result.reminders,reminders);
+    assert.equal(f.config.reminders.enabled,false);
+  }
+});
+
+test('reviewing reminder choices cannot move an already missed due date',async()=>{
+  const f=fixture(); await f.due();
+  f.now+=86400000;
+  const before=await f.c.getHealth();
+  const after=await f.c.enable((await f.c.review()).reviewId,{...schedule,reminders:false});
+  assert.equal(after.dueAt,before.dueAt);
+  assert.equal(after.reminders,false);
+});
+
+test('dashboard progress uses the last verified checker without launching more inspections',async()=>{
+  const f=fixture(); await f.due();
+  const projection=await f.ports.service.getState();
+  let inspections=0;
+  f.ports.tasks.inspect=()=>{ inspections++; return {verified:true}; };
+  projection.activeOperation={operationId:'running'};
+  for(let i=0;i<3;i++) {
+    const health=await f.c.getHealth(projection);
+    assert.ok(!health.issues.includes('setup'));
+  }
+  assert.equal(inspections,0);
+  await f.c.getHealth();
+  assert.equal(inspections,1);
+});
+
 test('manual mode does not inspect tasks, dispatch, save receipts or notify',async()=>{
   const f=fixture();
   f.ports.tasks.inspect=()=>assert.fail();

@@ -42,8 +42,11 @@
               <h1 id="protection-state">Loading</h1>
             </div>
             <p id="protection-message">Checking backup health.</p>
+            <p id="latest-attempt" hidden></p>
+            <details id="health-details" hidden><summary>Backup details</summary><p id="health-detail-copy"></p></details>
           </div>
           <div class="status-actions">
+            <button id="health-help" class="secondary" type="button">Need help?</button>
             <button id="browse-destination" class="secondary" type="button">Choose location</button>
             <button id="run-backup" class="primary" type="button">Run backup</button>
           </div>
@@ -103,7 +106,7 @@
                 <details class="beta-enrollment">
                   <summary>Incremental beta test</summary>
                   <p id="beta-summary" class="hint">Refresh the selected drive before enrollment.</p>
-                  <label class="checkbox"><input id="beta-confirm-manual" type="checkbox"><span>Use manual backups only. DataSafe will remove its Windows tasks for backups, reminders and checks. Your settings stay saved, but you’ll need to reinstall the tasks to resume automatic backups.</span></label>
+                  <label class="checkbox"><input id="beta-confirm-manual" type="checkbox"><span>Start with manual backups. DataSafe will remove its old Windows tasks for backups, reminders and checks. After a verified backup you can separately enable automatic backups in Settings.</span></label>
                   <label class="checkbox"><input id="beta-confirm-limitations" type="checkbox"><span>I selected compatible sample sources and understand recovery is browse-only. No automatic retention, migration or full point-in-time restore.</span></label>
                   <button id="enroll-incremental" class="secondary" type="button" disabled>Start incremental beta test</button>
                 </details>
@@ -319,7 +322,24 @@
                   <div class="settings-section-copy settings-panel-hero-copy">Choose when DataSafe should back up this PC and when users should be reminded.</div>
                 </div>
                 <div class="settings-panel-body">
-                  <div class="settings-subsections">
+                  <section id="automatic-settings" class="settings-subsection" hidden>
+                    <h4>Automatic incremental backups</h4>
+                    <p id="automatic-status" role="status"></p>
+                    <p>Save your sources and complete a verified manual backup first. Review below to install a Windows checker for this account. It checks at sign-in and every 15 minutes while signed in. Missed backups catch up when this PC is awake and the correct drive is connected.</p>
+                    <p>Closing the window keeps DataSafe in the tray. Quit exits the app, but Windows can restart checks. If Windows disables the checker, open DataSafe to detect it. Windows may silence notifications.</p>
+                    <div class="grid three">
+                      <label>Frequency<select id="automatic-frequency"><option value="daily">Daily</option><option value="weekly">Weekly</option></select></label>
+                      <label>Weekly day<select id="automatic-day"><option>Monday</option><option>Tuesday</option><option>Wednesday</option><option>Thursday</option><option>Friday</option><option>Saturday</option><option>Sunday</option></select></label>
+                      <label>Local time<input id="automatic-time" type="time" value="18:00" required></label>
+                    </div>
+                    <label class="checkbox"><input id="automatic-reminders" type="checkbox" checked><span>Remind me about missed backups. New urgent failures can still alert me.</span></label>
+                    <div class="settings-inline-actions">
+                      <button id="automatic-review" class="primary" type="button">Review automatic backups</button>
+                      <button id="automatic-off" class="secondary" type="button">Turn off automatic backups</button>
+                    </div>
+                    <p class="hint">These controls work separately from Save settings. Review to confirm any changes.</p>
+                  </section>
+                  <div class="settings-subsections" id="legacy-settings">
                     <section class="settings-subsection">
                       <div class="settings-subsection-title">Schedule</div>
                       <label class="checkbox">
