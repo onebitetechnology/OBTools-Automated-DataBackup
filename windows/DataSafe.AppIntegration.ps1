@@ -1,5 +1,12 @@
 Set-StrictMode -Version Latest
 
+function Get-DataSafeHistoryLabel($Transaction) {
+  $folder = $Transaction.displayHistoryFolder
+  if ($folder.Contains(' UTC')) { return $folder }
+  # Keep the original on-disk name visible for Explorer and support.
+  return (Get-DataSafeHistoryName $Transaction.previousBackupTimestamp) + ' (UTC folder: ' + $folder + ')'
+}
+
 # Shared discovery only. Keep the worker's qualified canonical-journal versus
 # exact unpublished atomic-writer temporary distinction; never repair here.
 function Get-DataSafePendingTransactionEvidence($Repository) {
@@ -324,7 +331,7 @@ function Get-DataSafeAppRepositoryProjection($Repository,$CurrentComputerId) {
           $path=Join-Path (Join-Path $repo.HistoryRoot $tx.displayHistoryFolder) $category
           if (Test-DataSafeDirectory $path) {
             $id=Get-DataSafeAppOpaqueId ($repo.ComputerId+'|'+$tx.transactionId+'|'+$kind)
-            $locations.Add([PSCustomObject]@{locationId=$id;label=($tx.displayHistoryFolder+' - '+$category);kind=$kind;transactionId=$tx.transactionId;partial=$true})
+            $locations.Add([PSCustomObject]@{locationId=$id;label=((Get-DataSafeHistoryLabel $tx)+' - '+$category);kind=$kind;transactionId=$tx.transactionId;partial=$true})
             $private[$id]=$path
           }
         }

@@ -70,6 +70,22 @@ function Get-JournalPath($Fixture) { Join-Path $Fixture.Repo.TransactionRoot ($F
 function Read-JournalText($Fixture) { [IO.File]::ReadAllText((ConvertTo-DataSafeExtendedPath (Get-JournalPath $Fixture))) }
 function Write-JournalObject($Fixture, $Value) { Write-TestFile (Get-JournalPath $Fixture) (ConvertTo-Json -InputObject $Value -Depth 32) }
 try {
+  Test-Case 'history names bind the original instant across PCs and accept legacy UTC' {
+    $f=New-Fixture
+    $f.Manifest.createdUtc='2026-12-18T02:52:45.1205138Z'
+    $cap=Get-DataSafeFilesystemCapabilities NTFS; $cap | Add-Member TotalBytes ([long]20GB)
+    $f.Plan=New-DataSafeIncrementalPlan $f.Repo $f.Manifest $f.Manifest $cap 100GB
+    $tx=Start-Transaction $f
+    $j=Read-DataSafeTransaction (Get-JournalPath $f)
+    foreach ($name in '2026-12-18 02-52-45 (2)','2026-12-17 20-52-45 UTC-0600','2026-12-18 08-37-45 UTC+0545 (10)') {
+      $j.displayHistoryFolder="Backup from $name"
+      $null=Assert-DataSafeTransactionSchema $j (Get-JournalPath $f)
+    }
+    foreach ($name in '2026-12-17 20-52-45 UTC-0700','2026-12-18 17-52-45 UTC+1500','2026-12-18 02-52-45 UTC+0000\other') {
+      $j.displayHistoryFolder="Backup from $name"
+      Assert-Throws { Assert-DataSafeTransactionSchema $j (Get-JournalPath $f) } 'history display'
+    }
+  }
   foreach ($scenario in 'reads','corruption','recovery') {
     Test-Case "zero-operation $scenario" {
       $f=New-Fixture

@@ -10,6 +10,13 @@ Set-StrictMode -Version Latest
 # newEntry, status. Paths are absolute; entry snapshots retain manifest types.
 # Directory operations never stage bytes. A deleted/replaced directory must
 # NOT be recursively moved with descendants: each entry is journaled separately.
+function Get-DataSafeHistoryName([string]$CreatedUtc) {
+  $culture = [Globalization.CultureInfo]::InvariantCulture
+  $utc = [datetime]::ParseExact($CreatedUtc, 'o', $culture, [Globalization.DateTimeStyles]::RoundtripKind)
+  $local = [TimeZoneInfo]::ConvertTime([datetimeoffset]$utc, [TimeZoneInfo]::Local)
+  return 'Backup from ' + $local.ToString('yyyy-MM-dd HH-mm-ss "UTC"zzz', $culture).Replace(':','')
+}
+
 function ConvertTo-DataSafePlanInt64([decimal]$Value) {
   if ($Value -lt 0 -or $Value -gt [long]::MaxValue -or [decimal]::Truncate($Value) -ne $Value) {
     throw 'DataSafe plan Int64 arithmetic overflow or invalid byte count.'
@@ -96,8 +103,7 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
   if ($FreeBytes -lt 0) { $errors.Add('DataSafe free space must not be negative.') }
   if ($null -ne $previous -and $null -ne $actual) {
     try {
-      $timestamp = [datetime]::ParseExact($previous.createdUtc, 'o', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
-      $base = 'Backup from ' + $timestamp.ToString('yyyy-MM-dd HH-mm-ss', [Globalization.CultureInfo]::InvariantCulture)
+      $base = Get-DataSafeHistoryName $previous.createdUtc
       $occupied = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
       foreach ($path in [IO.Directory]::GetFileSystemEntries((ConvertTo-DataSafeExtendedPath $actual.HistoryRoot))) {
         $null = $occupied.Add([IO.Path]::GetFileName($path))

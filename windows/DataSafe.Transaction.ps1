@@ -102,8 +102,21 @@ function Assert-DataSafeTransactionSchema($Transaction, [string]$Path) {
   } else {
     Assert-DataSafeManifestUtc $prior
     $timestamp = [datetime]::ParseExact($prior, 'o', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
-    $base = 'Backup from ' + $timestamp.ToString('yyyy-MM-dd HH-mm-ss', [Globalization.CultureInfo]::InvariantCulture)
-    if ($null -eq $history -or $history -cnotmatch ('^' + [regex]::Escape($base) + '(?: \([2-9][0-9]*\)| \(1[0-9]+\))?$')) { throw 'DataSafe transaction history display path is invalid.' }
+    # Older folders are UTC without a suffix. For new ones, validate the
+    # recorded offset, never the reading PC's current time zone.
+    if ($null -eq $history -or $history -cnotmatch '\ABackup from (?<wall>[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}-[0-9]{2}-[0-9]{2})(?: UTC(?<offset>[+-][0-9]{4}))?(?: \((?:[2-9]|[1-9][0-9]+)\))?\z') {
+      throw 'DataSafe transaction history display path is invalid.'
+    }
+    $wall = $Matches.wall
+    $offset = $Matches['offset']
+    if ($offset) {
+      $wall += ' ' + $offset.Insert(3, ':')
+    } else { $wall += ' +00:00' }
+    $instant = [datetimeoffset]::MinValue
+    if (-not [datetimeoffset]::TryParseExact($wall,'yyyy-MM-dd HH-mm-ss zzz',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$instant) -or
+        $instant.UtcDateTime.Ticks -ne ($timestamp.Ticks - ($timestamp.Ticks % [timespan]::TicksPerSecond))) {
+      throw 'DataSafe transaction history display path is invalid.'
+    }
   }
   $failure = Get-DataSafeManifestScalar $Transaction 'failure' -AllowNull
   if ($null -ne $failure -and $failure.Length -gt 4096) { throw 'DataSafe transaction failure diagnostic is too large.' }

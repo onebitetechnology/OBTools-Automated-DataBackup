@@ -168,13 +168,15 @@ try {
   Test-Case 'history suffixes inspect existing ordinary folders without creating a new one' {
     $previous = New-Fixture; $current = New-Fixture; $current.entries[0].sha256 = 'B' * 64
     $plan = New-Plan $previous $current
-    Assert-True ($plan.PreviousBackupTimestamp -ceq '2026-10-16T12:00:00.0000000Z' -and $plan.DisplayHistoryFolder -ceq 'Backup from 2026-10-16 12-00-00') 'Previous timestamp not authoritative.'
+    $local = [datetimeoffset]::Parse('2026-10-16T12:00:00Z').ToLocalTime()
+    $expected = 'Backup from ' + $local.ToString('yyyy-MM-dd HH-mm-ss "UTC"zzz', [Globalization.CultureInfo]::InvariantCulture).Replace(':','')
+    Assert-True ($plan.PreviousBackupTimestamp -ceq '2026-10-16T12:00:00.0000000Z' -and $plan.DisplayHistoryFolder -ceq $expected) "Expected $expected but got $($plan.DisplayHistoryFolder)"
     Ensure-DataSafeDirectory (Join-Path $repository.HistoryRoot $plan.DisplayHistoryFolder)
     $next = New-Plan $previous $current
-    Assert-True ($next.DisplayHistoryFolder -ceq 'Backup from 2026-10-16 12-00-00 (2)') 'First suffix missing.'
+    Assert-True ($next.DisplayHistoryFolder -ceq "$expected (2)") 'First suffix missing.'
     Ensure-DataSafeDirectory (Join-Path $repository.HistoryRoot $next.DisplayHistoryFolder)
     $third = New-Plan $previous $current
-    Assert-True ($third.DisplayHistoryFolder -ceq 'Backup from 2026-10-16 12-00-00 (3)' -and -not (Test-DataSafeDirectory (Join-Path $repository.HistoryRoot $third.DisplayHistoryFolder))) 'History planning wrote or collided.'
+    Assert-True ($third.DisplayHistoryFolder -ceq "$expected (3)" -and -not (Test-DataSafeDirectory (Join-Path $repository.HistoryRoot $third.DisplayHistoryFolder))) 'History planning wrote or collided.'
   }
   foreach ($mutate in @(
     { param($c) $c.Supported = $false }, { param($c) $c.FileSystem = 'unknown' },

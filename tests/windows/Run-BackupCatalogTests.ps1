@@ -268,11 +268,19 @@ try {
     [IO.File]::WriteAllText((Join-Path $f.Destination 'DataSafe Backups/unknown.txt'),'unknown'); $c=Read-Unchanged $f
     Assert-True ($c.state -ceq 'invalid' -and @($c.repositories | Where-Object { $_.capabilities.manualBackup }).Count -eq 0) 'Unknown repository entry permits mutation.'
   }
+  Test-Case 'legacy history label shows local time and identifies the actual UTC folder' {
+    $tx=[pscustomobject]@{previousBackupTimestamp='2026-12-18T15:52:45.1205138Z';displayHistoryFolder='Backup from 2026-12-18 15-52-45 (2)'}
+    $local=[datetimeoffset]::Parse('2026-12-18T15:52:45Z').ToLocalTime()
+    $expected=$local.ToString('yyyy-MM-dd HH-mm-ss "UTC"zzz',[Globalization.CultureInfo]::InvariantCulture).Replace(':','')
+    $label=Get-DataSafeHistoryLabel $tx
+    Assert-True ($label.Contains($expected) -and $label.Contains($tx.displayHistoryFolder)) 'Missing local time or original folder.'
+  }
   Test-Case 'changed and deleted history groups are partial and bound to validated journals' {
     $f=New-Fixture; $repo=New-Repository $f; $null=Add-Backup $f $repo
     [IO.File]::WriteAllText((Join-Path $f.Source a.txt),'changed'); [IO.File]::Delete((Join-Path $f.Source b.txt)); $tx=Add-Backup $f $repo
     $c=Read-Unchanged $f; $history=@($c.repositories[0].locations | Where-Object { $_.partial })
     Assert-True ($history.Count -eq 2 -and @($history.kind | Sort-Object) -join ',' -ceq 'deleted,previous') 'Missing partial history groups.'
+    Assert-True ($history[0].label.StartsWith($tx.displayHistoryFolder+' - ')) 'New folder label differs from its path.'
     foreach ($location in $history) { $r=Invoke-AppCatalog $f ResolveLocation $repo.ComputerId $location.locationId; Assert-True ($r.path.StartsWith($repo.HistoryRoot+'\') -and $location.transactionId -ceq $tx.transactionId) 'History escaped validated repository.' }
     $archived=@($tx.operations | Where-Object {$null -ne $_.historyPath -and $_.oldEntry.entryType -ceq 'file'})[0].historyPath
     [IO.File]::Delete($archived); $null=[IO.Directory]::CreateDirectory($archived); $c=Read-Unchanged $f
