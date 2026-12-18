@@ -290,6 +290,8 @@ function New-DataSafeRecoveryPlan($Index,$Selection,[string]$TargetParent) {
   $paths=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $binding=[Collections.Generic.List[string]]::new()
   $fileCount=0; $bytes=0L; $skipped=0; $partialHistory=$false
+  # Keep even JSON-escaped details well inside the 8 MiB worker channel.
+  $issueChars=0; $overflow=$false
   if ($Selection.group -eq 'history') {
     $partialHistory=@($entries | Where-Object { $Selection.keys -contains $_.key }).Count -lt $Selection.keys.Count
   }
@@ -321,15 +323,22 @@ function New-DataSafeRecoveryPlan($Index,$Selection,[string]$TargetParent) {
     if ($e.kind -eq 'directory' -and $e.group -eq 'history') { $partialHistory=$true }
     $binding.Add($e.key+'|'+$relative+'|'+$reason)
     if ($reason) {
-      if (++$skipped -le 100) { $issues.Add("$relative - $reason") }
+      $skipped++
+      $issue="$relative - $reason"
+      $issueChars+=$issue.Length
+      if ($skipped -gt 1000 -or $issueChars -gt 524288) { $overflow=$true }
+      else { $issues.Add($issue) }
       continue
     }
     if ($e.kind -eq 'file') { $fileCount++; $bytes+=$e.size }
     $items.Add(@{entry=$e;relative=$relative})
   }
-  if ($skipped -gt 100) { $issues.Add("And $($skipped-100) other unavailable items.") }
+  if ($overflow) {
+    $issues.Clear()
+    $issues.Add('Cannot show every skipped item. Choose a smaller selection.')
+  }
   if ($bytes -gt $free) { $issues.Add('Not enough free space. Choose another drive.') }
-  $canRun=($fileCount -gt 0 -or ($items.Count -gt 0 -and -not $skipped)) -and $bytes -le $free
+  $canRun=-not $overflow -and ($fileCount -gt 0 -or ($items.Count -gt 0 -and -not $skipped)) -and $bytes -le $free
   if (-not $canRun -and -not $fileCount) { $issues.Add('No files available to recover.') }
   $review=Get-DataSafeAppOpaqueId (@($drive,$Index.volumeId,$pc.computerId,$pc.authorityDigest,$output,$identity,$targetId,$cap.FileSystem,($binding -join '|')) -join '|')
   $plan=[pscustomobject]@{driveRoot=$drive;selection=$Selection;targetParent=$TargetParent;review=$review}

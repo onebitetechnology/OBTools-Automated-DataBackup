@@ -169,6 +169,19 @@ function Test-GuidedCopy {
     $targetVolume='another'
     function Get-DataSafeRecoveryTargetVolume($Path) { $targetVolume }
     function Get-DataSafeRecoverySyncRoots { $f.Root+'\sync' }
+    $missing=@(1..101 | ForEach-Object {
+      $entry=$a.psobject.Copy()
+      $entry.available=$false; $entry.relativePath="missing$_.txt"; $entry.key="missing$_"
+      $entry
+    })
+    try {
+      $idx.pcs[0].entries=@($a)+$missing
+      $report=(New-DataSafeRecoveryPlan $idx $selection $out).summary
+      Assert-Guided ($report.canRun -and $report.fileCount -eq 1 -and $report.skipped -eq 101 -and $report.issues[100] -match 'missing101.txt - Missing') 'Omission 101 lost'
+      foreach ($e in $missing) { $e.relativePath=('longfolder/' * 500)+$e.relativePath }
+      $report=(New-DataSafeRecoveryPlan $idx $selection $out).summary
+      Assert-Guided (-not $report.canRun -and $report.issues[-1] -match 'smaller selection') 'Oversized omissions allowed'
+    } finally { $idx.pcs[0].entries=$entries }
     foreach ($scriptFile in 'DataSafe.RecoveryIndex.ps1','DataSafe.RecoveryCopy.ps1','guided-restore.ps1') {
       [IO.File]::Copy((Join-Path $WindowsRoot $scriptFile),(Join-Path $f.Bin $scriptFile))
     }

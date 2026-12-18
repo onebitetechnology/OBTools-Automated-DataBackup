@@ -26,6 +26,23 @@ async function fixture() {
   const selection = {...scope,entryIds:[page.rows[0].entryId],allLatest:false};
   return {d,page,scope,selection,invoke,ports,calls,opens,service};
 }
+test('review preserves every long omission and withholds confirmation for incomplete or excessive lists',async()=>{
+  const {invoke,ports,selection}=await fixture();
+  const worker=ports.worker;
+  const issues=Array.from({length:101},(_,i)=>'nested/'.repeat(170)+i+' - missing');
+  ports.worker=req=>{
+    const out=worker(req);
+    Object.assign(out.summary,{skipped:101,issues});
+    return out;
+  };
+  const review=await invoke('review',selection);
+  assert.ok(review.reviewId);
+  assert.deepEqual(review.issues,issues);
+  issues.pop();
+  assert.equal((await invoke('review',selection)).reviewId,null);
+  issues.push('x'.repeat(524289));
+  assert.equal((await invoke('review',selection)).reviewId,null);
+});
 test('switching to all latest on a new PC retires earlier selection IDs',async()=>{
   const {invoke,selection,calls}=await fixture();
   const all=await invoke('review',{...selection,mode:'newPC',entryIds:[],allLatest:true});

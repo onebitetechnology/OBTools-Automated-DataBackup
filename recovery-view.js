@@ -102,9 +102,9 @@ function createRecoveryView({document, desktop, getHelp}) {
     add(body, "p", message, "recover-warning").setAttribute("role","alert");
   }
 
-  function issues(list) {
+  function issues(list, parent = body) {
     if (!list?.length) return;
-    const items = add(body, "ul", "", "recover-warning");
+    const items = add(parent, "ul", "", "recover-warning");
     for (const issue of list) add(items, "li", issue);
   }
 
@@ -283,8 +283,12 @@ function createRecoveryView({document, desktop, getHelp}) {
       add(details, "summary", `Selected files and folders (${selected.size})`);
       for (const item of selected.values()) add(details, "p", item);
     }
-    issues(reply.issues);
+    if (reply.skipped && reply.canRun && (!reply.partial || reply.issues?.length !== reply.skipped)) {
+      warn("Cannot show every skipped item. Go back and choose a smaller selection.");
+      return;
+    }
     if (!reply.canRun || !reply.reviewId) {
+      issues(reply.issues);
       warn("Cannot restore this selection here. Check free space and permissions or choose another folder.");
       button(actions, "Review again", review);
       return;
@@ -292,7 +296,20 @@ function createRecoveryView({document, desktop, getHelp}) {
     const restore = button(actions, "Restore", () => run(reply), "primary");
     if (reply.partial) {
       restore.disabled = true;
-      checkbox(body, "Restore available files only", false, checked => { restore.disabled = !checked; });
+      const page = add(body, "div");
+      function showSkipped(offset) {
+        page.replaceChildren();
+        const end = Math.min(offset + 100, reply.issues.length);
+        const title = add(page, "strong", `Skipped items ${offset+1}–${end} of ${reply.skipped}`);
+        title.tabIndex = -1;
+        restore.disabled = true;
+        issues(reply.issues.slice(offset,end), page);
+        if (offset) button(page, "Previous skipped items", () => showSkipped(offset-100));
+        if (end < reply.skipped) button(page, "Next skipped items", () => showSkipped(end));
+        else checkbox(page, "Restore available files only", false, checked => { restore.disabled = !checked; });
+        if (reply.skipped > 100) title.focus();
+      }
+      showSkipped(0);
     }
   }
 

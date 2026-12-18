@@ -178,6 +178,28 @@ test('all latest excludes history, requires partial consent and runs once; late 
   assert.ok(h.find('Restore').disabled);
 });
 
+test('partial consent waits for the last skipped page and is withheld for missing details',async()=>{
+  const issues=Array.from({length:101},(_,i)=>'lost'+(i+1)+'.txt - missing');
+  const h=fixture({reviewRecovery:async()=>({...review,skipped:101,issues})});
+  await h.click('Restore files or folders');
+  await h.click('Office · PC 1 · Yesterday');
+  h.check();
+  await h.click('Choose destination');
+  assert.ok(!h.find('Restore available files only'));
+  assert.ok(h.find('Restore').disabled);
+  await h.click('Next skipped items');
+  assert.match(h.text(),/lost101.txt - missing/);
+  h.check();
+  assert.ok(!h.find('Restore').disabled);
+  await h.click('Previous skipped items');
+  assert.match(h.text(),/lost1.txt - missing/);
+  await h.click('Back');
+  issues.pop();
+  await h.click('Choose destination');
+  assert.ok(!h.find('Restore'));
+  assert.match(h.text(),/smaller selection/i);
+});
+
 test('preview server serves the recovery script without enabling desktop access',async()=>{
   let handle, status, body;
   const root=path.resolve(__dirname,'..');

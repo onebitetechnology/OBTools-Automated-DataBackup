@@ -156,8 +156,14 @@ function createRecoveryService(ports) {
               !/^Recovered files(?: \(\d+\))?$/.test(path.basename(outputFolder)) ||
               path.join(targetParent,path.basename(outputFolder)) !== outputFolder) return fail('destination');
           const partial = skipped > 0;
-          const reviewId = canRun === true ? randomUUID() : null;
-          const list = issues(reply.summary.issues);
+          const detail = reply.summary.issues;
+          // Match the worker budget. Never issue authority based on shortened paths or a summary.
+          const bounded = Array.isArray(detail) && detail.length <= 1002 &&
+            detail.every(item=>typeof item === 'string' && item.length > 0) &&
+            detail.reduce((total,item)=>total+item.length,0) <= 524288;
+          const complete = bounded && skipped <= 1000 && (!canRun || detail.length === skipped);
+          const reviewId = canRun === true && complete ? randomUUID() : null;
+          const list = complete ? detail : ['Cannot show every skipped item. Choose a smaller selection.'];
           if (reviewId) s.review = {reviewId,created:now(),folder:outputFolder,plan:reply.plan,partial,skipped,fileCount};
           return {ok:true,reviewId,outputFolder,fileCount,bytes,freeBytes,skipped,partialHistory,
             partial,canRun:!!reviewId,issues:list};
