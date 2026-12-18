@@ -35,7 +35,19 @@ if ($x.Actions.Exec.Command -ne $exe -or $x.Actions.Exec.Arguments -ne '--health
 $fixture.task.State='Disabled'
 Check Inspect $false
 $fixture.task.State='Ready'
+$fixture.task.Xml=$good.Replace('<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>', '')
+Check Inspect $true
+function SetTriggerLimit($trigger) {
+    $limit=$trigger.OwnerDocument.CreateElement('ExecutionTimeLimit',$trigger.NamespaceURI)
+    $limit.InnerText='PT10M'
+    [void]$trigger.InsertAfter($limit,$trigger.SelectSingleNode("*[local-name()='Enabled']"))
+}
 foreach ($mutation in @(
+    { $x.Settings.MultipleInstancesPolicy='StopExisting' },
+    { $x.Settings.MultipleInstancesPolicy='Parallel' },
+    { $x.Settings.MultipleInstancesPolicy='Queue' },
+    { SetTriggerLimit $x.Triggers.LogonTrigger },
+    { SetTriggerLimit $x.Triggers.TimeTrigger },
     { $x.Actions.Exec.Command='C:\other.exe' }, { $x.Actions.Exec.Arguments='--other' },
     { $x.Principals.Principal.UserId='S-1-5-18' }, { $x.Principals.Principal.RunLevel='HighestAvailable' },
     { $x.RegistrationInfo.Description='foreign' }, { $x.Triggers.LogonTrigger.UserId='S-1-5-18' },

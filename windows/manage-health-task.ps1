@@ -34,6 +34,9 @@ function ReadHealthTask {
         $logon.StartBoundary -or $logon.EndBoundary -or $logon.Delay -or $logon.Repetition -or
         $timer.EndBoundary -or !$timer.StartBoundary -or [datetime]$timer.StartBoundary -gt (Get-Date) -or
         $timer.RandomDelay -or $timer.Repetition.Interval -ne 'PT15M' -or $timer.Repetition.Duration -or
+        ($null -ne $settings.MultipleInstancesPolicy -and $settings.MultipleInstancesPolicy -cne 'IgnoreNew') -or
+        ($null -ne $logon.ExecutionTimeLimit -and $logon.ExecutionTimeLimit -cne 'PT0S') -or
+        ($null -ne $timer.ExecutionTimeLimit -and $timer.ExecutionTimeLimit -cne 'PT0S') -or
         $settings.RestartOnFailure -or $settings.ExecutionTimeLimit -ne 'PT0S' -or
         $settings.DisallowStartIfOnBatteries -ne 'false' -or $settings.StopIfGoingOnBatteries -ne 'false' -or
         $settings.RunOnlyIfIdle -eq 'true' -or $settings.RunOnlyIfNetworkAvailable -eq 'true') { return 'blocked' }
