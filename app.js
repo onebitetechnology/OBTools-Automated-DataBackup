@@ -1962,7 +1962,8 @@ function renderAutomaticControls(v2, busy) {
     automatic("reminders").checked = enabled ? health.reminders : true;
   }
   automatic("day").disabled = automatic("frequency").value !== "weekly";
-  automatic("off").hidden = !enabled && !repair;
+  automatic("off").hidden = !enabled && !repair && !health?.cleanupNeeded;
+  automatic("off").textContent = health?.cleanupNeeded ? "Retry checker removal" : "Turn off automatic backups";
   automatic("off").disabled = busy || !window.onebiteDesktop?.disableAutomatic;
   automatic("review").disabled = busy || !window.onebiteDesktop?.reviewAutomatic || !health;
   automatic("review").textContent = repair ? "Review and repair setup" : "Review automatic backups";
@@ -1970,8 +1971,8 @@ function renderAutomaticControls(v2, busy) {
   const status = repair ? "Repair needed. Check your drive and saved sources. Review setup to restore a missing checker. If Windows disabled or changed it, get help."
     : enabled ? `${timing} at ${schedule.time} local time. Reminders ${health.reminders ? "on" : "off"}.`
     : health ? "Manual backups only." : "Automatic status unavailable. Check again in the installed Windows app.";
-  automatic("status").textContent = status;
-  el.settingsScheduleSummary.textContent = repair ? "Setup needs attention" : status;
+  automatic("status").textContent = health?.cleanupNeeded ? "Automatic backups are off. " + health.action : status;
+  el.settingsScheduleSummary.textContent = health?.cleanupNeeded ? "Off — checker removal pending" : repair ? "Setup needs attention" : status;
 }
 
 async function automaticAction(action) {
@@ -1994,7 +1995,9 @@ async function automaticAction(action) {
         renderStatus();
       }
     } catch { clearBackupSelection(); renderStatus(); }
-    showResultModal({title:"Check automatic backups", message:"Check the drive and complete a verified manual backup before setup. If Windows cannot verify or remove the checker, get help."});
+    showResultModal(state.health?.cleanupNeeded
+      ? {title:"Automatic backups are off", message:"Windows checker removal was not confirmed. " + state.health.action}
+      : {title:"Check automatic backups", message:"Check the drive and complete a verified manual backup before setup. If Windows cannot verify or remove the checker, get help."});
   } finally { setActionButtonsDisabled(false); }
 }
 

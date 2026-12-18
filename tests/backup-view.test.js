@@ -199,6 +199,24 @@ test('legacy warnings never present an incomplete attempt as the last success',a
   assert.match(h.node('latest-attempt').textContent,/warning/);
 });
 
+test('failed checker removal shows a specific retry while backups stay off',async()=>{
+  const f=fixture();
+  f.health={enabled:true,issues:[],schedule:{frequency:'daily',time:'12:00'},level:'info',title:'Ready',action:'Keep connected'};
+  const h=renderer(f);
+  const manual={enabled:false,issues:['manual'],level:'info',title:'Manual',action:'Run backup'};
+  h.api.getHealth=async()=>({...manual,cleanupNeeded:true,action:'Retry checker removal in Settings.'});
+  h.api.disableAutomatic=async()=>{throw Error('SECRET')};
+  await settle();
+  await h.node('automatic-off').click();
+  assert.match(h.node('result-modal-message').textContent,/retry.*removal/i);
+  assert.match(h.node('automatic-status').textContent,/off/i);
+  assert.equal(h.node('automatic-off').hidden,false);
+  assert.match(h.node('automatic-off').textContent,/retry/i);
+  h.api.disableAutomatic=async()=>manual;
+  await h.node('automatic-off').click();
+  assert.equal(h.node('automatic-off').hidden,true);
+});
+
 class Element {
   constructor(id = '') { this.id = id; this.children = []; this.listeners = {}; this.hidden = false; this.value = ''; this.textContent = ''; this.checked = false; this.disabled = false; this.style = {}; this.dataset = {}; this.nodes = new Map(); this.classList = { add() {}, remove() {}, toggle() {} }; this.content = this; }
   set innerHTML(value) { this.children = []; this.value = ''; }

@@ -160,6 +160,27 @@ test('coalesced wakes commit intent before scheduled-only launch and revoke befo
   f.now+=86400000; await f.c.tick(); assert.equal(f.calls.length,1);
 });
 
+test('failed removal survives a restart without consent and can be explicitly retried',async()=>{
+  const f=fixture(); await f.due();
+  let removes=0;
+  f.ports.tasks.remove=()=>{
+    assert.equal(f.state.enrollment,null);
+    if(++removes===1) throw Error('cannot remove');
+  };
+  await assert.rejects(f.c.disable());
+  f.restart();
+  const health=await f.c.tick();
+  assert.equal(health.enabled,false);
+  assert.equal(health.cleanupNeeded,true);
+  assert.match(health.action,/retry/i);
+  assert.equal(f.calls.length,0);
+  assert.equal(removes,1);
+  await f.c.disable();
+  f.restart();
+  assert.equal((await f.c.getHealth()).cleanupNeeded,false);
+  assert.equal(removes,2);
+});
+
 test('interrupted intent write and changed queued configuration cannot launch',async()=>{
   for(const fail of [true,false]){
     const f=fixture(); await f.due();

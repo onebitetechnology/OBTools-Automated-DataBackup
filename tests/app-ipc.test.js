@@ -104,6 +104,32 @@ test('legacy dashboard and tray share safe warning guidance without incremental 
   assert.ok(!h.calls.some(c=>c.script==='manage-health-task.ps1'));
 });
 
+test('legacy tray retries failed delivery, suppresses pending/accepted duplicates and resets on recovery',async t=>{
+  const h=harness(t,false);
+  const sent=[];
+  h.context.sendAlert=()=>new Promise(resolve=>sent.push(resolve));
+  vm.runInContext(`tray={setToolTip(){},setContextMenu(){}};
+    Menu.buildFromTemplate=items=>items; Notification.isSupported=()=>true;
+    alerts.notify=sendAlert;`,h.context);
+  const update=(healthy=false)=>{
+    fs.writeFileSync(path.join(h.root,'status.json'), JSON.stringify({
+      lastBackupAt:new Date().toISOString(), lastBackupResult:healthy?'success':'error'
+    }));
+    vm.runInContext('updateTrayStatus({notify:true})',h.context);
+  };
+  update(); update();
+  assert.equal(sent.length,1);
+  sent[0](false); await new Promise(setImmediate);
+  update();
+  assert.equal(sent.length,2);
+  sent[1](true); await new Promise(setImmediate);
+  update(); assert.equal(sent.length,2);
+  update(true); update();
+  assert.equal(sent.length,3);
+  update(true); sent[2](true); await new Promise(setImmediate);
+  update(); assert.equal(sent.length,4);
+});
+
 test('actual restore and automation handlers fail closed for forged v2 requests', async t => {
   const h = harness(t); for (const name of ['restore:plan', 'restore:run', 'automation:install']) await assert.rejects(async () => h.invoke(name, { snapshotName: 'old', jobId: 'one', backupFormatVersion: 1, destinationId: legacyId }), /incremental|beta|unsupported/i);
   assert.equal(h.calls.length, 0);

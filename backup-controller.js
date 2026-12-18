@@ -78,7 +78,8 @@ function createBackupController(ports) {
         lastInspection = {enrollment,taskState};
       }
     }
-    const input = { ...state, config, status:await ports.readStatus(), now:now(), enrollment, journal, taskState, invalid };
+    const cleanupNeeded = !invalid && !enrollment && saved?.cleanupNeeded === true;
+    const input = { ...state, config, status:await ports.readStatus(), now:now(), enrollment, journal, taskState, invalid, cleanupNeeded };
     if (enrollment && (hash(config.destination)!==enrollment.destinationHash ||
         (state.catalog?.state==='committed' && !ready(input)))) input.taskState = {verified:false};
     return input;
@@ -90,7 +91,13 @@ function createBackupController(ports) {
       Object.assign(summary,{level:'warning',title:'Automatic backups need attention',
         action:'Review automatic backups in Settings.',message:'Review automatic backups in Settings. Get help in DataSafe.'});
     }
-    return {...summary, enabled:Boolean(input.enrollment), schedule:scheduleOf(input.enrollment?.schedule),
+    if (input.cleanupNeeded) {
+      const title = 'Automatic backups are off';
+      const action = 'Retry Windows checker removal in Settings. Get help if removal still fails.';
+      summary.issues.unshift('cleanup');
+      Object.assign(summary,{level:'warning', title, action, message:title + '. ' + action});
+    }
+    return {...summary, cleanupNeeded:input.cleanupNeeded, enabled:Boolean(input.enrollment), schedule:scheduleOf(input.enrollment?.schedule),
       reminders:(input.enrollment?.reminders ?? input.config.reminders?.enabled) === true};
   }
   function evidence(input) {
@@ -132,8 +139,12 @@ function createBackupController(ports) {
   }
   async function disable() {
     approval=null;
-    await store.write({version:1,enrollment:null,journal:{receipts:[]}});
+    const revoked = {version:1,enrollment:null,journal:{receipts:[]}};
+    // Also covers a crash between revocation and confirmed removal. The
+    // Windows port treats an already absent checker as successful removal.
+    await store.write({...revoked,cleanupNeeded:true});
     await tasks.remove();
+    await store.write(revoked);
     return getHealth();
   }
 

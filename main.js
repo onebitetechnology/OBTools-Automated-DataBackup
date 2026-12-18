@@ -38,6 +38,7 @@ let mainWindow = null;
 let tray = null;
 let isQuitting = false;
 let lastTrayNotificationSignature = null;
+let pendingTrayNotification = null;
 let lastExternalStatusSignature = null;
 let statusWatchTimer = null;
 let currentUpdateChannel = null;
@@ -746,17 +747,22 @@ function updateTrayStatus({ notify = false } = {}) {
     }
   ]));
 
-  const signature = `${summary.level}:${summary.title}:${summary.message}`;
-  if (
-    notify && config && getBackupFormat(config) === 1 &&
-    process.platform === "win32" &&
-    summary.level !== "good" &&
-    signature !== lastTrayNotificationSignature &&
-    Notification.isSupported()
-  ) {
-    lastTrayNotificationSignature = signature;
-    alerts.notify({title:summary.title, message:summary.message + ' Get help in DataSafe.'});
+  if (!config || getBackupFormat(config) !== 1 || process.platform !== "win32") return;
+  if (summary.level === "good") {
+    pendingTrayNotification = null;
+    lastTrayNotificationSignature = null;
+    return;
   }
+  const signature = JSON.stringify([config.destination.id, summary.level, summary.title, summary.message]);
+  if (!notify || signature === lastTrayNotificationSignature || signature === pendingTrayNotification?.signature) return;
+  const pending = {signature};
+  pendingTrayNotification = pending;
+  alerts.notify({title:summary.title, message:summary.message + ' Get help in DataSafe.'}).then(accepted => {
+    // Recovery or a newer alert supersedes even a late acceptance.
+    if (pendingTrayNotification !== pending) return;
+    pendingTrayNotification = null;
+    if (accepted) lastTrayNotificationSignature = signature;
+  });
 }
 
 function ensureTray() {
