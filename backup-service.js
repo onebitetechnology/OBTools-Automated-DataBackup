@@ -1,4 +1,35 @@
 const { getBackupFormat, normalizeBackupDestination } = require('./backup-format');
+const { createHash } = require('node:crypto');
+
+function sourceFingerprint(config) {
+  return createHash('sha256').update(JSON.stringify(config.jobs.filter(job => job.enabled))).digest('hex');
+}
+
+function verifiedScan(result, before, fresh, own, config, operation, now) {
+  const verified = Date.parse(result.verifiedAt);
+  const started = Date.parse(operation.startedAt);
+  // Current repositories have no commit clock. Never substitute manifest
+  // creation time; only the worker can attest when verification finished.
+  if (!Number.isFinite(verified) || new Date(verified).toISOString() !== result.verifiedAt ||
+      verified < started || verified > now.getTime() ||
+      (own.committedAt ?? null) !== result.committedAt) return null;
+  if (result.committedAt !== null) {
+    const committed = Date.parse(result.committedAt);
+    if (!Number.isFinite(committed) || committed < started || committed > verified) return null;
+  }
+  if (result.outcome !== 'committed' || !result.freshScan || result.failureCode !== null ||
+      result.scanCounts?.sourceErrors !== 0 || !Array.isArray(result.warnings) || result.warnings.length ||
+      !Array.isArray(fresh.warnings) || fresh.warnings.length || fresh.state !== 'committed') return null;
+  if (before.catalog.destinationId !== operation.destinationId || fresh.destinationId !== operation.destinationId ||
+      !own.computerId || !own.folderName || (before.catalog.currentComputerId && before.catalog.currentComputerId !== own.computerId) ||
+      before.catalog.repositories.some(repo => repo.currentTransactionId === result.transactionId ||
+        (repo.ownedByCurrentComputer && repo.folderName !== own.folderName)) ||
+      before.lastCommitted?.transactionId === result.transactionId || before.lastClean?.transactionId === result.transactionId) return null;
+  return { destinationId: operation.destinationId, operationId: operation.operationId,
+    computerId: own.computerId, folderName: own.folderName, volumeUniqueId: config.destination.volumeUniqueId,
+    currentManifestId: own.currentManifestId, transactionId: result.transactionId,
+    sourceFingerprint: sourceFingerprint(config), committedAt: result.committedAt, verifiedAt: result.verifiedAt };
+}
 
 const clone = value => value == null ? value : structuredClone(value);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -37,7 +68,7 @@ function createBackupService(ports) {
     const id = config.destination.id;
     if (!records.has(id)) {
       const saved = (await ports.readStatus()).appBackups?.[id];
-      records.set(id, { lastAttempt: clone(saved?.lastAttempt || null), lastCommitted: clone(saved?.lastCommitted || null) });
+      records.set(id, { lastAttempt: clone(saved?.lastAttempt || null), lastCommitted: clone(saved?.lastCommitted || null), lastClean: clone(saved?.lastClean || null) });
     }
     return records.get(id);
   }
@@ -158,11 +189,14 @@ function createBackupService(ports) {
       return getState({ refresh: true });
     });
   }
-  async function persistAttempt(config, result) {
-    const record = await recordFor(config);
+  async function persistAttempt(config, result, committed, clean) {
+    const record = clone(await recordFor(config));
+    if (committed) record.lastCommitted = committed;
+    if (clean) record.lastClean = clean;
     record.lastAttempt = { ...clone(result), attemptedAt: activeOperation.startedAt };
     const status = await ports.readStatus();
     await ports.writeStatus({ ...status, appBackups: { ...status.appBackups, [config.destination.id]: clone(record) } });
+    records.set(config.destination.id, record);
   }
   async function runBackup({ allowNewDestination = false } = {}) {
     return serialize(async () => {
@@ -172,7 +206,7 @@ function createBackupService(ports) {
       const operationId = ports.newId(), destinationId = config.destination.id;
       activeOperation = { operationId, destinationId, backupFormatVersion: 2, startedAt: ports.now().toISOString(), phase: 'starting' };
       let result = { schema: 'datasafe.app-backup-result', formatVersion: 1, operationId, destinationId, backupFormatVersion: 2, outcome: 'blocked', transactionId: null, committedAt: null, recoveryAction: 'none', scanCounts: null, copyBytes: null, historyCounts: null, warnings: [], message: '' };
-      let workerStarted = false, previousRepository = null;
+      let workerStarted = false, previousRepository = null, committed = null, clean = null;
       try {
         compatibleSources(config);
         const before = await getState({ refresh: true });
@@ -197,6 +231,9 @@ function createBackupService(ports) {
           throw new Error('Worker result is missing or does not match this operation and destination.');
         }
         result = clone(data);
+        result.freshScan = data.freshScan === true;
+        result.failureCode = data.failureCode == null ? null :
+          ['source', 'failed', 'warning', 'busy', 'blocked'].includes(data.failureCode) ? data.failureCode : 'failed';
         const fresh = await refreshCatalog(config, true);
         if (!await selected(config)) return getState();
         if (['committed', 'committed-with-warning'].includes(result.outcome)) {
@@ -212,8 +249,9 @@ function createBackupService(ports) {
               (result.committedAt != null && result.committedAt !== own.committedAt)) {
             result = { ...result, outcome: 'failed', message: 'Worker completion was not confirmed by the authoritative local repository catalog.' };
           } else {
-            const record = await recordFor(config);
-            record.lastCommitted = { destinationId, transactionId: own.currentTransactionId, committedAt: own.committedAt ?? null };
+            clean = verifiedScan(result, before, fresh, own, config, activeOperation, ports.now());
+            if (clean && !same(await ports.readConfig(), config)) clean = null;
+            committed = { destinationId, transactionId: own.currentTransactionId, committedAt: own.committedAt ?? null };
           }
         }
       } catch (error) { result = { ...result, outcome: workerStarted ? 'failed' : 'blocked', message: error.message }; }
@@ -222,7 +260,13 @@ function createBackupService(ports) {
       }
       try {
         if (await selected(config)) {
-          await persistAttempt(config, result);
+          result.freshScan = result.freshScan === true;
+          if (result.outcome !== 'committed') {
+            clean = null;
+            result.failureCode = result.outcome === 'committed-with-warning' ? 'warning' :
+              result.outcome === 'failed' && result.failureCode === 'source' ? 'source' : result.outcome;
+          }
+          await persistAttempt(config, result, committed, clean);
           if (await selected(config)) ports.publish({ operationId, destinationId, backupFormatVersion: 2, phase: result.outcome === 'committed' ? 'complete' : 'finished-with-issue', outcome: result.outcome, detail: result.message });
         }
       } finally { activeOperation = null; }
@@ -247,4 +291,4 @@ function createBackupService(ports) {
   return { getState, enrollIncrementalTest, runBackup, openLocation, saveConfig };
 }
 
-module.exports = { createBackupService };
+module.exports = { createBackupService, sourceFingerprint };

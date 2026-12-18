@@ -122,10 +122,20 @@ function Write-DataSafeAppBackupResult([string]$OperationId, $DestinationId, [st
   $parsedId = [guid]::Empty
   $correlation = if ([guid]::TryParseExact($OperationId, 'D', [ref]$parsedId) -and $parsedId -ne [guid]::Empty) { $OperationId } else { $null }
   $destinationCorrelation = $null
+  $counts = Get-DataSafeProperty $Status 'scanCounts'
+  $failureCode = switch ($Outcome) {
+    'committed' { $null }
+    'committed-with-warning' { 'warning' }
+    'blocked' { 'blocked' }
+    'busy' { 'busy' }
+    default { if ((Get-DataSafeProperty $counts 'sourceErrors' 0) -gt 0) { 'source' } else { 'failed' } }
+  }
   if ($DestinationId -is [string] -and [guid]::TryParseExact($DestinationId, 'D', [ref]$parsedId) -and $parsedId -ne [guid]::Empty) { $destinationCorrelation = $DestinationId }
   $result = [ordered]@{
     schema='datasafe.app-backup-result'; formatVersion=1; operationId=$correlation; destinationId=$destinationCorrelation
     backupFormatVersion=2; outcome=$Outcome
+    failureCode=$failureCode; freshScan=[bool](Get-DataSafeProperty $Status 'freshScan' $false)
+    verifiedAt=(Get-DataSafeProperty $Status 'verifiedAt')
     transactionId=(Get-DataSafeProperty $Status 'transactionId'); committedAt=$null
     recoveryAction=(Get-DataSafeProperty $Status 'recoveryAction' 'none')
     scanCounts=(Get-DataSafeProperty $Status 'scanCounts'); copyBytes=(Get-DataSafeProperty $Status 'copyBytes')

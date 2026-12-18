@@ -1214,8 +1214,9 @@ function reconcileStatusWithDisk(config, status) {
     // Legacy snapshot paths/status can never stand in for v2 commit evidence.
     const saved = status.appBackups?.[config.destination.id];
     return { ...defaultStatus(), ...status, recentSnapshots: [], snapshotCatalog: [],
-      lastBackupAt: saved?.lastCommitted?.committedAt ?? null,
-      lastBackupResult: saved?.lastAttempt?.outcome === 'committed' ? 'success'
+      lastBackupAt: saved?.lastClean?.verifiedAt ?? null,
+      lastBackupResult: saved?.lastAttempt?.outcome === 'committed'
+        ? (saved.lastClean?.operationId && saved.lastClean.operationId === saved.lastAttempt.operationId ? 'success' : 'warning')
         : saved?.lastAttempt?.outcome === 'committed-with-warning' ? 'warning'
         : saved?.lastAttempt ? 'error' : null,
       lastBackupMessage: saved?.lastAttempt?.message || 'Incremental beta: refresh the catalog to inspect this destination.' };

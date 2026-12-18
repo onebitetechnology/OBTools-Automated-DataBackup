@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createBackupService } = require('../backup-service');
+const { createBackupService, sourceFingerprint } = require('../backup-service');
 
 const copy = x => structuredClone(x);
 const legacy = { id: '11111111-1111-4111-8111-111111111111', driveLetter: 'F', baseFolder: 'Old Backups' };
@@ -31,6 +31,56 @@ function fixture(v2 = false) {
   return { ports, service: () => createBackupService(ports), get config() { return config; }, set config(c) { config = c; }, get status() { return status; }, events, tasks, opens, workerCalls, refreshes, makeCatalog };
 }
 const enroll = service => service.enrollIncrementalTest({ destinationId: legacy.id, confirmedManualTesting: true, confirmedLimitations: true });
+
+test('only a verified fresh transaction advances clean evidence across restarts', async () => {
+  const f = fixture(true), worker = f.ports.runWorker;
+  let sequence = 0, variant = 'clean';
+  f.ports.catalogReader.refresh = async config => {
+    const catalog = f.makeCatalog(config), own = catalog.repositories[0];
+    Object.assign(own, { folderName: 'repo', currentManifestId: 'hash' + sequence,
+      currentTransactionId: 'tx' + sequence, committedAt: null });
+    if (variant === 'pc' && sequence > 1) own.computerId = catalog.currentComputerId = 'other';
+    if (variant === 'stale' && sequence > 1) catalog.lastKnown = true;
+    if (variant === 'folder' && sequence > 1) own.folderName = 'replacement';
+    if (variant === 'catalog date' && sequence > 1) own.committedAt = '2099-01-01T00:00:00.000Z';
+    return catalog;
+  };
+  f.ports.runWorker = async args => {
+    const response = await worker(args), data = response.data;
+    if (variant !== 'repeat') sequence++;
+    Object.assign(data, { transactionId: 'tx' + sequence, freshScan: true, committedAt: null,
+      verifiedAt: timestamp, failureCode: null, scanCounts: { files: 0, directories: 0, sourceErrors: 0 } });
+    if (variant === 'absent') delete data.freshScan;
+    if (variant === 'recovery') Object.assign(data, { recoveryAction: 'committed', freshScan: false });
+    if (variant === 'warning') data.outcome = 'committed-with-warning';
+    if (variant === 'warnings') data.warnings = ['attention'];
+    if (variant === 'source') data.scanCounts.sourceErrors = 1;
+    if (variant === 'date') data.verifiedAt = null;
+    if (variant === 'future') data.verifiedAt = '2099-01-01T00:00:00.000Z';
+    if (variant === 'code') data.failureCode = 'untrusted text';
+    if (variant === 'changed jobs') f.config.jobs[0].path = 'C:\\different';
+    if (variant === 'catalog date') data.committedAt = '2099-01-01T00:00:00.000Z';
+    return response;
+  };
+  assert.equal((await f.service().getState()).lastClean, null);
+  const clean = (await f.service().runBackup()).lastClean;
+  assert.deepEqual(clean, { destinationId: beta.id, volumeUniqueId: 'volume-A', computerId: 'pc',
+    folderName: 'repo', currentManifestId: 'hash1', transactionId: 'tx1', committedAt: null,
+    verifiedAt: timestamp, sourceFingerprint: sourceFingerprint(f.config),
+    operationId: f.workerCalls[0].operationId });
+  assert.deepEqual((await f.service().getState()).lastClean, clean);
+  const baseline = copy(f.status);
+  for (variant of ['repeat', 'absent', 'recovery', 'warning', 'warnings', 'source', 'date', 'future', 'code', 'stale', 'pc', 'folder', 'catalog date', 'changed jobs']) {
+    sequence = 1;
+    await f.ports.writeStatus(baseline);
+    const state = await f.service().runBackup();
+    assert.deepEqual(state.lastClean, clean, variant);
+    assert.deepEqual(f.status.appBackups[beta.id].lastClean, clean, variant);
+    assert.notEqual(state.lastAttempt.failureCode, 'untrusted text');
+    if (variant === 'absent') assert.equal(state.lastAttempt.freshScan, false);
+  }
+  assert.notEqual(sourceFingerprint(f.config), clean.sourceFingerprint);
+});
 
 test('enrollment preserves legacy records, source choices and full previous automation', async () => {
   const f = fixture(), before = copy(f.config), s = f.service(); await enroll(s);

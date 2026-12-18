@@ -551,7 +551,7 @@ function Invoke-IncrementalBackup($Config, $Status) {
   foreach ($field in @{
     backupFormatVersion = 2; scanCounts = [PSCustomObject]@{ files=0; directories=0; sourceErrors=0 }
     copyBytes = [long]0; historyCounts = [PSCustomObject]@{ previousVersions=0; deletedFiles=0 }
-    transactionId = $null; recoveryAction = 'none'; warnings = @()
+    transactionId = $null; recoveryAction = 'none'; warnings = @(); freshScan = $false; verifiedAt = $null
   }.GetEnumerator()) { $Status | Add-Member -NotePropertyName $field.Key -NotePropertyValue $field.Value -Force }
   $jobs = @($Config.jobs | Where-Object { $_.enabled })
   Test-BackupJobPlan $jobs -Incremental
@@ -616,6 +616,7 @@ function Invoke-IncrementalBackup($Config, $Status) {
   }
   if ($plan.BlockingErrors.Count -gt 0) { throw ($plan.BlockingErrors -join '; ') }
   if ($plan.DeletionReviewRequired) { throw 'DataSafe deletion review is required. Development incremental backups cannot bypass this safety check.' }
+  $Status.freshScan = $true
   $Status.transactionId = $plan.TransactionId
   $Status.historyCounts = [PSCustomObject]@{
     previousVersions=@($plan.Operations | Where-Object { $_.kind -ceq 'replace' -and $_.oldEntry.entryType -ceq 'file' }).Count
@@ -647,6 +648,7 @@ function Invoke-IncrementalBackup($Config, $Status) {
 
 function Complete-IncrementalStatus($Status, $Repository, $Result) {
   if ($Result.FinalState -cne 'committed') { throw 'DataSafe incremental transaction did not commit.' }
+  if ($Status.freshScan) { $Status.verifiedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ') }
   $Status.lastBackupAt = (Get-Date).ToString('o')
   $Status | Add-Member lastBackupAttemptAt $Status.lastBackupAt -Force
   $Status.lastBackupResult = if ($Status.warnings.Count) { 'warning' } else { 'success' }

@@ -73,6 +73,10 @@ test('actual copied worker connects to the app service', { timeout: 600000, skip
     authority = await h.confirm(state);
     const unchangedResult = state.lastAttempt;
     assert.equal(unchangedResult.copyBytes, 0);
+    assert.equal(unchangedResult.freshScan, true);
+    assert.equal(unchangedResult.failureCode, null);
+    assert.equal(state.lastClean.transactionId, authority.pointer.transactionId);
+    assert.ok(Number.isFinite(Date.parse(state.lastClean.verifiedAt)));
     assert.deepEqual(h.latestBytes(), h.sourceBytes());
     assert.equal(Object.keys(h.bytes(authority.repository.HistoryRoot)).length, 0);
   });
@@ -135,6 +139,7 @@ test('actual copied worker connects to the app service', { timeout: 600000, skip
     h.writeConfig({ ...config, jobs: [{ ...config.jobs[0], path: h.owned('missing-source') }] });
     const missing = await h.run();
     assert.equal(missing.lastAttempt.outcome, 'failed'); assert.equal(missing.lastAttempt.scanCounts.sourceErrors, 1);
+    assert.equal(missing.lastAttempt.failureCode, 'source');
     assert.deepEqual(missing.lastCommitted, prior); assert.deepEqual(fs.readFileSync(h.pointerPath()), pointerBefore);
     h.writeConfig(config);
     const a = fs.readFileSync(path.join(h.source, 'a.txt')), c = fs.readFileSync(path.join(h.source, 'c.txt'));
@@ -155,6 +160,8 @@ test('actual copied worker connects to the app service', { timeout: 600000, skip
       const state = await h.run();
       const strict = await h.confirm(state, 'committed-with-warning');
       assert.equal(state.lastAttempt.recoveryAction, 'committed');
+      assert.equal(state.lastAttempt.freshScan, false);
+      assert.notEqual(state.lastClean.transactionId, ready.transactionId);
       assert.equal(state.lastCommitted.transactionId, ready.transactionId);
       assert.equal(strict.pointer.transactionId, ready.transactionId);
       assert.equal(state.catalog.repositories[0].state, 'recovery-required');
