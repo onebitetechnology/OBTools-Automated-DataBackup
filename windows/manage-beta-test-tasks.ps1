@@ -34,7 +34,15 @@ function Test-OwnedBetaTask($Task,[string]$Name) {
     }
     if ($sid -cne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { return $false }
     $actions=@($Task.Actions)
-    if ($actions.Count -ne 1 -or [string]$actions[0].Execute -ine 'wscript.exe') { return $false }
+    if ($actions.Count -ne 1) { return $false }
+    # The October 16 local hotfix updated exactly four tasks. Keep its
+    # absolute host and quoted switches paired; never match by basename.
+    if ($Name -ne 'OneBiteBackupCatchUp' -and [string]$actions[0].Execute -ieq (Join-Path ([Environment]::SystemDirectory) 'wscript.exe')) {
+      $hotfix='//B //NoLogo "{0}" "{1}" "-ConfigPath" "{2}" "-StatusPath" "{3}"' -f (Join-Path $ScriptRoot 'DataSafeTaskRunner.vbs'),(Join-Path $ScriptRoot $workers[$Name]),$ConfigPath,$StatusPath
+      if ($Name -eq 'OneBiteBackupCloudHealth') { $hotfix+=' "-Notify"' }
+      return ([string]$actions[0].Arguments -ieq $hotfix)
+    }
+    if ([string]$actions[0].Execute -ine 'wscript.exe') { return $false }
     $expected='//B //NoLogo "{0}" "{1}" -ConfigPath "{2}" -StatusPath "{3}"' -f (Join-Path $ScriptRoot 'DataSafeTaskRunner.vbs'),(Join-Path $ScriptRoot $workers[$Name]),$ConfigPath,$StatusPath
     if ($Name -eq 'OneBiteBackupCatchUp') { $expected+=' -ScriptRoot "'+$ScriptRoot+'"' }
     if ($Name -eq 'OneBiteBackupCloudHealth') { $expected+=' -Notify' }

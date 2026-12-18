@@ -1789,6 +1789,15 @@ select:focus {
   word-break: break-word;
 }
 
+#result-modal-details {
+  max-height: 12rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+}
+#result-modal-details summary { cursor: pointer; }
+#result-modal-diagnostic { white-space: pre-wrap; }
+
 .result-list {
   margin: 0;
 }

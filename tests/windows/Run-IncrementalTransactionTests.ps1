@@ -111,6 +111,23 @@ try {
       Assert-True ((Read-DataSafeCurrentPointer $f.Repo).transactionId -eq $tx.transactionId) 'Wrong committed pointer.'
     }
   }
+  Test-Case 'exFAT accepts exact upward rounding but not arbitrary drift or changed bytes' {
+    $f=New-Fixture
+    $path=Join-Path $f.Source 'a.txt'
+    $entry=@($f.Manifest.entries | Where-Object entryType -eq 'file')[0]
+    $entry.modifiedUtc='2026-12-17T13:12:02.9655209Z'
+    $rounded=[datetime]::Parse('2026-12-17T13:12:04Z').ToUniversalTime()
+    [IO.File]::SetLastWriteTimeUtc($path,$rounded)
+    Assert-True (Test-DataSafeTransactionObject $path $entry -Metadata -TimestampToleranceTicks 100000) 'Rejected Windows exFAT rounded time.'
+    Assert-True (-not (Test-DataSafeTransactionObject $path $entry -Metadata)) 'NTFS accepted rounding.'
+    foreach ($bad in @($rounded.AddSeconds(-1),$rounded.AddSeconds(-2),$rounded.AddSeconds(2))) {
+      [IO.File]::SetLastWriteTimeUtc($path,$bad)
+      Assert-True (-not (Test-DataSafeTransactionObject $path $entry -Metadata -TimestampToleranceTicks 100000)) 'Unexpected drift accepted.'
+    }
+    Write-TestFile $path 'xyz'
+    [IO.File]::SetLastWriteTimeUtc($path,$rounded)
+    Assert-True (-not (Test-DataSafeTransactionObject $path $entry -Metadata -TimestampToleranceTicks 100000)) 'Wrong bytes accepted.'
+  }
   Test-Case 'transaction UUID case normalizes before canonical pointer publication' {
     $f=New-Fixture; $f.Plan.TransactionId=$f.Plan.TransactionId.ToUpperInvariant()
     $tx=Start-Transaction $f; $null=Stage-DataSafeTransaction $tx

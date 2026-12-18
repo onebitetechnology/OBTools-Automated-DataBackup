@@ -56,7 +56,7 @@ test('partial history is not a dated complete snapshot; unchanged does not incre
   f.lastAttempt = { destinationId, backupFormatVersion: 2, outcome: 'committed', transactionId: 'tx-A', committedAt: null, copyBytes: 0 };
   const unchanged = view.projectBackupView(f);
   assert.equal(unchanged.snapshotCount, 1); assert.equal(initial.snapshotCount, 1);
-  assert.match(unchanged.message, /no file content needed copying/i); assert.match(unchanged.message, /still.*verification I\/O/i);
+  assert.match(unchanged.message, /no file content needed copying/i); assert.match(unchanged.message, /still.*check/i);
   assert.match(unchanged.backupTimeLabel, /backup created/i); assert.doesNotMatch(unchanged.backupTimeLabel, /completed|committed at/i);
 });
 // Break caught: same-kind groups lose their dates, making recovery navigation ambiguous.
@@ -78,6 +78,26 @@ test('same-kind history groups retain distinguishable producer labels as text wi
 });
 
 // Break caught: latest failure/warning losing the last committed identity or inventing success.
+test('interrupted backups only recommend Run backup when available', () => {
+  const f = fixture();
+  f.catalog.state = f.catalog.repositories[0].state = 'recovery-required';
+  assert.match(view.projectBackupView(f).message, /Run backup.*recover/i);
+  f.catalog.repositories[0].capabilities.manualBackup = false;
+  assert.doesNotMatch(view.projectBackupView(f).message, /Run backup|catalog-authorized/i);
+  assert.match(view.projectBackupView(f).message, /support|contact/i);
+});
+test('confirmed scan explains where earlier files went without worker paths', () => {
+  const f = fixture();
+  f.lastAttempt = { destinationId, backupFormatVersion: 2, outcome: 'committed', transactionId: 'tx-A',
+    copyBytes: 25, message: 'Incremental backup completed and verified to E:\\DataSafe Backups\\PC',
+    scanCounts: { files: 2, added: 0, contentChanged: 1, metadataChanged: 0, unchanged: 1 },
+    historyCounts: { previousVersions: 1, deletedFiles: 1 } };
+  const { message } = view.projectBackupView(f);
+  assert.match(message, /Earlier Versions.*1 previous version.*1 deleted file/i);
+  assert.doesNotMatch(message, /E:\\|I\/O/);
+  f.lastAttempt.transactionId = 'stale';
+  assert.doesNotMatch(view.projectBackupView(f).message, /1 deleted file/);
+});
 test('warning, rollback and failed attempt retain authoritative latest backup', () => {
   for (const [outcome, recoveryAction, title] of [['committed-with-warning', 'retained', /saved.*attention/i], ['failed', 'rolledBack', /rolled back/i], ['failed', 'none', /needs attention/i], ['busy', 'none', /already running/i]]) {
     const f = fixture(); f.lastAttempt = { destinationId, backupFormatVersion: 2, outcome, recoveryAction, message: 'Check the drive', warnings: ['Cleanup evidence retained'] };
@@ -232,6 +252,31 @@ test('untagged stale status notifications do not import v2 success into a select
   const h = renderer(f); await settle();
   h.subscriptions.status({ status: { lastBackupResult: 'success', lastBackupAt: '2099-01-01', recentSnapshots: ['old-v2-success'] } }); await settle();
   assert.equal(h.node('snapshot-count').textContent, '0'); assert.equal(h.run('state.status.lastBackupAt'), undefined);
+});
+test('setup and backup errors keep raw IPC diagnostics out of the dashboard and reset details', async () => {
+  const f = fixture(); f.config.destination.backupFormatVersion = 1; f.catalog.backupFormatVersion = 1; f.catalog.volumeMatch = null;
+  f.config.jobs = [{ id: 'sample', enabled: true, path: 'C:\\sample', type: 'folder' }];
+  const h = renderer(f); await settle();
+  const raw = "Error invoking remote method 'beta:enroll-incremental': Error: Automation pause is incomplete; legacy remains selected. OneBiteBackupRun: current ownership is not verified.";
+  h.api.enrollIncrementalTest = async () => { throw new Error(raw); };
+  h.node('beta-confirm-manual').checked = h.node('beta-confirm-limitations').checked = true;
+  h.run('renderStatus()');
+  await h.node('enroll-incremental').click();
+  const message = h.node('result-modal-message');
+  assert.match(message.textContent, /verify.*scheduled tasks/i);
+  assert.doesNotMatch(message.textContent, /OneBite|remote method/);
+  const details = h.node('result-modal-details');
+  assert.equal(details.hidden, false); assert.equal(details.open, false);
+  assert.equal(h.node('result-modal-diagnostic').textContent, raw);
+  details.open = true;
+  h.api.runBackup = async () => { throw new Error("Error invoking remote method 'backup:run': TypeError: Cannot read properties of null"); };
+  await h.run("invokeAction('/api/run-backup', { skipSave: true })");
+  assert.match(message.textContent, /try again/i);
+  assert.doesNotMatch(h.node('protection-message').textContent + message.textContent, /TypeError|remote method/);
+  assert.equal(details.open, false);
+  assert.match(h.node('result-modal-diagnostic').textContent, /TypeError/);
+  h.run("showResultModal({title:'Done', message:'OK'})");
+  assert.equal(details.hidden, true); assert.equal(h.node('result-modal-diagnostic').textContent, '');
 });
 test('renderer enrollment requires both confirmations and compatible jobs; browse sends IDs only', async () => {
   const f = fixture(); f.config.destination.backupFormatVersion = 1; f.catalog.backupFormatVersion = 1; f.catalog.volumeMatch = null; f.config.jobs = [{ id: 'sample', enabled: true, path: 'C:\\sample', type: 'folder' }];

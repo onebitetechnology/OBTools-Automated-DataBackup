@@ -95,6 +95,25 @@ test('actual v2 worker adapter correlates arguments and withholds complete on bu
   const worker = h.calls.find(c => c.script === 'backup-engine.ps1'); assert.ok(worker.args.includes('-ManualBetaRun')); assert.ok(worker.args.includes('-AppOperationId')); assert.notEqual(worker.supplied, h.configPath); assert.equal(fs.existsSync(worker.supplied), false);
   assert.equal(h.events.some(e => e.channel === 'backup:progress' && e.payload.phase === 'complete'), false);
 });
+test('selecting an update channel never offers a lower version', async t => {
+  const h = harness(t);
+  const updater = Object.assign(new EventEmitter(), { allowDowngrade: false });
+  // electron-updater enables downgrades on every channel assignment.
+  Object.defineProperty(updater, 'channel', { set() { this.allowDowngrade = true; } });
+  h.context.testUpdater = updater;
+  vm.runInContext('app.isPackaged = true; autoUpdaterConfigured = true; autoUpdater = testUpdater;', h.context);
+  for (const channel of ['beta', 'latest', 'beta']) {
+    vm.runInContext(`configureAutoUpdates({ updates: { channel: '${channel}' } })`, h.context);
+    assert.equal(updater.allowDowngrade, false);
+  }
+});
+test('normal renderer null payload starts a manual backup without authorizing another drive', async t => {
+  const h = harness(t);
+  await h.invoke('backup:run', null);
+  const worker = h.calls.find(c => c.script === 'backup-engine.ps1');
+  assert.ok(worker.args.includes('-ManualBetaRun'));
+  assert.ok(!worker.args.includes('-AllowNewDestination'));
+});
 test('status watcher uses cached v2 view without launching catalog or projecting legacy snapshots', async t => {
   const h = harness(t); await h.invoke('state:get'); const before = h.calls.length;
   vm.runInContext('syncExternalStatus({ publish: true })', h.context); assert.equal(h.calls.length, before);

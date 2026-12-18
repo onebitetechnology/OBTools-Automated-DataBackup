@@ -60,9 +60,15 @@
     if (attempt?.outcome === "committed") {
       if (confirmed && (summary || !attempt.recoveryAction || attempt.recoveryAction === "none")) {
         title = "Your backup is up to date";
-        message = (attempt.message || message) + summary;
+        message = summary ? summary.trim() : message;
+        const history = [];
+        for (const [key, label] of [["previousVersions", "previous version"], ["deletedFiles", "deleted file"]]) {
+          const n = attempt.historyCounts?.[key];
+          if (summary && Number.isSafeInteger(n) && n > 0) history.push(`${n} ${label}${n === 1 ? "" : "s"}`);
+        }
+        if (history.length) message += ` Earlier Versions now includes ${history.join(" and ")}.`;
         if (attempt.copyBytes === 0 && !attempt.scanCounts?.added && !attempt.scanCounts?.contentChanged) {
-          message += " No file content needed copying; checking files can still perform verification I/O.";
+          message += " No file content needed copying. DataSafe still checks your files for changes.";
         }
       } else {
         tone = "warning";
@@ -86,7 +92,10 @@
       tone = "warning";
       message = current?.lastKnown ? "Last-known history only. Reconnect the selected drive and refresh before browsing or backing up." : "Refresh the selected drive. No connected, volume-matched catalog is confirmed.";
     } else if (["invalid", "recovery-required"].includes(current.state) && attempt?.outcome !== "committed-with-warning") {
-      title = "Backup needs attention"; tone = "warning"; message = "The repository needs review or recovery. Only catalog-authorized actions are available.";
+      title = "Backup interrupted"; tone = "warning";
+      message = own?.state === "recovery-required" && own.capabilities?.manualBackup
+        ? "Keep the drive connected and select Run backup to recover the unfinished backup."
+        : "Leave the backup files in place and contact One Bite Technology for help.";
     }
     if (operation && connected) { title = "Backup in progress"; tone = "warning"; message = "Manual incremental backup. Elapsed time is shown; a copy ETA is not available."; }
     const backupTimeLabel = own?.committedAt ? `Committed at: ${own.committedAt}` : own?.backupCreatedAt ? `Backup created: ${own.backupCreatedAt} (not a completion time)` : "Completion time unavailable";

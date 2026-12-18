@@ -144,6 +144,23 @@ try {
       Assert-True ($r.confirmedPaused -and $global:BetaAutomationtasks.Count -eq 0) "Legitimate resolved principal rejected: $principal"
     }
   }
+  Test-Case 'OctoberHotfixRecognizedOnlyWithExactHostAndQuotedOptions' {
+    Add-OwnedTasks
+    $global:BetaAutomationtasks.Remove('OneBiteBackupCatchUp')
+    foreach ($task in $global:BetaAutomationtasks.Values) {
+      $action=$task.Actions[0]
+      $action.Execute="$env:SystemRoot\System32\wscript.exe"
+      $action.Arguments=$action.Arguments.Replace(' -ConfigPath ',' "-ConfigPath" ').Replace(' -StatusPath ',' "-StatusPath" ').Replace(' -Notify',' "-Notify"')
+    }
+    $r=Invoke-Pause Inspect
+    Assert-True (@($r.tasks | Where-Object ownership -eq 'owned').Count -eq 4) 'Rejected genuine October hotfix actions.'
+    $global:BetaAutomationtasks.OneBiteBackupRun.Actions[0].Execute=Join-Path $bin 'wscript.exe'
+    $global:BetaAutomationtasks.OneBiteBackupReminder.Actions[0].Execute='wscript.exe'
+    $global:BetaAutomationtasks.OneBiteBackupCloudHealth.Actions[0].Arguments+=' -extra'
+    $global:BetaAutomationtasks.OneBiteBackupIntegrity.Actions[0].Arguments=$global:BetaAutomationtasks.OneBiteBackupIntegrity.Actions[0].Arguments.Replace($configPath,$configPath+'.other')
+    $r=Invoke-Pause -Confirmed
+    Assert-True (@($r.tasks | Where-Object ownership -eq 'foreign').Count -eq 4 -and $global:BetaAutomationmutations.Count -eq 0 -and -not $r.confirmedPaused) 'Modified or accepted an unverified hotfix action.'
+  }
   Test-Case 'ForeignTaskNeverRemoved' {
     foreach ($kind in @('principal','unresolvable','suffix','action','config','status','extra-action','path','host')) {
       Reset-Fakes; Add-OwnedTasks; $task=$global:BetaAutomationtasks.OneBiteBackupRun

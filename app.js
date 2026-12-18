@@ -123,6 +123,8 @@ const el = {
   resultModal: document.getElementById("result-modal"),
   resultModalTitle: document.getElementById("result-modal-title"),
   resultModalMessage: document.getElementById("result-modal-message"),
+  resultDetails: document.getElementById("result-modal-details"),
+  resultDiagnostic: document.getElementById("result-modal-diagnostic"),
   resultProgressShell: document.getElementById("result-progress-shell"),
   resultProgressBar: document.getElementById("result-progress-bar"),
   resultProgressLabel: document.getElementById("result-progress-label"),
@@ -887,7 +889,25 @@ function summarizeActionMessage(message) {
   return primaryLine || raw;
 }
 
-function showResultModal({ title, message, list = [], secondaryAction = null, hideClose = false, closeLabel = "Close", progress = null }) {
+function backupErrorSummary(diagnostic, setup = false) {
+  if (setup && diagnostic.includes("Automation pause is incomplete")) {
+    return diagnostic.includes("ownership is not verified")
+      ? "DataSafe couldn’t verify its scheduled tasks. Setup stopped. Contact One Bite Technology for help."
+      : "DataSafe couldn’t turn off all automatic tasks. Wait for any backup to finish, then try again.";
+  }
+  if (setup && diagnostic.includes("automation remains paused")) {
+    return "Automatic backups are off. Reopen DataSafe to check whether setup finished.";
+  }
+  const text = diagnostic.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "");
+  if (text && text.length <= 160 && !/Error:|Exception|\n|\bIPC\b/i.test(text)) return text;
+  return setup ? "DataSafe couldn’t confirm setup. Check the backup drive and try again."
+    : "DataSafe couldn’t confirm this backup. Try again. If it happens again, contact One Bite Technology.";
+}
+
+function showResultModal({ title, message, diagnostic = "", list = [], secondaryAction = null, hideClose = false, closeLabel = "Close", progress = null }) {
+  el.resultDetails.open = false;
+  el.resultDetails.hidden = !diagnostic || diagnostic === message;
+  el.resultDiagnostic.textContent = el.resultDetails.hidden ? "" : diagnostic;
   el.resultModalTitle.textContent = title;
   el.resultModalMessage.textContent = message;
   renderResultProgress(progress);
@@ -2001,7 +2021,7 @@ async function enrollIncrementalTest() {
     clearBackupSelection();
     state.config = normalizeConfig(payload.config); state.status = normalizeStatus(payload.status);
     applyBackupProjection(payload); renderConfig(); renderStatus();
-    showResultModal({ title: "Incremental Beta Ready", message: "Automation pause was confirmed. Your separate Legacy record and prior automation choices were retained. Run manual sample backups; browse ordinary files for recovery." });
+    showResultModal({ title: "Incremental Beta Ready", message: "Automatic tasks are off. Your previous settings are saved. Select Run backup to copy your sample files." });
   } finally { el.betaConfirmManual.checked = false; el.betaConfirmLimitations.checked = false; setActionButtonsDisabled(false); }
 }
 
@@ -2902,7 +2922,7 @@ async function invokeAction(path, options = {}) {
       state.backupTiming = null;
       if (isIncremental()) {
         const view = backupView();
-        showResultModal({ title: view.title, message: view.message, list: [view.backupTimeLabel, view.limitations] });
+        showResultModal({ title: view.title, message: view.message });
         return;
       }
       const success = state.status.lastBackupResult === "success";
@@ -2922,7 +2942,8 @@ async function invokeAction(path, options = {}) {
     el.backupStatusCard.classList.remove("status-good", "status-warning");
     el.backupStatusCard.classList.add("status-error");
     el.protectionState.textContent = "Action Failed";
-    el.protectionMessage.textContent = error.message;
+    const diagnostic = String(error?.message || error || "");
+    el.protectionMessage.textContent = path === "/api/run-backup" ? backupErrorSummary(diagnostic) : diagnostic;
 
     if (path === "/api/check-cloud") {
       el.cloudSummary.textContent = error.message;
@@ -2939,7 +2960,7 @@ async function invokeAction(path, options = {}) {
       stopBackupProgressTimer();
       state.backupProgress = null;
       state.backupTiming = null;
-      showResultModal({ title: "Backup Needs Attention", message: error.message });
+      showResultModal({ title: "Backup Needs Attention", message: el.protectionMessage.textContent, diagnostic });
     }
   } finally {
     if (path !== "/api/run-backup") {
@@ -3266,7 +3287,10 @@ function clearHeaderLogo() {
 el.saveConfig.addEventListener("click", saveConfig);
 el.betaConfirmManual?.addEventListener("change", renderBetaControls);
 el.betaConfirmLimitations?.addEventListener("change", renderBetaControls);
-el.enrollIncremental?.addEventListener("click", () => enrollIncrementalTest().catch(error => showResultModal({ title: "Incremental Setup Needs Attention", message: error.message })));
+el.enrollIncremental?.addEventListener("click", () => enrollIncrementalTest().catch(error => {
+  const diagnostic = String(error?.message || error || "");
+  showResultModal({ title: "Incremental Setup Needs Attention", message: backupErrorSummary(diagnostic, true), diagnostic });
+}));
 el.refreshBackups?.addEventListener("click", () => refreshBackupCatalog().catch(error => showResultModal({ title: "History Needs Attention", message: error.message })));
 el.knownDestinationSelect?.addEventListener("change", () => switchPrimaryDestination(el.knownDestinationSelect.value).catch(error => showResultModal({ title: "Destination Needs Attention", message: error.message })));
 el.runBackup.addEventListener("click", () => {

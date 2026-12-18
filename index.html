@@ -103,7 +103,7 @@
                 <details class="beta-enrollment">
                   <summary>Incremental beta test</summary>
                   <p id="beta-summary" class="hint">Refresh the selected drive before enrollment.</p>
-                  <label class="checkbox"><input id="beta-confirm-manual" type="checkbox"><span>Use manual testing: pause automatic backups, reminders and cloud checks, retaining my prior choices.</span></label>
+                  <label class="checkbox"><input id="beta-confirm-manual" type="checkbox"><span>Use manual backups only. DataSafe will remove its Windows tasks for backups, reminders and checks. Your settings stay saved, but you’ll need to reinstall the tasks to resume automatic backups.</span></label>
                   <label class="checkbox"><input id="beta-confirm-limitations" type="checkbox"><span>I selected compatible sample sources and understand recovery is browse-only. No automatic retention, migration or full point-in-time restore.</span></label>
                   <button id="enroll-incremental" class="secondary" type="button" disabled>Start incremental beta test</button>
                 </details>
@@ -606,6 +606,10 @@
       <section class="terms-modal result-modal">
         <h2 id="result-modal-title">Action Result</h2>
         <p id="result-modal-message" class="terms-intro">Details will appear here.</p>
+        <details id="result-modal-details" hidden>
+          <summary>Technical details</summary>
+          <p id="result-modal-diagnostic"></p>
+        </details>
         <div id="result-progress-shell" class="result-progress-shell" hidden>
           <div class="result-progress-track">
             <div id="result-progress-bar" class="result-progress-bar"></div>

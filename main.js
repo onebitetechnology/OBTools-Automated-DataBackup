@@ -2217,6 +2217,8 @@ function configureAutoUpdates(configOverride = null) {
   const channelChanged = currentUpdateChannel !== desiredChannel;
   currentUpdateChannel = desiredChannel;
   autoUpdater.channel = desiredChannel;
+  // electron-updater re-enables downgrades whenever channel is assigned.
+  autoUpdater.allowDowngrade = false;
   autoUpdater.allowPrerelease = desiredChannel === "beta";
 
   if (channelChanged || !updateStatus.supported) {
@@ -2670,7 +2672,7 @@ ipcMain.handle("restore:run", async (_event, payload = {}) => {
 
 ipcMain.handle("backup:run", (_event, options = {}) => withMainBackupOperation(async () => {
   if (getBackupFormat(readJson(dataPaths().configPath)) === 2) {
-    return appStateWithBackup(await backupService.runBackup({ allowNewDestination: Boolean(options.allowNewDestination || options.forceNewDestination) }));
+    return appStateWithBackup(await backupService.runBackup({ allowNewDestination: options?.allowNewDestination === true || options?.forceNewDestination === true }));
   }
   writeLauncherLog("IPC backup:run received.");
   writeRuntimeLog("Backup run requested.");

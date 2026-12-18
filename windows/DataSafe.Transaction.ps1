@@ -586,6 +586,16 @@ function Read-DataSafeCurrentPointer($Repository) {
   } catch { throw "DataSafe current pointer is invalid: $($_.Exception.Message)" }
 }
 
+function Test-DataSafeStoredTimestamp([datetime]$Actual,[datetime]$Expected,[long]$Tolerance) {
+  $delta=$Actual.Ticks-$Expected.Ticks
+  if ([Math]::Abs($delta) -le $Tolerance) { return $true }
+  # Some Windows exFAT volumes round SetLastWriteTimeUtc up to the next
+  # even second. Accept only that exact result, including during recovery.
+  # Preserve the validated 10 ms exFAT policy in existing journals.
+  return ($Tolerance -eq 100000 -and $delta -gt 0 -and $delta -lt 20000000 -and
+          ($Actual.Ticks % 20000000) -eq 0)
+}
+
 function Test-DataSafeTransactionObject([string]$Path, $Entry, [switch]$Metadata, [long]$TimestampToleranceTicks = 0) {
   Assert-DataSafeNoReparsePath $Path
   if ($null -eq $Entry) { return (-not (Test-DataSafeFile $Path) -and -not (Test-DataSafeDirectory $Path)) }
@@ -601,7 +611,7 @@ function Test-DataSafeTransactionObject([string]$Path, $Entry, [switch]$Metadata
     $expected = [datetime]::ParseExact($Entry.modifiedUtc, 'o', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
     $actual = [IO.File]::GetLastWriteTimeUtc($extended)
     if ((ConvertTo-DataSafePortableAttributes ([long][IO.File]::GetAttributes($extended)) ($Entry.entryType -ceq 'directory')) -ne $Entry.attributes -or
-        [Math]::Abs($actual.Ticks - $expected.Ticks) -gt $TimestampToleranceTicks) { return $false }
+        -not (Test-DataSafeStoredTimestamp $actual $expected $TimestampToleranceTicks)) { return $false }
   }
   return $true
 }
@@ -1029,7 +1039,7 @@ function Assert-DataSafeMutationIntentState($Owner) {
     $new=[datetime]::ParseExact($target.Entry.modifiedUtc,'o',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::RoundtripKind)
     $clear=ConvertTo-DataSafePortableAttributes 128 ($target.Entry.entryType -ceq 'directory')
     if (-not ((($attrs -eq $i.before.attributes -or $attrs -eq $clear) -and [Math]::Abs($time.Ticks-$prior.Ticks) -le $tol) -or
-        (($attrs -eq $clear -or $attrs -eq $target.Entry.attributes) -and [Math]::Abs($time.Ticks-$new.Ticks) -le $tol))) { throw 'DataSafe metadata intent has an unexpected intermediate state.' }
+        (($attrs -eq $clear -or $attrs -eq $target.Entry.attributes) -and (Test-DataSafeStoredTimestamp $time $new $tol)))) { throw 'DataSafe metadata intent has an unexpected intermediate state.' }
   }
 }
 
