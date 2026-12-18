@@ -35,7 +35,7 @@ public sealed class RecoveryTree : IDisposable {
         Info i;
         if(h.IsInvalid || !GetFileInformationByHandle(h,out i)) throw new Win32Exception();
         if((i.attrs & 0x410)!=(directory?16:0) || (!directory && i.links!=1))
-            throw new InvalidDataException("Unsafe link or unexpected file type.");
+            throw new System.Security.SecurityException("Unsafe link or unexpected file type.");
         return i;
     }
     // FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT and either
@@ -54,7 +54,7 @@ public sealed class RecoveryTree : IDisposable {
             Status s; SafeFileHandle h;
             uint access=dir?0x1000a0u:(create?0x13019fu:0x120089u);
             int rc=NtCreateFile(out h,access,ref a,out s,IntPtr.Zero,0,dir?3:(create?0:1),
-                create?2:1,0x200020|(dir?1:64),IntPtr.Zero,0);
+                create?2:1,0x200020|(dir?1:(create?64:0)),IntPtr.Zero,0);
             if(rc<0) throw new IOException("Cannot open recovery item: "+rc.ToString("X"));
             try { Check(h,dir); return h; } catch { h.Dispose(); throw; }
         } finally { Marshal.FreeHGlobal(n.text); Marshal.FreeHGlobal(a.name); GC.KeepAlive(parent); }
@@ -112,9 +112,31 @@ public sealed class RecoveryTree : IDisposable {
             return new FileStream(Child(tree.root,path.Substring(split+1),false,false),FileAccess.Read);
         }
     }
-    public void Copy(string path,string folder,string leaf,long length,string sha256) {
+    // Never re-resolve a drive letter for copy input. Open one component
+    // at a time relative to the pinned repository. A changed directory
+    // boundary is fatal, unlike an individual missing or locked file.
+    FileStream OpenRelative(string relative) {
+        string[] parts=relative.Split('\\');
+        SafeFileHandle parent=root;
+        var ancestors=new List<SafeFileHandle>();
+        try {
+            try {
+                Check(root,true);
+                for(int i=0;i<parts.Length-1;i++) {
+                    parent=Child(parent,parts[i],true,false);
+                    ancestors.Add(parent);
+                }
+            } catch { Changed=true; throw; }
+            return new FileStream(Child(parent,parts[parts.Length-1],false,false),FileAccess.Read);
+        } catch(System.Security.SecurityException) {
+            Changed=true; throw;
+        } finally {
+            foreach(var h in ancestors) h.Dispose();
+        }
+    }
+    public void Copy(RecoveryTree source,string relative,string folder,string leaf,long length,string sha256) {
         SafeFileHandle parent=created["\\"+folder];
-        using(var input=Read(path)) {
+        using(var input=source.OpenRelative(relative)) {
             if(input.Length!=length) throw new InvalidDataException();
             using(var temp=Child(parent,"Incomplete-"+Guid.NewGuid().ToString("N")+".partial",false,true))
             using(var output=new FileStream(temp,FileAccess.ReadWrite))
@@ -321,13 +343,25 @@ function Invoke-DataSafeRecoveryPlan($Plan,[bool]$AllowPartial) {
   $issues.AddRange([string[]]$summary.issues)
   $source=$fresh.items[0].entry.physicalPath
   $base=$Plan.driveRoot.TrimEnd('\')+'\DataSafe Backups\'
-  $meta=$source.Substring(0,$source.IndexOf('\',$base.Length))+'\.datasafe'
+  $repository=$source.Substring(0,$source.IndexOf('\',$base.Length))
+  $meta=$repository+'\.datasafe'
+  $inputTree=$null
   $watch=$null
   try {
     if ($tree.Identity -cne $fresh.identity -or (Get-DataSafeRecoveryTargetVolume $Plan.targetParent) -ne $fresh.targetId -or
         (Get-DataSafeRecoveryVolume $Plan.driveRoot) -ne $index.volumeId) { throw 'Drive changed. Refresh and review again.' }
+    $inputTree=[RecoveryTree]::new($repository)
     $watch=[RecoveryTree]::new($meta)
     $tree.Monitor($meta)
+    # Establish authority while the metadata directory is pinned and watched.
+    # A completed change during the availability scan left no pending event.
+    $confirmed=Get-DataSafeRecoveryIndex $Plan.driveRoot
+    $expected=$index.pcs | Where-Object computerId -eq $Plan.selection.computerId
+    $current=@($confirmed.pcs | Where-Object computerId -eq $Plan.selection.computerId)
+    if ($tree.Changed -or $confirmed.volumeId -ne $index.volumeId -or $current.Count -ne 1 -or
+        $current[0].state -ne 'ready' -or $current[0].authorityDigest -cne $expected.authorityDigest) {
+      throw 'Backup changed. Refresh and review again.'
+    }
     $tree.Make($fresh.name)
     try {
       foreach ($item in $fresh.items) {
@@ -338,9 +372,11 @@ function Invoke-DataSafeRecoveryPlan($Plan,[bool]$AllowPartial) {
         $folder=$path.Substring(0,$path.LastIndexOf('\'))
         $tree.Make($folder)
         try {
-          $tree.Copy($entry.physicalPath,$folder,$path.Substring($folder.Length+1),$entry.size,$entry.sha256)
+          $relative=$entry.physicalPath.Substring($repository.Length+1)
+          $tree.Copy($inputTree,$relative,$folder,$path.Substring($folder.Length+1),$entry.size,$entry.sha256)
           $verified++
         } catch {
+          if ($inputTree.Changed -or $tree.Changed) { throw 'Backup changed.' }
           $failed++
           if ($failed -le 100) { $issues.Add("$($item.relative) - Could not copy or verify. Check the drive, permissions and free space.") }
           if ((Get-DataSafeRecoveryVolume $Plan.driveRoot) -ne $index.volumeId -or
@@ -349,6 +385,9 @@ function Invoke-DataSafeRecoveryPlan($Plan,[bool]$AllowPartial) {
         $processed++
         if ($processed -eq $summary.fileCount -or $processed % 20 -eq 1) {
           Write-Host ('__OB_PROGRESS__:'+(@{processed=$processed;total=$summary.fileCount;verified=$verified;failed=$failed} | ConvertTo-Json -Compress))
+          if ($processed -lt $summary.fileCount -and (Get-DataSafeRecoveryVolume $Plan.driveRoot) -ne $index.volumeId) {
+            throw 'Drive changed.'
+          }
         }
       }
     } catch {
@@ -357,6 +396,7 @@ function Invoke-DataSafeRecoveryPlan($Plan,[bool]$AllowPartial) {
     }
   } finally {
     if ($watch) { $watch.Dispose() }
+    if ($inputTree) { $inputTree.Dispose() }
     $tree.Dispose()
   }
   $status=if ($failed -and -not $verified) {'failed'} elseif ($failed -or $summary.skipped) {'incomplete'} else {'complete'}

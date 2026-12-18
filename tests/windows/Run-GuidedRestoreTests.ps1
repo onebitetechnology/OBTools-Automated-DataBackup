@@ -297,6 +297,58 @@ if ('CopyBoundary' -match $CasePattern) {
     Assert-Guided ($folders.Count -eq 2 -and $folders[0].key -ne $folders[1].key) 'Missing dated folder choices'
     $picked=@(Resolve-DataSafeRecoverySelection $pc @{group='history';all=$false;keys=@($folders[1].key)})
     Assert-Guided ($picked.Count -eq 1 -and $picked[0].key -eq 'key2') 'History folder mixed dates'
+    # Model only the metadata reader and physical volume calls. All source
+    # and destination handles, changes, hashes and writes use actual files.
+    $repo="$($f.Destination)\DataSafe Backups\Fixture"
+    $null=[IO.Directory]::CreateDirectory("$repo\.datasafe")
+    $manifest="$repo\.datasafe\current-manifest.json"
+    [IO.File]::WriteAllText($manifest,'reviewed')
+    $null=[IO.Directory]::CreateDirectory("$repo\sub")
+    $files=@(foreach ($leaf in 'a.txt','sub\b.txt','c.txt') {
+      $path="$repo\$leaf"
+      [IO.File]::WriteAllText($path,'matching')
+      [pscustomobject]@{key=$leaf;source='Docs';group='latest';kind='file';relativePath=$leaf.Replace('\','/');size=8;sha256=Get-DataSafeSha256 $path;physicalPath=$path;available=$true;createdUtc='today'}
+    })
+    $state=@{volume='first';attack=''}
+    function Get-DataSafeRecoveryVolume { $state.volume }
+    function Get-DataSafeRecoveryTargetVolume { 'second' }
+    function Get-DataSafeRecoverySyncRoots {
+      if ($state.attack -eq 'authority') { [IO.File]::WriteAllText($manifest,'changed') }
+    }
+    function Get-DataSafeRecoveryIndex {
+      [pscustomobject]@{volumeId=$state.volume;pcs=@([pscustomobject]@{state='ready';computerId='pc';entries=$files;authorityDigest=Get-DataSafeSha256 $manifest})}
+    }
+    $all=@{computerId='pc';keys=@();all=$true;group='latest'}
+    $review=New-DataSafeRecoveryPlan (Get-DataSafeRecoveryIndex) $all $f.Source
+    $state.attack='authority'
+    Assert-Rejected { Invoke-DataSafeRecoveryPlan $review.plan $false }
+    Assert-Guided (-not [IO.Directory]::Exists($review.summary.outputFolder)) 'Manifest race created output'
+    foreach ($attack in 'swap','file','junction') {
+      $state.attack=$attack; $state.volume='first'
+      $review=New-DataSafeRecoveryPlan (Get-DataSafeRecoveryIndex) $all $f.Source
+      try {
+        $stopped=& {
+          function Write-Host {
+            if ($args[0] -notmatch '"processed":1,|"processed":1}') { return }
+            if ($state.attack -eq 'swap') { $state.volume='replacement' }
+            elseif ($state.attack -eq 'file') { [IO.File]::Delete("$repo\sub\b.txt") }
+            else {
+              [IO.Directory]::Move("$repo\sub","$repo\actual")
+              $null=New-Item -ItemType Junction -Path "$repo\sub" -Target "$repo\actual"
+            }
+          }
+          Invoke-DataSafeRecoveryPlan $review.plan $false
+        }
+        if ($attack -eq 'file') {
+          Assert-Guided ($stopped.verified -eq 2 -and $stopped.failed -eq 1 -and [IO.File]::Exists("$($stopped.outputFolder)\Docs\c.txt")) 'Isolated failure stopped recovery'
+          [IO.File]::WriteAllText("$repo\sub\b.txt",'matching')
+        } else {
+          Assert-Guided ($stopped.verified -eq 1 -and $stopped.failed -eq 2 -and -not [IO.File]::Exists("$($stopped.outputFolder)\Docs\c.txt")) "Continued after $attack"
+        }
+      } finally {
+        if ([IO.Directory]::Exists("$repo\actual")) { [IO.Directory]::Delete("$repo\sub") }
+      }
+    }
     Write-Host 'PASS CopyBoundary'
   } finally { Remove-AppFixture $f }
 }
