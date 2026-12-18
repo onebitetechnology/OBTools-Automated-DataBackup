@@ -169,6 +169,7 @@ function createBackupController(ports) {
     if (taskState?.verified!==true) return false;
     const input = { ...intent.input,...before,taskState,config,now:now(),activeOperation:null };
     const decision = nextAction(input);
+    if (ready(input) && decision.reason==='scheduled') return 'rescheduled';
     return ready(input) && decision.action==='run' && decision.slotId===slotId;
   }
   async function save(enrollment,journal) {
@@ -208,8 +209,14 @@ function createBackupController(ports) {
       const saved = await save(enrollment,started);
       const request = {...enrollment,operationId:pending.operationId,scheduledIntentHash:hash(saved)};
       dispatching = {saved,request,journal:started,clean:lastClean,input};
-      try { await service.runScheduled(request,slotId); }
+      let result;
+      try { result = await service.runScheduled(request,slotId); }
       finally { dispatching=null; }
+      // Only the service's positive pre-worker deferral can release this
+      // exact intent. Crashes and uncertain launches still need reconciliation.
+      if (result?.deferredOperationId===pending.operationId && same(saved,await store.read())) {
+        await save(enrollment,journal);
+      }
       input = await read();
       if (same(input.journal,started) && same(input.enrollment,enrollment)) input=await settle(input,true);
     }

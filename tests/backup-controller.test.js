@@ -77,12 +77,17 @@ test('Windows 09:20 is due at 15:20Z even when Electron disagrees; a missed run 
 test('queued dispatch rechecks Windows time if the zone changed',async()=>{
   const f=fixture();
   await f.due();
+  const later=f.now+3600000;
   let reads=0;
-  f.ports.tasks.inspect=()=>({verified:true,calendar:++reads===1 ?
+  f.ports.tasks.inspect=({after})=>({verified:true,calendar:++reads===1 ?
     {dueAt:f.now,slotId:'2026-02-01T10:00',dueOffset:0} :
-    {dueAt:f.now+3600000,slotId:null,dueOffset:-60}});
+    {dueAt:after>=later?later+86400000:later,slotId:f.now>=later?'2026-02-01T10:00':null,dueOffset:-60}});
   await f.c.tick();
   assert.equal(f.calls.length,0);
+  f.now=later;
+  f.restart();
+  await f.c.tick();
+  assert.equal(f.calls.length,1);
 });
 
 test('inspection rejection replaces cached health, blocks writes and deduplicates until recovery',async()=>{

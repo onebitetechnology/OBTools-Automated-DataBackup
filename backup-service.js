@@ -253,9 +253,14 @@ function createBackupService(ports) {
         const before = await getState({ refresh: true, strictFresh: Boolean(scheduled) });
         if (!canRun(before.catalog)) throw new Error('The selected catalog does not authorize manual backup.');
         previousRepository = ownedRepository(before.catalog);
-        if (scheduled && (previousRepository?.state !== 'committed' ||
-            await ports.authorizeScheduled(scheduled, before, config) !== true)) {
-          throw new Error('Scheduled authorization changed.');
+        if (scheduled) {
+          const authorization = previousRepository?.state === 'committed' &&
+            await ports.authorizeScheduled(scheduled, before, config);
+          if (authorization === 'rescheduled') {
+            activeOperation = null;
+            return { deferredOperationId:operationId };
+          }
+          if (authorization !== true) throw new Error('Scheduled authorization changed.');
         }
         await assertVolume(config);
         if (!same(await ports.readConfig(), config)) throw new Error('Configuration changed before backup started.');

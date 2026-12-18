@@ -46,7 +46,8 @@ test('late background launch checks once without UI then exits; crash never loop
   }
   const other = launch({owner:false});
   await flush();
-  assert.deepEqual(other.events,['quit']);
+  assert.deepEqual(other.events,['exit:536870913']);
+  assert.deepEqual(launch({owner:false,background:false}).events,['quit']);
 });
 test('secondary health wakes stay silent; interactive reopen cancels idle exit; resume and timer recheck', async () => {
   const h = launch();

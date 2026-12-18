@@ -69,7 +69,10 @@ function startHealthRuntime({ app, powerMonitor, argv = [], open, tick, onError,
   let failed = false;
   const runtime = { open: show, get interactive() { return interactive; } };
   if (!app.requestSingleInstanceLock?.()) {
-    app.quit();
+    // 0x20000001: another instance owns this check. Only its log can
+    // confirm the result; do not report a successful check to Scheduler.
+    if (!requested) app.exit(0x20000001);
+    else app.quit();
     return runtime;
   }
   function show() {
