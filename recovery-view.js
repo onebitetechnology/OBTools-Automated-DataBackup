@@ -151,7 +151,7 @@ function createRecoveryView({document, desktop, getHelp}) {
     if (!pcs.length) warn("No incremental backups found. Check that you chose the right drive. For legacy backups use Settings → Restore.");
     pcs.forEach((item, index) => {
       const same = pcs.some(other => other !== item && other.name === item.name);
-      const label = [item.name, same && "PC " + (index + 1), item.localLabel].filter(Boolean).join(" · ");
+      const label = [item.name, same && "PC " + (index + 1), savedDate(item)].filter(Boolean).join(" · ");
       const pick = button(body, label, () => {
         pc = {...item, label};
         resetSelection();
@@ -190,10 +190,16 @@ function createRecoveryView({document, desktop, getHelp}) {
     return readable + " " + ["bytes","KB","MB","GB","TB"][unit] + " (" + exact + ")";
   }
 
+  const localDate = new Intl.DateTimeFormat("en-US", {dateStyle:"long", timeStyle:"short"});
+  function savedDate(item) {
+    const time = Date.parse(item.createdUtc);
+    return Number.isFinite(time) ? localDate.format(time) : item.localLabel;
+  }
+
   function describe(row) {
     const version = {deleted:"Deleted", replaced:"Replaced", history:"Saved contents only"}[row.version];
     return [row.source, row.relativePath, row.kind === "directory" ? "Folder" : size(row.size),
-      row.localLabel, version, !row.available && "Unavailable — check drive access or try another copy"].filter(Boolean).join(" · ");
+      savedDate(row), version, !row.available && "Unavailable — check drive access or try another copy"].filter(Boolean).join(" · ");
   }
 
   async function list(cursor = null) {

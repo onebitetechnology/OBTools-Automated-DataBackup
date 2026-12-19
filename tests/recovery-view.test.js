@@ -86,6 +86,17 @@ test('dashboard and Settings open before any saved setup loads; Escape closes an
   }
 });
 
+test('computer and saved version use local calendar dates instead of storage names',async()=>{
+  const stamp={createdUtc:new Date(2026,11,18,9,52,45).toISOString(),localLabel:'raw timestamp'};
+  const h=fixture({
+    chooseRecoveryDrive:async()=>({ok:true,sessionId:'session',pcs:[{pcId:'1',name:'Office',state:'ready',issues:[],...stamp}]}),
+    listRecovery:async()=>({ok:true,rows:[{...row,...stamp}]})
+  });
+  await h.click('Recover an earlier version');
+  await h.click('Office · December 18, 2026 at 9:52 AM');
+  assert.match(h.text(),/42 bytes · December 18, 2026 at 9:52 AM · Deleted/);
+});
+
 test('capacity explains manual recovery without suggesting damage or opening anything',async()=>{
   const h=fixture({chooseRecoveryDrive:async()=>({ok:true,sessionId:'session',pcs:[
     {name:'Office',state:'capacity',issues:['Backup records exceed 256 MiB.']}

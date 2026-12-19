@@ -118,9 +118,31 @@ function New-DataSafeRecoveryEntry($Repo,$Entry,$Group,$Version,$Date,$Location,
   $source=$Entry.versionLocation.Substring($prefix.Length,$Entry.versionLocation.Length-$prefix.Length-$suffix.Length)
   [pscustomobject]@{
     key=Get-DataSafeAppOpaqueId ($Repo.ComputerId+'|'+$TransactionId+'|'+$Location)
-    group=$Group; source=$source; relativePath=$Entry.relativePath; kind=$Entry.entryType
+    group=$Group; source=$source; sourceId=$Entry.sourceId; relativePath=$Entry.relativePath; kind=$Entry.entryType
     version=$Version; createdUtc=$Date; localLabel=(Get-DataSafeHistoryName $Date).Substring(12)
     size=$Entry.length; sha256=$Entry.sha256; available=$available; physicalPath=$physical
+  }
+}
+
+function Set-DataSafeRecoveryNames($Entries) {
+  # Reserve existing names first. Only simplify a generated destination when
+  # its suffix matches the manifest's job ID. Never change physicalPath or key.
+  $names=@{}
+  $used=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($e in $Entries) { $null=$used.Add($e.source) }
+  foreach ($e in $Entries) {
+    $source=$e.source
+    if (-not $names.ContainsKey($source)) {
+      $names[$source]=$source
+      if ($source -cmatch '^Manual Items/([^/]+)-(job-[0-9]+)$' -and $Matches[2] -ceq $e.sourceId) {
+        $base='Manual Items/'+$Matches[1]
+        try { Assert-DataSafeRecoveryRelative $base } catch { continue }
+        $candidate=$base
+        for ($n=2; -not $used.Add($candidate); $n++) { $candidate="$base ($n)" }
+        $names[$source]=$candidate
+      }
+    }
+    $e.source=$names[$source]
   }
 }
 
@@ -199,6 +221,7 @@ function Read-DataSafeRecoverySet($Repo,$Pc) {
     }
   }
   if ($journals.Count) { throw 'Unlinked commits.' }
+  Set-DataSafeRecoveryNames $entries
   $Pc.authorityDigest=Get-DataSafeAppOpaqueId ($digests -join '|')
   $Pc.entries=$entries.ToArray()
   $Pc.state='ready'

@@ -359,6 +359,38 @@ function Get-DataSafeRecoverySyncRoots {}
     Assert-Rejected { Invoke-DataSafeRecoveryPlan $review.plan $true }
   } finally { Remove-AppFixture $f }
 }
+if ('Friendly' -match $CasePattern) {
+  . (Join-Path $WindowsRoot 'DataSafe.RecoveryCopy.ps1')
+  $names=@(
+    @{source='Manual Items/Photos-job-1';sourceId='job-1'}
+    @{source='Manual Items/photos-job-2';sourceId='job-2'}
+    @{source='Manual Items/Photos';sourceId='custom'}
+    @{source='Manual Items/CON-job-3';sourceId='job-3'}
+    @{source='Manual Items/Notes-job-4';sourceId='custom'}
+  )
+  Set-DataSafeRecoveryNames $names
+  Assert-Guided (($names.source -join '|') -ceq 'Manual Items/Photos (2)|Manual Items/photos (3)|Manual Items/Photos|Manual Items/CON-job-3|Manual Items/Notes-job-4') 'Merged, unsafe or renamed custom source'
+  $f=New-AppFixture $WindowsRoot
+  try {
+    $id=[guid]::NewGuid().ToString('D')
+    $r=Initialize-DataSafeRepository $f.Destination 'Catalog PC' $id
+    $job=$f.Config.jobs[0]
+    $job.id='job-1797516968409'
+    $job.relativeDestination=@('Manual Items','Photos-job-1797516968409')
+    $first=Add-GuidedCommit $f $r
+    [IO.File]::Delete("$($f.Source)\b.txt")
+    $null=Add-GuidedCommit $f $r $first
+    $idx=Get-DataSafeRecoveryIndex $f.Destination
+    $row=(Get-DataSafeRecoveryPage $idx @{computerId=$id;group='history'}).rows[0]
+    Assert-Guided ($row.source -ceq 'Manual Items/Photos') 'Technical name shown in history'
+    function Get-DataSafeRecoveryTargetVolume($Path) { 'another' }
+    function Get-DataSafeRecoverySyncRoots { $f.Root+'\sync' }
+    $review=New-DataSafeRecoveryPlan $idx @{computerId=$id;group='history';all=$false;keys=@($row.key)} $f.Root
+    $done=Invoke-DataSafeRecoveryPlan $review.plan $false
+    Assert-Guided (Test-GuidedBytes "$($done.outputFolder)\Manual Items\Photos\b.txt" 'original-b') 'Recovered folder name or bytes'
+    Write-Host 'PASS Friendly'
+  } finally { Remove-AppFixture $f }
+}
 if ('Copy' -match $CasePattern) {
   . (Join-Path $WindowsRoot 'DataSafe.RecoveryCopy.ps1')
   Test-GuidedCopy
