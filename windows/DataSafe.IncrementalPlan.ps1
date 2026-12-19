@@ -37,7 +37,7 @@ function New-DataSafeMoveIndex($Manifest, $Evidence) {
     $volume = Get-DataSafeManifestScalar $record 'volumeId'
     if (-not $sources.ContainsKey($id) -or $volumes.ContainsKey($id) -or
         [string]::IsNullOrWhiteSpace($volume) -or $root -notmatch '^[a-zA-Z]:\\' -or
-        -not $comparison.Equals($root.TrimEnd('\'), [IO.Path]::GetFullPath($sources[$id].path).TrimEnd('\'))) { return }
+        -not $comparison.Equals($root.TrimEnd('\'), $sources[$id].path.Replace('/','\').TrimEnd('\'))) { return }
     $volumes.Add($id, $volume)
   }
   foreach ($entry in $Manifest.entries) {
@@ -89,7 +89,20 @@ function Get-DataSafeMovePairs($Previous, $Current, $PriorEvidence, $Evidence) {
   }
 }
 
-function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentManifest, $Capabilities, [long]$FreeBytes) {
+function Get-DataSafeHoldingPath($Repository,$Id,$Sequence) {
+  return Join-Path $Repository.MetadataRoot "holding\$Id\$Sequence"
+}
+
+function Assert-DataSafeMoveCandidate($Repository,$Old,$New,$Source,$Tolerance) {
+  $from=Join-Path $Repository.Root $Old.versionLocation
+  $to=Join-Path $Repository.Root $New.versionLocation
+  if (-not (Test-DataSafeTransactionObject $from $Old -Metadata -TimestampToleranceTicks $Tolerance) -or
+      -not (Test-DataSafeTransactionObject $to $null)) { throw 'Move source changed or destination occupied.' }
+  $sourcePath=Join-Path $Source.path $New.relativePath
+  Assert-DataSafeTransactionSource ([PSCustomObject]@{sourcePath=$sourcePath;newEntry=$New;expectedNewSha256=$New.sha256}) $null
+}
+
+function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentManifest, $Capabilities, [long]$FreeBytes, $SourceEvidence=$null) {
   $plan = [PSCustomObject][ordered]@{
     TransactionId = [guid]::NewGuid().ToString('D')
     PreviousBackupTimestamp = $null; DisplayHistoryFolder = $null
@@ -205,7 +218,30 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
           if ($entry.entryType -ceq 'file') { $counts[$entry.sourceId].PreviousFileCount++ }
         }
       }
-      foreach ($entry in $diff.Deleted) { if ($entry.entryType -ceq 'file') { $counts[$entry.sourceId].DeletedFileCount++ } }
+      $moves=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+      $departures=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      if ($null -ne $SourceEvidence -and $null -ne $actual) {
+        $plan.OperationSchemaVersion=2
+        $plan | Add-Member sourceEvidence @($SourceEvidence)
+        $plan | Add-Member priorEvidence @(Get-DataSafeCommittedEvidence $actual $previous)
+        Assert-DataSafeEvidenceSchema $current $plan.sourceEvidence
+        Assert-DataSafeLiveEvidence $plan.sourceEvidence
+        $added=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($entry in $diff.Added) { $added.Add(($entry.sourceId+[char]0+$entry.relativePath),$entry) }
+        foreach ($pair in Get-DataSafeMovePairs $previous $current $plan.priorEvidence $plan.sourceEvidence) {
+          $prefix=$pair.sourceId+[char]0
+          $old=$oldEntries[$prefix+$pair.from]
+          $new=$added[$prefix+$pair.to]
+          Assert-DataSafeMoveCandidate $actual $old $new $sources[$pair.sourceId] $plan.TimestampToleranceTicks
+          $moves.Add(($prefix+$pair.to),$old)
+          $null=$departures.Add($prefix+$pair.from)
+        }
+        $plan.ScanCounts | Add-Member moved $moves.Count
+        $plan.ScanCounts.added-=$moves.Count
+      }
+      foreach ($entry in $diff.Deleted) {
+        if ($entry.entryType -ceq 'file' -and !$departures.Contains($entry.sourceId+[char]0+$entry.relativePath)) { $counts[$entry.sourceId].DeletedFileCount++ }
+      }
       foreach ($count in $counts.Values) {
         $n = [decimal]$count.DeletedFileCount; $prior = [decimal]$count.PreviousFileCount
         $count.ReviewRequired = $prior -gt 0 -and (($n -ge 20 -and $n * 10 -ge $prior) -or $n * 2 -ge $prior)
@@ -219,6 +255,11 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
       )) {
         foreach ($entry in $diff.($row.Group)) {
           $key = $entry.sourceId + [char]0 + $entry.relativePath
+          if ($departures.Contains($key)) { continue }
+          if ($moves.ContainsKey($key)) {
+            $pending.Add($key,[PSCustomObject]@{Kind='move';Entry=$entry})
+            continue
+          }
           $pending.Add($key, [PSCustomObject]@{ Kind = $row.Kind; Entry = $entry })
           if ($row.Kind -in @('add','replace') -and $entry.entryType -ceq 'file') {
             $plan.StageBytes = ConvertTo-DataSafePlanInt64 ([decimal]$plan.StageBytes + [decimal]$entry.length)
@@ -232,6 +273,7 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
           $item = $pending[$key]; $entry = $item.Entry; $kind = $item.Kind
           if ($kind -eq 'delete' -and $plan.DeletionReviewRequired) { continue }
           $old = $null; $new = $null; $sourcePath = $null; $history = $null; $staged = $null
+          if ($kind -eq 'move') { $old=$moves[$key] }
           if ($oldEntries.ContainsKey($key)) { $old = $oldEntries[$key] }
           if ($kind -ne 'delete') {
             $new = $entry; $source = $sources[$entry.sourceId]
@@ -256,6 +298,12 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
             expectedNewSha256 = $(if ($null -ne $new) { $new.sha256 } else { $null })
             oldEntry = $old; newEntry = $new; status = 'pending'
           })
+          if ($kind -eq 'move') {
+            $holding=Get-DataSafeHoldingPath $actual $plan.TransactionId $operations.Count
+            if (-not (Test-DataSafeTransactionObject $holding $null)) { throw 'Move holding path occupied.' }
+            $operations[-1] | Add-Member oldRelativePath $old.relativePath
+            $operations[-1] | Add-Member holdingPath $holding
+          }
         }
         $plan.Operations = $operations.ToArray()
         # Budget for two atomic copies of manifests/journal plus path/record
@@ -263,6 +311,10 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
         # must keep its durable serialized metadata inside this allowance or
         # recheck peak space before writing. No history content bytes are added.
         $payload = [PSCustomObject]@{ previous = $previous; current = $current; operations = $plan.Operations }
+        if ($plan.OperationSchemaVersion -eq 2) {
+          $payload | Add-Member priorEvidence $plan.priorEvidence
+          $payload | Add-Member sourceEvidence $plan.sourceEvidence
+        }
         $json = ConvertTo-Json -InputObject $payload -Depth 30 -Compress
         $size = [Text.Encoding]::UTF8.GetByteCount($json)
         $plan.MetadataOverheadBytes = ConvertTo-DataSafePlanInt64 (1048576 + [decimal]8 * $size + [decimal]8192 * $plan.Operations.Count)

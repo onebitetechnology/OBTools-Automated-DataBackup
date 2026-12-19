@@ -84,6 +84,7 @@ try {
     Assert-True ($plan.BlockingErrors.Count -eq 0 -and $plan.StageBytes -eq 0) 'Unchanged bytes were checked as pending.'
   }
   foreach ($row in @(
+    @{ Prior = 4; Deleted = 2; Review = $true },
     @{ Prior = 200; Deleted = 19; Review = $false }, @{ Prior = 200; Deleted = 20; Review = $true },
     @{ Prior = 201; Deleted = 20; Review = $false }, @{ Prior = 40; Deleted = 19; Review = $false },
     @{ Prior = 40; Deleted = 20; Review = $true }, @{ Prior = 2; Deleted = 1; Review = $true },

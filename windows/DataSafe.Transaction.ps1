@@ -77,15 +77,66 @@ function Assert-DataSafeTransactionEntry($Entry, [string]$SourceId, [string]$Rel
   $null = ConvertTo-DataSafeValidatedManifest $manifest
 }
 
+function Assert-DataSafeEvidenceSchema($Manifest,$Evidence) {
+  if ($Evidence -isnot [array]) { throw 'DataSafe source evidence requires an array.' }
+  $roots=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+  if ($null -ne $Manifest) {
+    foreach ($source in $Manifest.sources) {
+      $root=$source.path.Replace('/','\')
+      if ($root.Length -gt 3) { $root=$root.TrimEnd('\') }
+      $roots.Add($source.sourceId,$root)
+    }
+  }
+  foreach ($record in $Evidence) {
+    Assert-DataSafeTransactionFields $record @('sourceId','root','volumeId')
+    $id=Get-DataSafeManifestScalar $record sourceId
+    $root=Get-DataSafeManifestScalar $record root
+    $volume=Get-DataSafeManifestScalar $record volumeId
+    if ($root -notmatch '^[a-zA-Z]:\\' -or !$roots.ContainsKey($id) -or
+        !$roots[$id].Equals($root,[StringComparison]::OrdinalIgnoreCase) -or
+        [string]::IsNullOrWhiteSpace($volume) -or $volume -match '[\x00-\x1f]') { throw 'DataSafe source evidence is invalid.' }
+    $null=$roots.Remove($id)
+  }
+}
+
+function Assert-DataSafeLiveEvidence($Evidence) {
+  foreach ($record in $Evidence) {
+    Assert-DataSafeNoReparsePath $record.root
+    if (![StringComparer]::OrdinalIgnoreCase.Equals($record.volumeId,(Get-DataSafeAppVolumeUniqueId $record.root))) {
+      throw 'DataSafe source volume changed since scan.'
+    }
+  }
+}
+
+function Get-DataSafeCommittedEvidence($Repository,$Previous) {
+  $pointer=Read-DataSafeCurrentPointer $Repository
+  if (($null -eq $pointer) -ne ($null -eq $Previous)) { throw 'DataSafe previous pointer/manifest baseline mismatch.' }
+  if ($null -eq $pointer) { return }
+  $null=Assert-DataSafeCurrentPointer $Repository $pointer $Previous
+  $tx=Read-DataSafeTransaction (Join-Path $Repository.TransactionRoot ($pointer.transactionId+'.json'))
+  if ($tx.state -cne 'committed' -or $tx.transactionId -cne $pointer.transactionId -or
+      !$tx.repositoryRoot.Equals($Repository.Root,[StringComparison]::OrdinalIgnoreCase) -or
+      $tx.computerId -ine $Repository.ComputerId) { throw 'DataSafe prior journal is not committed in this repository.' }
+  $null=Assert-DataSafeCurrentPointer $Repository $pointer $tx.currentManifest
+  if ($tx.formatVersion -eq 4) { return $tx.sourceEvidence }
+}
+
+function Assert-DataSafePriorEvidence($Repository,$Transaction) {
+  $expected=@(Get-DataSafeCommittedEvidence $Repository $Transaction.previousManifest)
+  if ((ConvertTo-Json -InputObject $expected -Depth 8 -Compress) -cne
+      (ConvertTo-Json -InputObject $Transaction.priorEvidence -Depth 8 -Compress)) { throw 'DataSafe predecessor evidence changed.' }
+}
+
 function Assert-DataSafeTransactionSchema($Transaction, [string]$Path) {
   $version = Get-DataSafeManifestScalar $Transaction 'formatVersion' 'integer'
   $fields = @('schema','formatVersion','operationSchemaVersion','transactionId','computerId','repositoryRoot','state','createdUtc','previousBackupTimestamp','displayHistoryFolder','previousManifest','currentManifest','stageBytes','peakRequiredBytes','metadataOverheadBytes','reserveBytes','operations','failure')
   if ($version -ge 2) { $fields += @('previousPointer','pointerCaptured','destinationFileSystem','timestampToleranceTicks') }
-  if ($version -eq 3) { $fields += 'mutationIntent' }
+  if ($version -ge 3) { $fields += 'mutationIntent' }
+  if ($version -eq 4) { $fields += @('sourceEvidence','priorEvidence') }
   Assert-DataSafeTransactionFields $Transaction $fields
   if ((Get-DataSafeManifestScalar $Transaction 'schema') -cne 'datasafe.transaction' -or
-      $version -notin @(1,2,3) -or
-      (Get-DataSafeManifestScalar $Transaction 'operationSchemaVersion' 'integer') -ne 1) { throw 'DataSafe transaction schema version is invalid.' }
+      $version -notin @(1,2,3,4) -or
+      (Get-DataSafeManifestScalar $Transaction 'operationSchemaVersion' 'integer') -ne $(if ($version -eq 4) { 2 } else { 1 })) { throw 'DataSafe transaction schema version is invalid.' }
   $id = Get-DataSafeManifestScalar $Transaction 'transactionId'; Assert-DataSafeComputerId $id
   $computerId = Get-DataSafeManifestScalar $Transaction 'computerId'; Assert-DataSafeComputerId $computerId
   $root = Get-DataSafeManifestScalar $Transaction 'repositoryRoot'; Assert-DataSafeManifestSourcePath $root
@@ -186,11 +237,26 @@ function Assert-DataSafeTransactionSchema($Transaction, [string]$Path) {
     }
     foreach ($key in $oldEntries.Keys) { if (-not $newEntries.ContainsKey($key)) { $expectedOperations[$key]='delete' } }
   }
+  $moves=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+  if ($version -eq 4) {
+    Assert-DataSafeEvidenceSchema $previous $Transaction.priorEvidence
+    Assert-DataSafeEvidenceSchema $current $Transaction.sourceEvidence
+    foreach ($pair in Get-DataSafeMovePairs $previous $current $Transaction.priorEvidence $Transaction.sourceEvidence) {
+      $prefix=$pair.sourceId+[char]0
+      $moves.Add(($prefix+$pair.to),$pair)
+      $null=$expectedOperations.Remove($prefix+$pair.from)
+      $expectedOperations[$prefix+$pair.to]='move'
+    }
+    $orderedKeys=@(Get-DataSafeManifestOrderedKeys $expectedOperations)
+    $size=[Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $Transaction -Depth 32))
+    if ([decimal]2*$size -gt $Transaction.metadataOverheadBytes) { throw 'DataSafe journal exceeds metadata allowance.' }
+  }
   if ($Transaction.operations.Count -ne $expectedOperations.Count) { throw 'DataSafe transaction operation set does not match its complete manifests.' }
   if ($null -ne $previous) {
     foreach ($source in $previous.sources) {
       $priorFiles = @($previous.entries | Where-Object { $_.sourceId -ieq $source.sourceId -and $_.entryType -ceq 'file' }).Count
       $deletedFiles = @($diff.Deleted | Where-Object { $_.sourceId -ieq $source.sourceId -and $_.entryType -ceq 'file' }).Count
+      $deletedFiles-=@($moves.Values | Where-Object { $_.sourceId -ieq $source.sourceId }).Count
       if ($priorFiles -gt 0 -and (($deletedFiles -ge 20 -and [decimal]$deletedFiles * 10 -ge $priorFiles) -or [decimal]$deletedFiles * 2 -ge $priorFiles)) { throw 'DataSafe transaction manifests require deletion review.' }
     }
   }
@@ -208,12 +274,13 @@ function Assert-DataSafeTransactionSchema($Transaction, [string]$Path) {
         if ((Get-DataSafeManifestScalar $op $substep) -cnotin @('pending','done')) { throw 'DataSafe transaction substep state is invalid.' }
       }
     }
+    if ($version -eq 4 -and $op.kind -ceq 'move') { $opFields+=@('oldRelativePath','holdingPath') }
     Assert-DataSafeTransactionFields $op $opFields
     $sequence++
     if ((Get-DataSafeManifestScalar $op 'sequence' 'integer') -ne $sequence) { throw 'DataSafe transaction operation sequence is invalid or duplicate.' }
     $kind = Get-DataSafeManifestScalar $op 'kind'
     $status = Get-DataSafeManifestScalar $op 'status'
-    if ($kind -cnotin @('add','replace','metadata','delete') -or $status -cnotin @('pending','copying','verified','failed')) { throw 'DataSafe transaction operation kind/status is invalid.' }
+    if ($status -cnotin @('pending','copying','verified','failed')) { throw 'DataSafe transaction operation status is invalid.' }
     $errorText = Get-DataSafeManifestScalar $op 'error' -AllowNull
     if ($null -ne $errorText -and $errorText.Length -gt 4096) { throw 'DataSafe transaction operation diagnostic is too large.' }
     if ($state -cin @('prepared','applying','committed') -and ($status -cne 'verified' -or $null -ne $errorText)) { throw 'DataSafe transaction prepared state requires verified operations without failures.' }
@@ -222,12 +289,22 @@ function Assert-DataSafeTransactionSchema($Transaction, [string]$Path) {
     $key = $sourceId + [char]0 + $relative
     if ([string]::IsNullOrWhiteSpace($sourceId) -or -not $keys.Add($key)) { throw 'DataSafe transaction duplicate operation identity.' }
     if (-not $expectedOperations.ContainsKey($key) -or $kind -cne $expectedOperations[$key]) { throw 'DataSafe transaction operation kind/identity does not match its manifests.' }
+    if ($version -eq 4 -and !$key.Equals($orderedKeys[$sequence-1],[StringComparison]::Ordinal)) { throw 'Unexpected operation order or spelling.' }
+    $oldRelative=$relative
+    $oldKey=$key
+    if ($kind -ceq 'move') {
+      $oldRelative=Get-DataSafeManifestScalar $op oldRelativePath
+      if (!$oldRelative.Equals($moves[$key].from,[StringComparison]::Ordinal)) { throw 'Unexpected move origin.' }
+      $oldKey=$sourceId+[char]0+$oldRelative
+      Assert-DataSafeTransactionPath $op.holdingPath (Get-DataSafeHoldingPath $repo $id $sequence)
+    }
     $old = $op.oldEntry; $new = $op.newEntry
     if (($kind -ceq 'add' -and ($null -ne $old -or $null -eq $new)) -or
         ($kind -ceq 'delete' -and ($null -eq $old -or $null -ne $new)) -or
         ($kind -cin @('replace','metadata') -and ($null -eq $old -or $null -eq $new))) { throw 'DataSafe transaction operation entry schema is invalid.' }
-    foreach ($entry in @($old,$new)) { if ($null -ne $entry) { Assert-DataSafeTransactionEntry $entry $sourceId $relative $root } }
-    $expectedOldEntry = if ($oldEntries.ContainsKey($key)) { $oldEntries[$key] } else { $null }
+    if ($null -ne $old) { Assert-DataSafeTransactionEntry $old $sourceId $oldRelative $root }
+    if ($null -ne $new) { Assert-DataSafeTransactionEntry $new $sourceId $relative $root }
+    $expectedOldEntry = if ($oldEntries.ContainsKey($oldKey)) { $oldEntries[$oldKey] } else { $null }
     $expectedNewEntry = if ($newEntries.ContainsKey($key)) { $newEntries[$key] } else { $null }
     if ((ConvertTo-Json -InputObject $old -Depth 12 -Compress) -cne (ConvertTo-Json -InputObject $expectedOldEntry -Depth 12 -Compress) -or
         (ConvertTo-Json -InputObject $new -Depth 12 -Compress) -cne (ConvertTo-Json -InputObject $expectedNewEntry -Depth 12 -Compress)) { throw 'DataSafe transaction operation entry does not match its complete manifest.' }
@@ -270,7 +347,7 @@ function Assert-DataSafeTransactionSchema($Transaction, [string]$Path) {
       $suffix = '\' + $relative.Replace('/', '\')
       if (-not $source.Replace('/', '\').EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase) -or -not $sourcePaths.Add($source)) { throw 'DataSafe transaction source path does not match its operation identity or is duplicate.' }
       $selected = $sources[$sourceId].path
-      $child = Join-Path $selected $relative
+      $child = [IO.Path]::Combine($selected,$relative)
       $selectedFile = $new.entryType -ceq 'file' -and $relative -ieq [IO.Path]::GetFileName($selected) -and $source.Equals($selected, [StringComparison]::OrdinalIgnoreCase)
       if (-not $selectedFile -and -not $source.Replace('/', '\').Equals($child.Replace('/', '\'), [StringComparison]::OrdinalIgnoreCase)) { throw 'DataSafe transaction source path escapes its manifest selection.' }
     }
@@ -287,7 +364,7 @@ function Assert-DataSafeTransactionSchema($Transaction, [string]$Path) {
     }
   }
   if ($total -ne [decimal]$Transaction.stageBytes) { throw 'DataSafe transaction stage byte count is invalid.' }
-  if ($version -eq 3) { Assert-DataSafeMutationIntentSchema $Transaction $repo }
+  if ($version -ge 3) { Assert-DataSafeMutationIntentSchema $Transaction $repo }
   return $repo
 }
 
@@ -355,7 +432,7 @@ function Assert-DataSafeTransactionSelections($Transaction) {
   }
 }
 
-function New-DataSafeTransaction($Repository, $Plan) {
+function ConvertTo-DataSafePlannedTransaction($Repository, $Plan) {
   $root = Get-DataSafeManifestScalar $Repository 'Root'
   $repo = Read-DataSafeRepository $root
   foreach ($name in @('FormatVersion','ComputerId','ComputerName','Root','LatestRoot','HistoryRoot','MetadataRoot','ManifestRoot','TransactionRoot','StagingRoot')) {
@@ -365,11 +442,10 @@ function New-DataSafeTransaction($Repository, $Plan) {
   }
   if ($Plan -isnot [PSCustomObject] -or $Plan.BlockingErrors -isnot [array] -or $Plan.BlockingErrors.Count -ne 0 -or
       $Plan.DeletionReviewRequired -isnot [bool] -or $Plan.DeletionReviewRequired) { throw 'DataSafe transaction plan is blocked or requires deletion review.' }
-  if ((Get-DataSafeManifestScalar $Plan 'OperationSchemaVersion' 'integer') -ne 1 -or $Plan.Operations -isnot [array]) { throw 'DataSafe transaction plan operation schema is invalid.' }
+  if ((Get-DataSafeManifestScalar $Plan 'OperationSchemaVersion' 'integer') -notin @(1,2) -or $Plan.Operations -isnot [array]) { throw 'DataSafe transaction plan operation schema is invalid.' }
   $id = Get-DataSafeManifestScalar $Plan 'TransactionId'; Assert-DataSafeComputerId $id
   $id = ([guid]$id).ToString('D')
   $path = Join-Path $repo.TransactionRoot ($id + '.json')
-  $staging = Join-Path $repo.StagingRoot $id
   $transaction = [PSCustomObject][ordered]@{
     schema = 'datasafe.transaction'; formatVersion = 3; operationSchemaVersion = 1
     transactionId = $id; computerId = $repo.ComputerId; repositoryRoot = $repo.Root; state = 'staging'
@@ -387,10 +463,18 @@ function New-DataSafeTransaction($Repository, $Plan) {
     timestampToleranceTicks = Get-DataSafeManifestScalar $Plan 'TimestampToleranceTicks' 'integer'
     previousPointer = $null; pointerCaptured = $false; mutationIntent = $null
   }
+  if ($Plan.OperationSchemaVersion -eq 2) {
+    $transaction.formatVersion=4
+    $transaction.operationSchemaVersion=2
+    $transaction | Add-Member sourceEvidence $Plan.sourceEvidence
+    $transaction | Add-Member priorEvidence $Plan.priorEvidence
+  }
   # Detach all manifest/operation metadata from the caller before retaining it.
   $transaction = ConvertFrom-DataSafeTransactionJson (ConvertTo-Json -InputObject $transaction -Depth 32)
   $transaction.operations = @(foreach ($op in $Plan.Operations) {
-    Assert-DataSafeTransactionFields $op @('sequence','kind','sourceId','relativePath','sourcePath','currentPath','oldCurrentPath','historyPath','stagedPath','expectedOldSha256','expectedNewSha256','oldEntry','newEntry','status')
+    $fields=@('sequence','kind','sourceId','relativePath','sourcePath','currentPath','oldCurrentPath','historyPath','stagedPath','expectedOldSha256','expectedNewSha256','oldEntry','newEntry','status')
+    if ($transaction.formatVersion -eq 4 -and $op.kind -ceq 'move') { $fields+=@('oldRelativePath','holdingPath') }
+    Assert-DataSafeTransactionFields $op $fields
     if ((Get-DataSafeManifestScalar $op 'status') -cne 'pending') { throw 'DataSafe transaction plan operation must be pending.' }
     $copy = ConvertFrom-DataSafeTransactionJson (ConvertTo-Json -InputObject $op -Depth 32)
     $copy | Add-Member -NotePropertyName error -NotePropertyValue $null
@@ -398,6 +482,22 @@ function New-DataSafeTransaction($Repository, $Plan) {
     $copy
   })
   $null = Assert-DataSafeTransactionSchema $transaction $path
+  return $transaction
+}
+
+function Assert-DataSafeExecutionSupported($Transaction) {
+  if ($Transaction.formatVersion -eq 4 -and @($Transaction.operations | Where-Object kind -eq move).Count) {
+    throw 'Move execution requires holding and rollback support.'
+  }
+}
+
+function New-DataSafeTransaction($Repository, $Plan) {
+  $transaction=ConvertTo-DataSafePlannedTransaction $Repository $Plan
+  Assert-DataSafeExecutionSupported $transaction
+  $repo=Read-DataSafeRepository $transaction.repositoryRoot
+  $id=$transaction.transactionId
+  $path=Join-Path $repo.TransactionRoot ($id+'.json')
+  $staging=Join-Path $repo.StagingRoot $id
   $ownerKey = Get-DataSafeTransactionOwnerKey $repo.Root $repo.ComputerId $id
   if ($script:DataSafeTransactionOwners.ContainsKey($ownerKey)) {
     $existing = $script:DataSafeTransactionOwners[$ownerKey]
@@ -408,6 +508,10 @@ function New-DataSafeTransaction($Repository, $Plan) {
   Assert-DataSafeNoReparsePath $lockPath
   $handle = Acquire-DataSafeOperationLock (ConvertTo-DataSafeExtendedPath $lockPath)
   try {
+    if ($transaction.formatVersion -eq 4) {
+      Assert-DataSafePriorEvidence $repo $transaction
+      Assert-DataSafeLiveEvidence $transaction.sourceEvidence
+    }
     Assert-DataSafeTransactionSelections $transaction
     Assert-DataSafeTransactionSpaceAndHistory $transaction $repo $transaction.stageBytes
     foreach ($occupied in @($path,$staging)) {
@@ -834,7 +938,7 @@ function Test-DataSafeTransactionDirectoryOwned($Owner,[string]$Path,$OldPaths=$
   if ($null -eq $OldPaths) { $OldPaths=Get-DataSafeTransactionTreePaths $Owner.Repository $Owner.Transaction.previousManifest }
   if ($OldPaths.ContainsKey($Path) -and $OldPaths[$Path].entryType -ceq 'directory') { return $true }
   $tx=$Owner.Transaction
-  if ($tx.formatVersion -eq 3 -and $null -ne $tx.mutationIntent -and $tx.mutationIntent.kind -ceq 'promote' -and $Path -in $tx.mutationIntent.directories) {
+  if ($tx.formatVersion -ge 3 -and $null -ne $tx.mutationIntent -and $tx.mutationIntent.kind -ceq 'promote' -and $Path -in $tx.mutationIntent.directories) {
     Assert-DataSafeMutationIntentState $Owner
     return $true
   }
@@ -1206,10 +1310,10 @@ function Invoke-DataSafeTransaction($Transaction, [scriptblock]$AfterOperation =
   $repo = $owner.Repository
   $tolerance = if ($Transaction.formatVersion -ge 2) { $Transaction.timestampToleranceTicks } else { (Get-DataSafeDestinationCapabilities $repo.Root).TimestampToleranceTicks }
   $progress=Test-DataSafeTransactionProgress $owner
-  $intent=$(if ($Transaction.formatVersion -eq 3) { $Transaction.mutationIntent } else { $null })
+  $intent=$(if ($Transaction.formatVersion -ge 3) { $Transaction.mutationIntent } else { $null })
   # Recovery captures the pointer before re-entering apply. Only a fresh
   # empty diff can rely on the baseline metadata check below.
-  $freshUnchanged = $Transaction.formatVersion -eq 3 -and $Transaction.state -ceq 'prepared' -and
+  $freshUnchanged = $Transaction.formatVersion -ge 3 -and $Transaction.state -ceq 'prepared' -and
     -not $Transaction.pointerCaptured -and -not $progress -and $null -eq $intent -and $Transaction.operations.Count -eq 0
   if ($null -ne $intent) { Assert-DataSafeMutationIntentState $owner }
   if (-not $progress) {
@@ -1227,6 +1331,10 @@ function Invoke-DataSafeTransaction($Transaction, [scriptblock]$AfterOperation =
     if ([decimal](Get-DataSafeFreeBytes $repo.Root) -lt $required) { throw 'DataSafe transaction has insufficient actual free space.' }
   }
   Initialize-DataSafeApplyJournal $owner
+  if ($Transaction.formatVersion -eq 4) {
+    Assert-DataSafePriorEvidence $repo $Transaction
+    Assert-DataSafeLiveEvidence $Transaction.sourceEvidence
+  }
   Send-DataSafeTransactionBoundary $owner $null 'apply-journal' $AfterOperation
   if ($Transaction.state -ceq 'prepared') { Set-DataSafeTransactionState $Transaction applying; Send-DataSafeTransactionBoundary $owner $null 'applying' $AfterOperation }
   Resume-DataSafeMutationIntent $owner $AfterOperation
@@ -1429,6 +1537,7 @@ function Recover-DataSafeTransaction($Repository, [string]$TransactionPath) {
   $owner = $null
   try {
     $tx = Read-DataSafeTransaction $TransactionPath
+    Assert-DataSafeExecutionSupported $tx
     if ($tx.repositoryRoot -ine $repo.Root -or $tx.computerId -ine $repo.ComputerId) { throw 'DataSafe recovery transaction repository identity mismatch.' }
     Assert-DataSafeTransactionPath $TransactionPath (Join-Path $repo.TransactionRoot ($tx.transactionId+'.json'))
     $key = Get-DataSafeTransactionOwnerKey $repo.Root $repo.ComputerId $tx.transactionId
