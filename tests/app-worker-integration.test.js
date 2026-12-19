@@ -54,7 +54,7 @@ test('actual-worker fixture boundary binds genuine TEMP aliases and rejects wron
   assert.throws(() => validateActualWorkerFixturePaths(linkedPaths, tempRoot), /reparse/);
 });
 
-test('actual copied worker connects to the app service', { timeout: 600000, skip: supplied.length === 0 ? 'Run tests/windows/Run-AppIntegrationTests.ps1 for actual-worker qualification.' : false }, async t => {
+test('actual copied worker connects to the app service', { timeout: 1200000, skip: supplied.length === 0 ? 'Run tests/windows/Run-AppIntegrationTests.ps1 for actual-worker qualification.' : false }, async t => {
   assert.equal(supplied.length, 4, 'All four fixture paths must be supplied by the PowerShell wrapper.');
   const h = createActualWorkerHarness(t);
   let authority, originalTransaction;
@@ -80,7 +80,7 @@ test('actual copied worker connects to the app service', { timeout: 600000, skip
     assert.deepEqual(h.latestBytes(), h.sourceBytes());
     assert.equal(Object.keys(h.bytes(authority.repository.HistoryRoot)).length, 0);
   });
-  await t.test('ScheduledOnlyExistingVerifiedRepository', async () => {
+  async function prepareScheduled() {
     const current=await h.service.getState({refresh:true});
     const {lastClean}=current, config=h.config();
     const persist=value=>fs.writeFileSync(h.owned('backup-automation.json'),JSON.stringify(value));
@@ -97,6 +97,10 @@ test('actual copied worker connects to the app service', { timeout: 600000, skip
     const {operationId,scheduledIntentHash}=request;
     const run=(selected,digest=scheduledIntentHash)=>h.script('backup-engine.ps1',selected,['-ScheduledAppRun','-AppOperationId',operationId,
       ...(digest?['-ScheduledIntentHash',digest]:[])]);
+    return { run, config, lastClean, state, persist };
+  }
+  await t.test('ScheduledOnlyExistingVerifiedRepository', async () => {
+    const { run, config, lastClean, state, persist } = await prepareScheduled();
     const before=h.inventory(h.drive);
     assert.equal((await run(config,null)).data.outcome,'blocked');
     for(const change of [s=>delete s.checksum,s=>delete s.enrollment.destinationHash,
@@ -142,6 +146,17 @@ test('actual copied worker connects to the app service', { timeout: 600000, skip
     assert.equal(back.lastAttempt.scanCounts.moved,1);
     assert.deepEqual(h.latestBytes(),h.sourceBytes());
   });
+  await t.test('ScheduledUnchangedCopiesNothing', async () => {
+    const { run, config } = await prepareScheduled();
+    const result = (await run(config)).data;
+    assert.equal(result.outcome, 'committed', result.message);
+    assert.equal(result.freshScan, true);
+    assert.equal(result.scanCounts.unchanged, 4);
+    assert.equal(result.scanCounts.moved, 0);
+    assert.equal(result.copyBytes, 0);
+    assert.deepEqual(result.historyCounts, {previousVersions:0,deletedFiles:0});
+    assert.deepEqual(h.latestBytes(), h.sourceBytes());
+  });
   await t.test('ChangedPreservesPreviousBytes', async () => {
     const originalBytes = fs.readFileSync(path.join(h.source, 'a.txt'));
     fs.writeFileSync(path.join(h.source, 'a.txt'), 'changed-a-longer');
@@ -179,6 +194,26 @@ test('actual copied worker connects to the app service', { timeout: 600000, skip
     assert.deepEqual(h.inventory(h.root), before);
     assertNoFixturePath(state.catalog, h.root);
     await h.authority();
+  });
+  await t.test('ScheduledEditedRenameCopiesAndArchives', async () => {
+    const { run, config } = await prepareScheduled();
+    const old = path.join(h.source,'d.txt'), renamed = path.join(h.source,'edited.txt');
+    const original = fs.readFileSync(old);
+    fs.renameSync(old, renamed);
+    try {
+      fs.writeFileSync(renamed,'edited');
+      const result = (await run(config)).data;
+      assert.equal(result.outcome, 'committed', result.message);
+      assert.equal(result.scanCounts.moved, 0);
+      assert.equal(result.scanCounts.added, 1);
+      assert.equal(result.copyBytes, 6);
+      assert.deepEqual(result.historyCounts, {previousVersions:0,deletedFiles:1});
+      assert.deepEqual(h.latestBytes(), h.sourceBytes());
+    } finally {
+      fs.renameSync(renamed, old);
+      fs.writeFileSync(old, original);
+    }
+    await h.confirm(await h.run());
   });
   await t.test('UnavailableDrivePreservesCommit', async () => {
     const prior = (await h.service.getState()).lastCommitted;
