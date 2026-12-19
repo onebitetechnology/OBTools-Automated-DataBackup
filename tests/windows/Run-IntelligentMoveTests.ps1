@@ -196,6 +196,7 @@ function Test-MoveBoundary([string]$Stop,[switch]$Reverse,[switch]$Mixed,[string
       return
     }
     $fault=$Stop
+    if ($Stop -ceq 'emptyHolding') { $fault=$(if ($Reverse) {'rollingBack'} else {'applying'}) }
     if ($Stop -eq 'authority') { $fault='pointer' }
     if ($Stop -in 'foreign','duplicate','missing','substitute','volume','parent') { $fault='hold-filesystem' }
     $hook={param($event) if ($event.Phase -ceq $fault) { throw 'fixture interruption' }}
@@ -209,11 +210,35 @@ function Test-MoveBoundary([string]$Stop,[switch]$Reverse,[switch]$Mixed,[string
         Assert-Move ((Get-DataSafeSha256 $lease.Path) -ceq $before -and [IO.File]::ReadAllText($other) -ceq 'not ours' -and (Get-DataSafeSha256 $leaf.holdingPath) -ceq $leaf.expectedOldSha256) 'Rollback changed unknown content'
         return
       }
-      Assert-MoveRejected { Undo-DataSafeTransaction $tx $hook } $Stop 'fixture interruption'
+      if ($Stop -ceq 'rollbackWrite') {
+        $saveJournal=${function:Save-DataSafeOwnedTransaction}
+        try {
+          function Save-DataSafeOwnedTransaction($Owner) {
+            & $saveJournal $Owner
+            throw 'first rollback write'
+          }
+          Assert-MoveRejected { Undo-DataSafeTransaction $tx } $Stop 'first rollback write'
+        } finally { ${function:Save-DataSafeOwnedTransaction}=$saveJournal }
+        $saved=Read-DataSafeTransaction $lease.Path
+        Assert-Move ($saved.state -ceq 'rollingBack' -and $null -eq $saved.mutationIntent) 'Rollback decision was not atomic'
+      } else { Assert-MoveRejected { Undo-DataSafeTransaction $tx $hook } $Stop 'fixture interruption' }
     } elseif ($Stop) {
       Assert-MoveRejected { Invoke-DataSafeTransaction $tx $hook } $Stop 'fixture interruption'
     } else { $null=Invoke-DataSafeTransaction $tx }
     if ($lease.Handle) { Release-DataSafeOperationLock $lease.Handle (ConvertTo-DataSafeExtendedPath $lease.LockPath); $lease.Handle=$null }
+    if ($Stop -ceq 'emptyHolding') {
+      Ensure-DataSafeDirectory ([IO.Path]::GetDirectoryName($leaf.holdingPath))
+      $before=Get-AppFixtureInventory $f
+      Assert-MoveRejected { Get-DataSafePendingTransactionEvidence $repo } $Stop 'holding'
+      Assert-MoveRejected { Recover-DataSafeTransaction $repo $lease.Path } $Stop 'holding'
+      Assert-Move ((Get-AppFixtureInventory $f) -ceq $before) 'Removed unowned empty holding directory'
+      if (!$Reverse) {
+        $tx.holdingCreated=$true
+        Assert-MoveRejected { Assert-DataSafeTransactionSchema $tx $lease.Path } 'premature holding creation claim' 'holding creation'
+      }
+      Write-Host "PASS empty holding blocked during $fault"
+      return
+    }
     if ($Stop -eq 'authority') {
       $tx.sourceEvidence[0].volumeId='inconsistent'
       $tx.priorEvidence[0].volumeId='inconsistent'
@@ -285,6 +310,15 @@ if ('Crash' -match $CasePattern) {
   foreach ($gap in 'rollingBack','undoPlace-intent','undoPlace-filesystem','undoPlace','undoHold-intent','undoHold-filesystem','undoHold','rollbackMetadata-intent','metadata-time-filesystem','rolledBack') { Test-MoveBoundary $gap -Reverse }
 }
 if ('CrashVolume' -match $CasePattern) { Test-MoveBoundary volume; Test-MoveBoundary parent }
+if ('CrashEmptyHolding' -match $CasePattern) {
+  Test-MoveBoundary emptyHolding
+  Test-MoveBoundary emptyHolding -Reverse -BeforeUndo applying
+}
+if ('CrashRollbackWrite' -match $CasePattern) {
+  foreach ($phase in 'hold-intent','hold-parent-filesystem','hold-filesystem','place-intent','place-filesystem') {
+    Test-MoveBoundary rollbackWrite -Reverse -BeforeUndo $phase
+  }
+}
 if ('CrashAuthority' -match $CasePattern) { Test-MoveBoundary authority }
 if ('CrashCleanup' -match $CasePattern) {
   Test-MoveBoundary holding-removed

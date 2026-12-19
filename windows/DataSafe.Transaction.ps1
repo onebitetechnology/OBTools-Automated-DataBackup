@@ -140,7 +140,8 @@ function Assert-DataSafeTransactionSchema($Transaction, [string]$Path) {
   if ($version -ge 2) { $fields += @('previousPointer','pointerCaptured','destinationFileSystem','timestampToleranceTicks') }
   if ($version -ge 3) { $fields += 'mutationIntent' }
   if ($version -eq 4) {
-    $fields += @('sourceEvidence','priorEvidence','destinationVolumeId')
+    $fields += @('sourceEvidence','priorEvidence','destinationVolumeId','holdingCreated')
+    if ($Transaction.holdingCreated -isnot [bool]) { throw 'Invalid DataSafe holding creation flag.' }
     if ([string]::IsNullOrWhiteSpace((Get-DataSafeManifestScalar $Transaction destinationVolumeId))) { throw 'Missing DataSafe backup volume identity.' }
   }
   Assert-DataSafeTransactionFields $Transaction $fields
@@ -379,6 +380,14 @@ function Assert-DataSafeTransactionSchema($Transaction, [string]$Path) {
     }
   }
   if ($total -ne [decimal]$Transaction.stageBytes) { throw 'DataSafe transaction stage byte count is invalid.' }
+  if ($version -eq 4) {
+    $evacuated=@($Transaction.operations | Where-Object { $_.kind -ceq 'move' -and $_.archiveState -ceq 'done' }).Count
+    # The first hold intent owns the mkdir gap. After it clears, retain
+    # creation evidence even when rollback has returned the last held leaf.
+    if (($evacuated -and !$Transaction.holdingCreated) -or
+        ($Transaction.holdingCreated -and (!$moves.Count -or !$Transaction.pointerCaptured -or
+          (!$evacuated -and $state -cnotin @('rollingBack','rolledBack'))))) { throw 'DataSafe holding creation contradicts move state.' }
+  }
   if ($version -ge 3) { Assert-DataSafeMutationIntentSchema $Transaction $repo }
   return $repo
 }
@@ -481,6 +490,7 @@ function ConvertTo-DataSafePlannedTransaction($Repository, $Plan) {
   if ($Plan.OperationSchemaVersion -eq 2) {
     $transaction.formatVersion=4
     $transaction.operationSchemaVersion=2
+    $transaction | Add-Member holdingCreated $false
     $transaction | Add-Member destinationVolumeId (Get-DataSafeAppVolumeUniqueId $repo.Root)
     $transaction | Add-Member sourceEvidence $Plan.sourceEvidence
     $transaction | Add-Member priorEvidence $Plan.priorEvidence
@@ -557,6 +567,7 @@ function Assert-DataSafeHolding($Repository,$Transaction) {
     $dir=ConvertFrom-DataSafeExtendedPath $ext
     Assert-DataSafeNoReparsePath $dir
     if (!$known.Count -or $dir -cne (Join-Path $root $Transaction.transactionId) -or
+        (!$Transaction.holdingCreated -and ($null -eq $Transaction.mutationIntent -or $Transaction.mutationIntent.kind -cne 'hold')) -or
         $Transaction.state -cnotin @('applying','rollingBack') -or !(Test-DataSafeDirectory $dir)) { throw 'DataSafe unowned holding directory.' }
     foreach ($child in [IO.Directory]::GetFileSystemEntries($ext)) {
       if (!$known.ContainsKey((ConvertFrom-DataSafeExtendedPath $child))) { throw 'DataSafe unknown holding content.' }
@@ -745,12 +756,36 @@ function Set-DataSafeTransactionState($Transaction, [string]$State) {
   if ($State -cnotin $graph[$Transaction.state]) { throw "DataSafe transaction illegal state transition: $($Transaction.state) -> $State" }
   if ($State -ceq 'committed') { Assert-DataSafeTransactionCommit $owner }
   if ($State -ceq 'rolledBack') { Initialize-DataSafeApplyJournal $owner; Assert-DataSafeTransactionRollback $owner }
+  $forwardIntent=$null
   if ($State -ceq 'rollingBack') {
     $pointer = Read-DataSafeCurrentPointer $owner.Repository
     if ($null -ne $pointer -and $pointer.transactionId -ieq $Transaction.transactionId) { throw 'DataSafe committed pointer cannot be rolled back.' }
+    if ($Transaction.formatVersion -eq 4 -and $null -ne $Transaction.mutationIntent -and
+        $Transaction.mutationIntent.kind -cin @('hold','place')) {
+      # Publish the proved location and reversal decision in one revision.
+      # A durable applying journal must never lose its forward intent here.
+      Assert-DataSafeHolding $owner.Repository $Transaction
+      $forwardIntent=$Transaction.mutationIntent
+      $move=$Transaction.operations[$forwardIntent.sequence-1]
+      $hadHolding=$Transaction.holdingCreated
+      $atTarget=(Assert-DataSafeMovePayload $move $forwardIntent) -ceq $forwardIntent.targetPath
+      if ($forwardIntent.kind -ceq 'hold') {
+        if (Test-DataSafeDirectory ([IO.Path]::GetDirectoryName($move.holdingPath))) { $Transaction.holdingCreated=$true }
+        if ($atTarget) { $move.archiveState='done' }
+      } elseif ($atTarget) { $move.promoteState='done' }
+      $Transaction.mutationIntent=$null
+    }
   }
   $old = $Transaction.state; $Transaction.state = $State
-  try { Save-DataSafeOwnedTransaction $owner } catch { $Transaction.state = $old; throw }
+  try { Save-DataSafeOwnedTransaction $owner } catch {
+    $Transaction.state=$old
+    if ($null -ne $forwardIntent) {
+      $Transaction.mutationIntent=$forwardIntent
+      $Transaction.holdingCreated=$hadHolding
+      if ($forwardIntent.kind -ceq 'hold') { $move.archiveState='pending' } else { $move.promoteState='pending' }
+    }
+    throw
+  }
   if ($State -cin @('committed','rolledBack')) {
     Release-DataSafeOperationLock $owner.Handle (ConvertTo-DataSafeExtendedPath $owner.LockPath)
     $owner.Handle = $null
@@ -1406,6 +1441,7 @@ function Invoke-DataSafeOwnedMove($Owner,$Operation,$Kind,[scriptblock]$AfterOpe
   $tx=$Owner.Transaction
   $step=Get-DataSafeMoveStep $Operation $Kind
   if ($null -eq $tx.mutationIntent) {
+    if ($Kind -ceq 'hold' -and !$tx.holdingCreated) { Assert-DataSafeHolding $Owner.Repository $tx }
     $null=Assert-DataSafeMovePayload $Operation $null
     $tx.mutationIntent=[PSCustomObject][ordered]@{
       transactionId=$tx.transactionId; sequence=$Operation.sequence; sourceId=$Operation.sourceId
@@ -1427,7 +1463,7 @@ function Invoke-DataSafeOwnedMove($Owner,$Operation,$Kind,[scriptblock]$AfterOpe
   }
   if ((Assert-DataSafeMovePayload $Operation $tx.mutationIntent) -cne $step.To) { throw 'DataSafe move verification failed.' }
   switch ($Kind) {
-    hold { $Operation.archiveState='done' }
+    hold { $Operation.archiveState='done'; $tx.holdingCreated=$true }
     place { $Operation.promoteState='done' }
     undoPlace { $Operation.promoteState='pending'; $Operation.metadataState='pending' }
     undoHold { $Operation.archiveState='pending' }
@@ -1632,17 +1668,6 @@ function Undo-DataSafeTransaction($Transaction,[scriptblock]$AfterOperation=$nul
     Assert-DataSafePriorEvidence $repo $Transaction
     Assert-DataSafeTransactionOwnedHistory $owner
     Assert-DataSafeMutationIntentState $owner
-  }
-  if ($null -ne $Transaction.mutationIntent -and $Transaction.mutationIntent.kind -cin @('hold','place')) {
-    # Cancel an unexecuted forward rename. If it already succeeded, capture
-    # the proven location before asking the reverse pass to move anything.
-    $intent=$Transaction.mutationIntent
-    $op=$Transaction.operations[$intent.sequence-1]
-    if ((Assert-DataSafeMovePayload $op $intent) -ceq $intent.targetPath) {
-      if ($intent.kind -ceq 'hold') { $op.archiveState='done' } else { $op.promoteState='done' }
-    }
-    $Transaction.mutationIntent=$null
-    Save-DataSafeOwnedTransaction $owner
   }
   if ($null -ne $Transaction.mutationIntent -and $Transaction.mutationIntent.kind -cin @('metadata','rollbackMetadata','undoPlace','undoHold')) { Resume-DataSafeMutationIntent $owner $AfterOperation }
   if ($Transaction.state -cne 'rollingBack') {
