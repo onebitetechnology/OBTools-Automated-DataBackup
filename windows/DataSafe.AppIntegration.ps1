@@ -178,6 +178,26 @@ function Get-DataSafeAppVolumeUniqueId([string]$ResolvedPath) {
   return [string]$volumes[0].UniqueId
 }
 
+function Get-DataSafeSourceEvidence($Jobs) {
+  foreach ($job in $Jobs) {
+    try {
+      $id = Get-DataSafeManifestScalar $job 'id'
+      $path = Get-DataSafeManifestScalar $job 'path'
+      Assert-DataSafeManifestSourcePath $path
+      if ($path -notmatch '^[a-zA-Z]:[\\/]') { continue }
+      $root = [IO.Path]::GetFullPath($path)
+      if ($root.Length -gt 3) { $root = $root.TrimEnd('\') }
+      Assert-DataSafeNoReparsePath $root
+      $volume = Get-DataSafeAppVolumeUniqueId $root
+      if ($volume -isnot [string] -or [string]::IsNullOrWhiteSpace($volume)) { continue }
+      [PSCustomObject][ordered]@{ sourceId=$id; root=$root; volumeId=$volume }
+    } catch {
+      # Identity is optional. Never substitute a drive letter or a label.
+      continue
+    }
+  }
+}
+
 function Write-DataSafeAppBackupResult([string]$OperationId, $DestinationId, [string]$Outcome, $Status, [string]$Message) {
   $parsedId = [guid]::Empty
   $correlation = if ([guid]::TryParseExact($OperationId, 'D', [ref]$parsedId) -and $parsedId -ne [guid]::Empty) { $OperationId } else { $null }

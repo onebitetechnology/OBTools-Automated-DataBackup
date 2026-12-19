@@ -24,6 +24,71 @@ function ConvertTo-DataSafePlanInt64([decimal]$Value) {
   return [long]$Value
 }
 
+function New-DataSafeMoveIndex($Manifest, $Evidence) {
+  $comparison = [StringComparer]::OrdinalIgnoreCase
+  $sources = New-Object 'System.Collections.Generic.Dictionary[string,object]' $comparison
+  $volumes = New-Object 'System.Collections.Generic.Dictionary[string,string]' $comparison
+  $paths = New-Object 'System.Collections.Generic.Dictionary[string,object]' $comparison
+  $files = New-Object 'System.Collections.Generic.Dictionary[string,object]' $comparison
+  foreach ($source in $Manifest.sources) { $sources.Add($source.sourceId, $source) }
+  foreach ($record in $Evidence) {
+    $id = Get-DataSafeManifestScalar $record 'sourceId'
+    $root = Get-DataSafeManifestScalar $record 'root'
+    $volume = Get-DataSafeManifestScalar $record 'volumeId'
+    if (-not $sources.ContainsKey($id) -or $volumes.ContainsKey($id) -or
+        [string]::IsNullOrWhiteSpace($volume) -or $root -notmatch '^[a-zA-Z]:\\' -or
+        -not $comparison.Equals($root.TrimEnd('\'), [IO.Path]::GetFullPath($sources[$id].path).TrimEnd('\'))) { return }
+    $volumes.Add($id, $volume)
+  }
+  foreach ($entry in $Manifest.entries) {
+    if (-not $entry.versionLocation.StartsWith('Latest Backup/', [StringComparison]::Ordinal)) { return }
+    $prefix = $entry.sourceId + [char]0
+    $paths.Add(($prefix + $entry.relativePath), $entry)
+    # Validated manifests are sorted parent-first. Require explicit directories
+    # so a missing leaf also rules out any descendants at that name.
+    $slash = $entry.relativePath.LastIndexOf('/')
+    if ($slash -ge 0 -and -not $paths.ContainsKey($prefix + $entry.relativePath.Substring(0,$slash))) { return }
+    if ($entry.entryType -cne 'file') { continue }
+    $key = $prefix + $entry.length + ':' + $entry.sha256
+    # Null permanently marks duplicates, including unchanged files.
+    if ($files.ContainsKey($key)) { $files[$key] = $null }
+    else { $files.Add($key, $entry) }
+  }
+  return [PSCustomObject]@{ Sources=$sources; Volumes=$volumes; Paths=$paths; Files=$files }
+}
+
+function Get-DataSafeMovePairs($Previous, $Current, $PriorEvidence, $Evidence) {
+  if ($null -eq $Previous -or $null -eq $PriorEvidence -or $null -eq $Evidence) { return }
+  $before = ConvertTo-DataSafeValidatedManifest $Previous
+  $after = ConvertTo-DataSafeValidatedManifest $Current
+  if ($before.sourceErrors.Count -or $after.sourceErrors.Count) { return }
+  $old = New-DataSafeMoveIndex $before $PriorEvidence
+  $new = New-DataSafeMoveIndex $after $Evidence
+  if ($null -eq $old -or $null -eq $new) { return }
+  $comparison = [StringComparer]::OrdinalIgnoreCase
+  # A file turning into a directory (or vice versa) can obstruct a parent
+  # in either direction. Leave that transition to conservative processing.
+  foreach ($key in $old.Paths.Keys) {
+    if ($new.Paths.ContainsKey($key) -and $old.Paths[$key].entryType -cne $new.Paths[$key].entryType) { return }
+  }
+  # Validation sorted by source and relative path; emit in old-name order.
+  foreach ($entry in $before.entries) {
+    $id = $entry.sourceId
+    if ($entry.entryType -cne 'file' -or -not $old.Volumes.ContainsKey($id) -or
+        -not $new.Volumes.ContainsKey($id) -or -not $comparison.Equals($old.Volumes[$id], $new.Volumes[$id]) -or
+        -not $comparison.Equals($old.Sources[$id].path.TrimEnd('\/').Replace('/','\'), $new.Sources[$id].path.TrimEnd('\/').Replace('/','\')) -or
+        -not $comparison.Equals($old.Sources[$id].relativeDestination, $new.Sources[$id].relativeDestination)) { continue }
+    $prefix = $id + [char]0
+    $key = $prefix + $entry.length + ':' + $entry.sha256
+    $target = $new.Files[$key]
+    if ($null -eq $old.Files[$key] -or $null -eq $target -or
+        $new.Paths.ContainsKey($prefix + $entry.relativePath) -or $old.Paths.ContainsKey($prefix + $target.relativePath)) { continue }
+    [PSCustomObject][ordered]@{
+      sourceId=$id; from=$entry.relativePath; to=$target.relativePath; length=$entry.length; sha256=$entry.sha256
+    }
+  }
+}
+
 function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentManifest, $Capabilities, [long]$FreeBytes) {
   $plan = [PSCustomObject][ordered]@{
     TransactionId = [guid]::NewGuid().ToString('D')
