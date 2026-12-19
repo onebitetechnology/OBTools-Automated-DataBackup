@@ -108,8 +108,14 @@ function Assert-DataSafeLiveEvidence($Evidence) {
   }
 }
 
-function Get-DataSafeCommittedEvidence($Repository,$Previous) {
-  $pointer=Read-DataSafeCurrentPointer $Repository
+function Assert-DataSafeDestinationVolume($Repository,$Transaction) {
+  if ($Transaction.formatVersion -eq 4 -and
+      ![StringComparer]::OrdinalIgnoreCase.Equals($Transaction.destinationVolumeId,(Get-DataSafeAppVolumeUniqueId $Repository.Root))) {
+    throw 'DataSafe backup volume changed. Reconnect the original drive before recovery.'
+  }
+}
+
+function Get-DataSafeCommittedEvidence($Repository,$Previous,$Pointer=(Read-DataSafeCurrentPointer $Repository)) {
   if (($null -eq $pointer) -ne ($null -eq $Previous)) { throw 'DataSafe previous pointer/manifest baseline mismatch.' }
   if ($null -eq $pointer) { return }
   $null=Assert-DataSafeCurrentPointer $Repository $pointer $Previous
@@ -118,11 +124,12 @@ function Get-DataSafeCommittedEvidence($Repository,$Previous) {
       !$tx.repositoryRoot.Equals($Repository.Root,[StringComparison]::OrdinalIgnoreCase) -or
       $tx.computerId -ine $Repository.ComputerId) { throw 'DataSafe prior journal is not committed in this repository.' }
   $null=Assert-DataSafeCurrentPointer $Repository $pointer $tx.currentManifest
+  Assert-DataSafeDestinationVolume $Repository $tx
   if ($tx.formatVersion -eq 4) { return $tx.sourceEvidence }
 }
 
-function Assert-DataSafePriorEvidence($Repository,$Transaction) {
-  $expected=@(Get-DataSafeCommittedEvidence $Repository $Transaction.previousManifest)
+function Assert-DataSafePriorEvidence($Repository,$Transaction,$Pointer=(Read-DataSafeCurrentPointer $Repository)) {
+  $expected=@(Get-DataSafeCommittedEvidence $Repository $Transaction.previousManifest $Pointer)
   if ((ConvertTo-Json -InputObject $expected -Depth 8 -Compress) -cne
       (ConvertTo-Json -InputObject $Transaction.priorEvidence -Depth 8 -Compress)) { throw 'DataSafe predecessor evidence changed.' }
 }
@@ -132,7 +139,10 @@ function Assert-DataSafeTransactionSchema($Transaction, [string]$Path) {
   $fields = @('schema','formatVersion','operationSchemaVersion','transactionId','computerId','repositoryRoot','state','createdUtc','previousBackupTimestamp','displayHistoryFolder','previousManifest','currentManifest','stageBytes','peakRequiredBytes','metadataOverheadBytes','reserveBytes','operations','failure')
   if ($version -ge 2) { $fields += @('previousPointer','pointerCaptured','destinationFileSystem','timestampToleranceTicks') }
   if ($version -ge 3) { $fields += 'mutationIntent' }
-  if ($version -eq 4) { $fields += @('sourceEvidence','priorEvidence') }
+  if ($version -eq 4) {
+    $fields += @('sourceEvidence','priorEvidence','destinationVolumeId')
+    if ([string]::IsNullOrWhiteSpace((Get-DataSafeManifestScalar $Transaction destinationVolumeId))) { throw 'Missing DataSafe backup volume identity.' }
+  }
   Assert-DataSafeTransactionFields $Transaction $fields
   if ((Get-DataSafeManifestScalar $Transaction 'schema') -cne 'datasafe.transaction' -or
       $version -notin @(1,2,3,4) -or
@@ -297,6 +307,11 @@ function Assert-DataSafeTransactionSchema($Transaction, [string]$Path) {
       if (!$oldRelative.Equals($moves[$key].from,[StringComparison]::Ordinal)) { throw 'Unexpected move origin.' }
       $oldKey=$sourceId+[char]0+$oldRelative
       Assert-DataSafeTransactionPath $op.holdingPath (Get-DataSafeHoldingPath $repo $id $sequence)
+      $location=Get-DataSafeMoveLocation $op
+      if (($state -cin @('staging','prepared','rolledBack') -and $location -cne 'oldCurrentPath') -or
+          ($state -ceq 'committed' -and $location -cne 'currentPath') -or
+          ($location -cne 'oldCurrentPath' -and (!$Transaction.pointerCaptured -or $status -cne 'verified')) -or
+          ($op.metadataState -ceq 'done' -and $location -cne 'currentPath')) { throw 'DataSafe move location contradicts transaction state.' }
     }
     $old = $op.oldEntry; $new = $op.newEntry
     if (($kind -ceq 'add' -and ($null -ne $old -or $null -eq $new)) -or
@@ -466,6 +481,7 @@ function ConvertTo-DataSafePlannedTransaction($Repository, $Plan) {
   if ($Plan.OperationSchemaVersion -eq 2) {
     $transaction.formatVersion=4
     $transaction.operationSchemaVersion=2
+    $transaction | Add-Member destinationVolumeId (Get-DataSafeAppVolumeUniqueId $repo.Root)
     $transaction | Add-Member sourceEvidence $Plan.sourceEvidence
     $transaction | Add-Member priorEvidence $Plan.priorEvidence
   }
@@ -485,15 +501,82 @@ function ConvertTo-DataSafePlannedTransaction($Repository, $Plan) {
   return $transaction
 }
 
-function Assert-DataSafeExecutionSupported($Transaction) {
-  if ($Transaction.formatVersion -eq 4 -and @($Transaction.operations | Where-Object kind -eq move).Count) {
-    throw 'Move execution requires holding and rollback support.'
+# Reuse the durable two-step flags: archive means evacuated (not archived
+# to history), promote means placed. Undo clears them in reverse order.
+function Get-DataSafeMoveLocation($Operation) {
+  if ($Operation.archiveState -ceq 'pending') {
+    if ($Operation.promoteState -cne 'pending') { throw 'DataSafe move placement without evacuation.' }
+    return 'oldCurrentPath'
+  }
+  if ($Operation.promoteState -ceq 'done') { return 'currentPath' }
+  return 'holdingPath'
+}
+
+function Get-DataSafeMoveStep($Operation,$Kind) {
+  switch -CaseSensitive ($Kind) {
+    hold      { $from='oldCurrentPath'; $to='holdingPath' }
+    place     { $from='holdingPath'; $to='currentPath' }
+    undoPlace { $from='currentPath'; $to='holdingPath' }
+    undoHold  { $from='holdingPath'; $to='oldCurrentPath' }
+    default { throw 'DataSafe unknown move intent.' }
+  }
+  if ((Get-DataSafeMoveLocation $Operation) -cne $from) { throw 'DataSafe move intent contradicts recorded location.' }
+  return [PSCustomObject]@{From=$Operation.$from;To=$Operation.$to}
+}
+
+function Assert-DataSafeMovePayload($Operation,$Intent) {
+  $location=Get-DataSafeMoveLocation $Operation
+  $found=$null
+  foreach ($path in @($Operation.oldCurrentPath,$Operation.holdingPath,$Operation.currentPath)) {
+    if (Test-DataSafeTransactionObject $path $null) { continue }
+    if ($found -or !(Test-DataSafeTransactionObject $path $Operation.oldEntry)) { throw 'DataSafe duplicate or damaged move payload.' }
+    $found=$path
+  }
+  if (!$found -or ($found -cne $Operation.$location -and
+      ($null -eq $Intent -or $Intent.sequence -ne $Operation.sequence -or
+       $Intent.kind -cnotin @('hold','place','undoPlace','undoHold') -or $found -cne $Intent.targetPath))) {
+    throw 'DataSafe move bytes missing or at an unexplained location.'
+  }
+  return $found
+}
+
+function Assert-DataSafeHolding($Repository,$Transaction) {
+  $root=Join-Path $Repository.MetadataRoot holding
+  Assert-DataSafeNoReparsePath $root
+  if (Test-DataSafeFile $root) { throw 'DataSafe unknown holding root.' }
+  $known=@{}
+  if ($null -ne $Transaction -and $Transaction.formatVersion -eq 4) {
+    foreach ($op in $Transaction.operations) {
+      if ($op.kind -cne 'move') { continue }
+      $null=Assert-DataSafeMovePayload $op $Transaction.mutationIntent
+      $known[$op.holdingPath]=$true
+    }
+  }
+  if (!(Test-DataSafeDirectory $root)) { return }
+  foreach ($ext in [IO.Directory]::GetFileSystemEntries((ConvertTo-DataSafeExtendedPath $root))) {
+    $dir=ConvertFrom-DataSafeExtendedPath $ext
+    Assert-DataSafeNoReparsePath $dir
+    if (!$known.Count -or $dir -cne (Join-Path $root $Transaction.transactionId) -or
+        $Transaction.state -cnotin @('applying','rollingBack') -or !(Test-DataSafeDirectory $dir)) { throw 'DataSafe unowned holding directory.' }
+    foreach ($child in [IO.Directory]::GetFileSystemEntries($ext)) {
+      if (!$known.ContainsKey((ConvertFrom-DataSafeExtendedPath $child))) { throw 'DataSafe unknown holding content.' }
+    }
+  }
+}
+
+function Complete-DataSafeHolding($Owner,[scriptblock]$AfterOperation) {
+  $tx=$Owner.Transaction
+  if ($tx.formatVersion -ne 4) { return }
+  Assert-DataSafeHolding $Owner.Repository $tx
+  $dir=Join-Path $Owner.Repository.MetadataRoot ('holding\'+$tx.transactionId)
+  if (Test-DataSafeDirectory $dir) {
+    [IO.Directory]::Delete((ConvertTo-DataSafeExtendedPath $dir),$false)
+    Send-DataSafeTransactionBoundary $Owner $null holding-removed $AfterOperation
   }
 }
 
 function New-DataSafeTransaction($Repository, $Plan) {
   $transaction=ConvertTo-DataSafePlannedTransaction $Repository $Plan
-  Assert-DataSafeExecutionSupported $transaction
   $repo=Read-DataSafeRepository $transaction.repositoryRoot
   $id=$transaction.transactionId
   $path=Join-Path $repo.TransactionRoot ($id+'.json')
@@ -509,8 +592,10 @@ function New-DataSafeTransaction($Repository, $Plan) {
   $handle = Acquire-DataSafeOperationLock (ConvertTo-DataSafeExtendedPath $lockPath)
   try {
     if ($transaction.formatVersion -eq 4) {
+      Assert-DataSafeDestinationVolume $repo $transaction
       Assert-DataSafePriorEvidence $repo $transaction
       Assert-DataSafeLiveEvidence $transaction.sourceEvidence
+      Assert-DataSafeHolding $repo $transaction
     }
     Assert-DataSafeTransactionSelections $transaction
     Assert-DataSafeTransactionSpaceAndHistory $transaction $repo $transaction.stageBytes
@@ -539,6 +624,7 @@ function Get-DataSafeTransactionOwner($Transaction) {
   if (-not [object]::ReferenceEquals($owner.Transaction, $Transaction) -or $null -eq $owner.Handle -or -not $owner.Handle.CanWrite) { throw 'DataSafe transaction requires its live lock owner.' }
   if ((ConvertTo-Json -InputObject $Transaction -Depth 32 -Compress) -cne $owner.Json) { throw 'DataSafe transaction in-memory metadata was changed outside its journal writer.' }
   $disk = Read-DataSafeTransaction $owner.Path
+  Assert-DataSafeDestinationVolume $owner.Repository $disk
   if ((ConvertTo-Json -InputObject $disk -Depth 32 -Compress) -cne $owner.Json) { throw 'DataSafe transaction durable metadata was changed outside its live owner.' }
   return $owner
 }
@@ -875,6 +961,13 @@ function Assert-DataSafeTransactionCommit($Owner) {
   $pointer = Read-DataSafeCurrentPointer $Owner.Repository
   if ($null -eq $pointer -or $pointer.transactionId -cne $tx.transactionId) { throw 'DataSafe transaction cannot commit without its durable pointer.' }
   $null = Assert-DataSafeCurrentPointer $Owner.Repository $pointer $tx.currentManifest
+  if ($tx.formatVersion -eq 4) {
+    if (!$tx.pointerCaptured -or $null -ne $tx.mutationIntent) { throw 'Incomplete DataSafe transaction at publication.' }
+    # The pointer has advanced. Bind predecessor evidence to the captured
+    # pointer, not to the PC or to the newly authoritative manifest.
+    Assert-DataSafePriorEvidence $Owner.Repository $tx $tx.previousPointer
+    Assert-DataSafeHolding $Owner.Repository $tx
+  }
   Assert-DataSafeTransactionTree $Owner.Repository $tx.currentManifest -Metadata -TimestampToleranceTicks $tx.timestampToleranceTicks
 }
 
@@ -992,6 +1085,7 @@ function Test-DataSafeTransactionProgress($Owner) {
   # A matching current file with its stage still present is not a completed
   # rename. A preexisting implicit directory is likewise not a new promotion.
   foreach ($op in $Owner.Transaction.operations) {
+    if ($op.kind -ceq 'move' -and ($op.archiveState -ceq 'done' -or $null -ne $Owner.Transaction.mutationIntent)) { return $true }
     if ($null -ne $op.historyPath -and (Test-DataSafeTransactionObject $op.historyPath $op.oldEntry) -and
         (-not (Test-DataSafeTransactionObject $op.oldCurrentPath $op.oldEntry) -or ($Owner.Transaction.formatVersion -ge 2 -and $op.archiveState -ceq 'done'))) { return $true }
     if ($op.kind -cin @('add','replace') -and (Test-DataSafeTransactionObject $op.currentPath $op.newEntry)) {
@@ -1055,12 +1149,23 @@ function Assert-DataSafeMutationIntentSchema($Transaction,$Repository) {
       $Transaction.state -cnotin @('applying','rollingBack') -or -not $Transaction.pointerCaptured) { throw 'DataSafe mutation intent authority/state is invalid.' }
   $sequence=Get-DataSafeManifestScalar $i 'sequence' 'integer'
   $kind=Get-DataSafeManifestScalar $i 'kind'
+  if ($Transaction.formatVersion -eq 4 -and $kind -cin @('hold','place','undoPlace','undoHold')) {
+    if ($sequence -lt 1 -or $sequence -gt $Transaction.operations.Count -or
+        $i.directories -isnot [array] -or $i.directories.Count -or $null -ne $i.before -or
+        (($kind -cin @('undoPlace','undoHold')) -ne ($Transaction.state -ceq 'rollingBack'))) { throw 'Invalid DataSafe move intent.' }
+    $op=$Transaction.operations[$sequence-1]
+    if ($op.kind -cne 'move' -or (Get-DataSafeManifestScalar $i sourceId) -cne $op.sourceId -or
+        (Get-DataSafeManifestScalar $i relativePath) -cne $op.relativePath) { throw 'Invalid DataSafe move binding.' }
+    Assert-DataSafeTransactionPath $i.targetPath (Get-DataSafeMoveStep $op $kind).To
+    return
+  }
   if ($kind -cnotin @('archive','promote','metadata','rollbackMetadata') -or $sequence -lt 0 -or $sequence -gt $Transaction.operations.Count -or
       ($kind -cin @('archive','promote') -and $sequence -eq 0) -or $i.directories -isnot [array]) { throw 'DataSafe mutation intent kind/sequence is invalid.' }
   $source=Get-DataSafeManifestScalar $i 'sourceId'; $relative=Get-DataSafeManifestScalar $i 'relativePath'
   if ($sequence -gt 0) {
     $op=$Transaction.operations[$sequence-1]
-    if ($op.sourceId -ine $source -or $op.relativePath -ine $relative -or
+    $boundRelative=$(if ($kind -ceq 'rollbackMetadata' -and $op.kind -ceq 'move') { $op.oldRelativePath } else { $op.relativePath })
+    if ($op.sourceId -ine $source -or $boundRelative -ine $relative -or
         ($kind -ceq 'archive' -and $op.kind -cnotin @('replace','delete')) -or
         ($kind -ceq 'promote' -and $op.kind -cnotin @('add','replace'))) { throw 'DataSafe mutation intent operation identity is invalid.' }
   }
@@ -1131,6 +1236,10 @@ function Start-DataSafeMutationIntent($Owner,$Operation,$Entry,[string]$Path,[st
 
 function Assert-DataSafeMutationIntentState($Owner) {
   $i=$Owner.Transaction.mutationIntent; if ($null -eq $i) { return }
+  if ($i.kind -cin @('hold','place','undoPlace','undoHold')) {
+    $null=Assert-DataSafeMovePayload $Owner.Transaction.operations[$i.sequence-1] $i
+    return
+  }
   $target=Get-DataSafeIntentTarget $Owner.Transaction $i
   foreach ($dir in $i.directories) {
     Assert-DataSafeNoReparsePath $dir
@@ -1293,9 +1402,47 @@ function Invoke-DataSafeOwnedPromotion($Owner,$Operation,[scriptblock]$AfterOper
   Save-DataSafeTransactionBoundary $Owner $op promoted $AfterOperation
 }
 
+function Invoke-DataSafeOwnedMove($Owner,$Operation,$Kind,[scriptblock]$AfterOperation) {
+  $tx=$Owner.Transaction
+  $step=Get-DataSafeMoveStep $Operation $Kind
+  if ($null -eq $tx.mutationIntent) {
+    $null=Assert-DataSafeMovePayload $Operation $null
+    $tx.mutationIntent=[PSCustomObject][ordered]@{
+      transactionId=$tx.transactionId; sequence=$Operation.sequence; sourceId=$Operation.sourceId
+      relativePath=$Operation.relativePath; targetPath=$step.To; kind=$Kind; directories=@(); before=$null
+    }
+    Save-DataSafeTransactionBoundary $Owner $Operation ($Kind+'-intent') $AfterOperation
+  }
+  $parent=[IO.Path]::GetDirectoryName($step.To)
+  Assert-DataSafeNoReparsePath $parent
+  if (!(Test-DataSafeDirectory $parent)) {
+    if ($Kind -cnotin @('hold','undoPlace')) { throw 'DataSafe move parent missing.' }
+    Ensure-DataSafeDirectory $parent
+    Send-DataSafeTransactionBoundary $Owner $Operation ($Kind+'-parent-filesystem') $AfterOperation
+  }
+  if ($Kind -ceq 'place' -and !(Test-DataSafeTransactionDirectoryOwned $Owner $parent)) { throw 'DataSafe unowned placement parent.' }
+  if ((Assert-DataSafeMovePayload $Operation $tx.mutationIntent) -ceq $step.From) {
+    Move-DataSafeSameVolume $step.From $step.To -FileOnly
+    Send-DataSafeTransactionBoundary $Owner $Operation ($Kind+'-filesystem') $AfterOperation
+  }
+  if ((Assert-DataSafeMovePayload $Operation $tx.mutationIntent) -cne $step.To) { throw 'DataSafe move verification failed.' }
+  switch ($Kind) {
+    hold { $Operation.archiveState='done' }
+    place { $Operation.promoteState='done' }
+    undoPlace { $Operation.promoteState='pending'; $Operation.metadataState='pending' }
+    undoHold { $Operation.archiveState='pending' }
+  }
+  $tx.mutationIntent=$null
+  Save-DataSafeTransactionBoundary $Owner $Operation $Kind $AfterOperation
+}
+
 function Resume-DataSafeMutationIntent($Owner,[scriptblock]$AfterOperation) {
   $i=$Owner.Transaction.mutationIntent; if ($null -eq $i) { return }
   Assert-DataSafeMutationIntentState $Owner
+  if ($i.kind -cin @('hold','place','undoPlace','undoHold')) {
+    Invoke-DataSafeOwnedMove $Owner $Owner.Transaction.operations[$i.sequence-1] $i.kind $AfterOperation
+    return
+  }
   $target=Get-DataSafeIntentTarget $Owner.Transaction $i
   switch -CaseSensitive ($i.kind) {
     archive { Invoke-DataSafeOwnedArchive $Owner $target.Operation $AfterOperation }
@@ -1308,6 +1455,7 @@ function Invoke-DataSafeTransaction($Transaction, [scriptblock]$AfterOperation =
   $owner = Get-DataSafeTransactionOwner $Transaction
   if ($Transaction.state -cnotin @('prepared','applying')) { throw 'DataSafe apply requires prepared/applying state.' }
   $repo = $owner.Repository
+  if ($Transaction.formatVersion -eq 4) { Assert-DataSafeHolding $repo $Transaction }
   $tolerance = if ($Transaction.formatVersion -ge 2) { $Transaction.timestampToleranceTicks } else { (Get-DataSafeDestinationCapabilities $repo.Root).TimestampToleranceTicks }
   $progress=Test-DataSafeTransactionProgress $owner
   $intent=$(if ($Transaction.formatVersion -ge 3) { $Transaction.mutationIntent } else { $null })
@@ -1333,11 +1481,19 @@ function Invoke-DataSafeTransaction($Transaction, [scriptblock]$AfterOperation =
   Initialize-DataSafeApplyJournal $owner
   if ($Transaction.formatVersion -eq 4) {
     Assert-DataSafePriorEvidence $repo $Transaction
-    Assert-DataSafeLiveEvidence $Transaction.sourceEvidence
+    if (!$progress) {
+      Assert-DataSafeLiveEvidence $Transaction.sourceEvidence
+      foreach ($op in $Transaction.operations) {
+        if ($op.kind -ceq 'move') { Assert-DataSafeTransactionSource $op $null }
+      }
+    }
   }
   Send-DataSafeTransactionBoundary $owner $null 'apply-journal' $AfterOperation
   if ($Transaction.state -ceq 'prepared') { Set-DataSafeTransactionState $Transaction applying; Send-DataSafeTransactionBoundary $owner $null 'applying' $AfterOperation }
   Resume-DataSafeMutationIntent $owner $AfterOperation
+  foreach ($op in $Transaction.operations) {
+    if ($op.kind -ceq 'move' -and $op.archiveState -ceq 'pending') { Invoke-DataSafeOwnedMove $owner $op hold $AfterOperation }
+  }
   # Old entries are handled individually, deepest first. Directories are never
   # recursively moved: children can belong to different history categories.
   foreach ($op in @($Transaction.operations | Sort-Object @{Expression={ $_.relativePath.Split('/').Count }; Descending=$true}, sequence)) {
@@ -1357,7 +1513,13 @@ function Invoke-DataSafeTransaction($Transaction, [scriptblock]$AfterOperation =
   }
   foreach ($op in $newOperations) {
     if ($op.promoteState -ceq 'done') { continue }
+    if ($op.kind -ceq 'move') { continue }
     Invoke-DataSafeOwnedPromotion $owner $op $AfterOperation
+  }
+  # No unfinished ordinary promotion can own the one intent slot when a
+  # placed move must be evacuated again for rollback.
+  foreach ($op in $newOperations) {
+    if ($op.kind -ceq 'move' -and $op.promoteState -ceq 'pending') { Invoke-DataSafeOwnedMove $owner $op place $AfterOperation }
   }
   $oldPaths = Get-DataSafeTransactionTreePaths $repo $Transaction.previousManifest
   $newPaths = Get-DataSafeTransactionTreePaths $repo $Transaction.currentManifest
@@ -1381,6 +1543,7 @@ function Invoke-DataSafeTransaction($Transaction, [scriptblock]$AfterOperation =
     }
   }
   Assert-DataSafeTransactionTree $repo $Transaction.currentManifest -Metadata -TimestampToleranceTicks $tolerance
+  Complete-DataSafeHolding $owner $AfterOperation
   $manifestPath = Join-Path $repo.ManifestRoot ($Transaction.transactionId + '.json')
   if (Test-DataSafeFile $manifestPath) {
     if ((ConvertTo-Json (Read-DataSafeManifest $manifestPath) -Depth 32 -Compress) -cne (ConvertTo-Json $Transaction.currentManifest -Depth 32 -Compress)) { throw 'DataSafe manifest UUID collision.' }
@@ -1402,6 +1565,13 @@ function Invoke-DataSafeTransaction($Transaction, [scriptblock]$AfterOperation =
 
 function Assert-DataSafeTransactionRecoverable($Owner, [switch]$Forward) {
   $tx = $Owner.Transaction; $repo = $Owner.Repository
+  $moved=@{}
+  if ($tx.formatVersion -eq 4) {
+    Assert-DataSafeHolding $repo $tx
+    foreach ($op in $tx.operations) {
+      if ($op.kind -eq 'move') { $moved[$op.oldCurrentPath]=$true; $moved[$op.currentPath]=$true }
+    }
+  }
   $oldPaths = Get-DataSafeTransactionTreePaths $repo $tx.previousManifest
   $newPaths = Get-DataSafeTransactionTreePaths $repo $tx.currentManifest
   # Prove every existing latest object is known before recovery changes anything.
@@ -1428,6 +1598,7 @@ function Assert-DataSafeTransactionRecoverable($Owner, [switch]$Forward) {
     foreach ($entry in $tx.previousManifest.entries) {
       if ($entry.entryType -cne 'file') { continue }
       $path = Join-Path $repo.Root $entry.versionLocation
+      if ($moved.ContainsKey($path)) { continue }
       if (Test-DataSafeTransactionObject $path $entry) { continue }
       $ops = @($tx.operations | Where-Object { $null -ne $_.oldEntry -and $_.oldEntry.versionLocation -ieq $entry.versionLocation -and $_.kind -in @('replace','delete') })
       if ($ops.Count -ne 1 -or -not (Test-DataSafeTransactionObject $ops[0].historyPath $entry)) { throw 'DataSafe blocked recovery: required old file is missing or corrupt.' }
@@ -1441,6 +1612,7 @@ function Assert-DataSafeTransactionRecoverable($Owner, [switch]$Forward) {
     foreach ($entry in $tx.currentManifest.entries) {
       if ($entry.entryType -cne 'file') { continue }
       $path = Join-Path $repo.Root $entry.versionLocation
+      if ($moved.ContainsKey($path)) { continue }
       if (Test-DataSafeTransactionObject $path $entry) { continue }
       $ops = @($tx.operations | Where-Object { $null -ne $_.stagedPath -and $_.newEntry.versionLocation -ieq $entry.versionLocation })
       if ($ops.Count -ne 1 -or -not (Test-DataSafeTransactionObject $ops[0].stagedPath $entry)) { throw 'DataSafe remaining new content is missing or corrupt.' }
@@ -1448,15 +1620,38 @@ function Assert-DataSafeTransactionRecoverable($Owner, [switch]$Forward) {
   }
 }
 
-function Undo-DataSafeTransaction($Transaction) {
+function Undo-DataSafeTransaction($Transaction,[scriptblock]$AfterOperation=$null) {
   $owner = Get-DataSafeTransactionOwner $Transaction; $repo = $owner.Repository
   if ($Transaction.state -cnotin @('staging','prepared','applying','rollingBack')) { throw 'DataSafe undo cannot undo a committed/terminal transaction.' }
+  if ($Transaction.formatVersion -eq 4) { Assert-DataSafeHolding $repo $Transaction }
   Initialize-DataSafeApplyJournal $owner
   $pointer = Read-DataSafeCurrentPointer $repo
   if ($null -ne $pointer -and $pointer.transactionId -ieq $Transaction.transactionId) { throw 'DataSafe committed pointer cannot be undone.' }
   Assert-DataSafeTransactionRecoverable $owner
-  if ($null -ne $Transaction.mutationIntent -and $Transaction.mutationIntent.kind -cin @('metadata','rollbackMetadata')) { Resume-DataSafeMutationIntent $owner $null }
-  if ($Transaction.state -cne 'rollingBack') { Set-DataSafeTransactionState $Transaction rollingBack }
+  if ($Transaction.formatVersion -eq 4) {
+    Assert-DataSafePriorEvidence $repo $Transaction
+    Assert-DataSafeTransactionOwnedHistory $owner
+    Assert-DataSafeMutationIntentState $owner
+  }
+  if ($null -ne $Transaction.mutationIntent -and $Transaction.mutationIntent.kind -cin @('hold','place')) {
+    # Cancel an unexecuted forward rename. If it already succeeded, capture
+    # the proven location before asking the reverse pass to move anything.
+    $intent=$Transaction.mutationIntent
+    $op=$Transaction.operations[$intent.sequence-1]
+    if ((Assert-DataSafeMovePayload $op $intent) -ceq $intent.targetPath) {
+      if ($intent.kind -ceq 'hold') { $op.archiveState='done' } else { $op.promoteState='done' }
+    }
+    $Transaction.mutationIntent=$null
+    Save-DataSafeOwnedTransaction $owner
+  }
+  if ($null -ne $Transaction.mutationIntent -and $Transaction.mutationIntent.kind -cin @('metadata','rollbackMetadata','undoPlace','undoHold')) { Resume-DataSafeMutationIntent $owner $AfterOperation }
+  if ($Transaction.state -cne 'rollingBack') {
+    Set-DataSafeTransactionState $Transaction rollingBack
+    Send-DataSafeTransactionBoundary $owner $null rollingBack $AfterOperation
+  }
+  foreach ($op in $Transaction.operations) {
+    if ($op.kind -ceq 'move' -and $op.promoteState -ceq 'done') { Invoke-DataSafeOwnedMove $owner $op undoPlace $AfterOperation }
+  }
   $oldPaths = Get-DataSafeTransactionTreePaths $repo $Transaction.previousManifest
   foreach ($op in @($Transaction.operations | Sort-Object @{Expression={ $_.relativePath.Split('/').Count }; Descending=$true}, sequence)) {
     if ($op.kind -cnotin @('add','replace')) { continue }
@@ -1482,7 +1677,7 @@ function Undo-DataSafeTransaction($Transaction) {
         }
       } else {
         [IO.Directory]::Delete($extended, $false)
-        Send-DataSafeTransactionBoundary $owner $op 'rollback-directory-removed' $null
+        Send-DataSafeTransactionBoundary $owner $op 'rollback-directory-removed' $AfterOperation
       }
     }
     Save-DataSafeOwnedTransaction $owner
@@ -1495,8 +1690,14 @@ function Undo-DataSafeTransaction($Transaction) {
         (-not $oldPaths.ContainsKey($path) -or $oldPaths[$path].entryType -ceq 'file') -and (Test-DataSafeDirectory $path)) {
       Assert-DataSafeNoReparsePath $path
       [IO.Directory]::Delete((ConvertTo-DataSafeExtendedPath $path), $false)
-      Send-DataSafeTransactionBoundary $owner $null 'rollback-parent-directory-removed' $null
+      Send-DataSafeTransactionBoundary $owner $null 'rollback-parent-directory-removed' $AfterOperation
     }
+  }
+  # Ordinary additions have now been retracted. Release their structural
+  # intent before restoring archived files or returning held payloads.
+  if ($Transaction.formatVersion -eq 4 -and $null -ne $Transaction.mutationIntent) {
+    $Transaction.mutationIntent=$null
+    Save-DataSafeOwnedTransaction $owner
   }
   if ($null -ne $Transaction.previousManifest) {
     foreach ($entry in @($Transaction.previousManifest.entries | Sort-Object @{Expression={ if ($_.entryType -ceq 'directory') { 0 } else { 1 } }}, @{Expression={ $_.relativePath.Split('/').Count }})) {
@@ -1504,6 +1705,10 @@ function Undo-DataSafeTransaction($Transaction) {
       if ($entry.entryType -ceq 'directory') { Ensure-DataSafeDirectory $path }
       elseif (-not (Test-DataSafeTransactionObject $path $entry)) {
         $op = @($Transaction.operations | Where-Object { $null -ne $_.oldEntry -and $_.oldEntry.versionLocation -ieq $entry.versionLocation })[0]
+        if ($op.kind -ceq 'move') {
+          Invoke-DataSafeOwnedMove $owner $op undoHold $AfterOperation
+          continue
+        }
         if (-not (Test-DataSafeTransactionObject $op.historyPath $entry)) { throw 'DataSafe blocked rollback: old archive verification failed.' }
         Ensure-DataSafeDirectory ([IO.Path]::GetDirectoryName($path))
         Move-DataSafeSameVolume $op.historyPath $path
@@ -1515,14 +1720,16 @@ function Undo-DataSafeTransaction($Transaction) {
     foreach ($entry in @($Transaction.previousManifest.entries | Sort-Object @{Expression={ if ($_.entryType -ceq 'file') { 0 } else { 1 } }}, @{Expression={ $_.relativePath.Split('/').Count }; Descending=$true})) {
       $ops=@($Transaction.operations | Where-Object { $null -ne $_.oldEntry -and $_.oldEntry.versionLocation -ieq $entry.versionLocation })
       $op=$(if ($ops.Count) { $ops[0] } else { $null })
-      Invoke-DataSafeOwnedMetadata $owner $op $entry (Join-Path $repo.Root $entry.versionLocation) rollbackMetadata $null
+      Invoke-DataSafeOwnedMetadata $owner $op $entry (Join-Path $repo.Root $entry.versionLocation) rollbackMetadata $AfterOperation
     }
   }
   if ($null -ne $Transaction.mutationIntent) { $Transaction.mutationIntent=$null; Save-DataSafeOwnedTransaction $owner }
   Assert-DataSafeTransactionTree $repo $Transaction.previousManifest -Metadata -TimestampToleranceTicks $Transaction.timestampToleranceTicks
   $actual = Read-DataSafeCurrentPointer $repo
   if ((ConvertTo-Json $actual -Depth 8 -Compress) -cne (ConvertTo-Json $Transaction.previousPointer -Depth 8 -Compress)) { throw 'DataSafe rollback previous pointer mismatch.' }
+  Complete-DataSafeHolding $owner $AfterOperation
   Set-DataSafeTransactionState $Transaction rolledBack
+  Send-DataSafeTransactionBoundary $owner $null rolledBack $AfterOperation
   return Complete-DataSafeTransactionResult $owner
 }
 
@@ -1537,9 +1744,10 @@ function Recover-DataSafeTransaction($Repository, [string]$TransactionPath) {
   $owner = $null
   try {
     $tx = Read-DataSafeTransaction $TransactionPath
-    Assert-DataSafeExecutionSupported $tx
     if ($tx.repositoryRoot -ine $repo.Root -or $tx.computerId -ine $repo.ComputerId) { throw 'DataSafe recovery transaction repository identity mismatch.' }
     Assert-DataSafeTransactionPath $TransactionPath (Join-Path $repo.TransactionRoot ($tx.transactionId+'.json'))
+    Assert-DataSafeDestinationVolume $repo $tx
+    Assert-DataSafeHolding $repo $tx
     $key = Get-DataSafeTransactionOwnerKey $repo.Root $repo.ComputerId $tx.transactionId
     $owner = [PSCustomObject]@{ Transaction=$tx; Repository=$repo; Path=$TransactionPath; LockPath=$lockPath; Handle=$handle; Json=(ConvertTo-Json $tx -Depth 32 -Compress) }
     $script:DataSafeTransactionOwners[$key] = $owner
@@ -1570,6 +1778,7 @@ function Recover-DataSafeTransaction($Repository, [string]$TransactionPath) {
     if ($tx.state -ceq 'committed') { throw 'DataSafe blocked recovery: committed journal has no matching pointer.' }
     if ($tx.state -ceq 'rolledBack') {
       Initialize-DataSafeApplyJournal $owner
+      if ($tx.formatVersion -eq 4) { Assert-DataSafePriorEvidence $repo $tx }
       Assert-DataSafeTransactionTree $repo $tx.previousManifest -Metadata -TimestampToleranceTicks $tx.timestampToleranceTicks
       return Complete-DataSafeTransactionResult $owner
     }

@@ -35,6 +35,7 @@ function Get-DataSafePendingTransactionEvidence($Repository) {
         (Test-DataSafeDirectory $retainedStaging) -or (Test-DataSafeFile $retainedStaging)) { $pending.Add($item) }
   }
   if ($pending.Count -gt 1) { throw 'DataSafe found multiple unresolved journals; review is required before another transaction.' }
+  Assert-DataSafeHolding $Repository $(if ($pending.Count) { $pending[0].Transaction } else { $null })
   return [PSCustomObject]@{ Pending=@($pending.ToArray()); Transactions=@($transactions.ToArray()); Warnings=@($warnings.ToArray()) }
   } catch {
     # The former inline worker kept warnings already observed even when a later
@@ -274,7 +275,7 @@ function Get-DataSafeAppRepositoryProjection($Repository,$CurrentComputerId) {
   $private=@{}; $warnings=@()
   try {
     Assert-DataSafeAppKnownChildren $repo.Root @('Latest Backup','Earlier Versions','.datasafe')
-    Assert-DataSafeAppKnownChildren $repo.MetadataRoot @('repository.json','current-manifest.json','manifests','transactions','staging','operation.lock')
+    Assert-DataSafeAppKnownChildren $repo.MetadataRoot @('repository.json','current-manifest.json','manifests','transactions','staging','holding','operation.lock')
     $evidence=Get-DataSafePendingTransactionEvidence $repo
     # Public diagnostics contain no absolute filesystem paths.
     $warnings=@($evidence.Warnings | ForEach-Object { [PSCustomObject]@{Code=$_.Code;Message='Unpublished journal temporary retained for review.'} })

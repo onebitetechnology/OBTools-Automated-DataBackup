@@ -112,7 +112,6 @@ if ('Plan' -match $CasePattern) {
     $tx=ConvertTo-DataSafePlannedTransaction $repo $p
     $path=Join-Path $repo.TransactionRoot ($tx.transactionId+'.json')
     $null=Assert-DataSafeTransactionSchema $tx $path
-    Assert-MoveRejected { New-DataSafeTransaction $repo $p } 'move execution before recovery support' 'Move execution'
     foreach ($tamper in @(
       { $bad.operations[0].oldRelativePath='b.txt' }, { $bad.operations[0].relativePath='other' },
       { $bad.operations[0].expectedNewSha256='A'*64 }, { $bad.operations[0].newEntry.length++ },
@@ -149,4 +148,154 @@ if ('Plan' -match $CasePattern) {
     Assert-Move ($mass.DeletionReviewRequired -and $mass.DeletionCountsBySource[0].DeletedFileCount -eq 2) 'True deletions'
     Write-Host 'PASS Plan'
   } finally { Remove-AppFixture $f }
+}
+
+function Test-MoveBoundary([string]$Stop,[switch]$Reverse,[switch]$Mixed,[string]$BeforeUndo='manifest') {
+  $f=New-AppFixture $WindowsRoot
+  $lease=$null
+  try {
+    . (Join-Path $f.Bin 'DataSafe.AppIntegration.ps1')
+    $repo=Initialize-DataSafeRepository $f.Destination 'Move PC' ([guid]::NewGuid().ToString('D'))
+    $jobs=$f.Config.jobs
+    $cap=Get-DataSafeFilesystemCapabilities NTFS
+    $cap | Add-Member TotalBytes ([long]20GB)
+    $ev=@(Get-DataSafeSourceEvidence $jobs)
+    if ($Mixed) {
+      Ensure-DataSafeDirectory (Join-Path $f.Source 'Album\Nested\Empty')
+      [IO.File]::WriteAllText((Join-Path $f.Source 'Album\Nested\x'),'photo')
+    } else {
+      foreach ($name in 'b.txt','c.txt','d.txt') { [IO.File]::Delete((Join-Path $f.Source $name)) }
+    }
+    $old=New-DataSafeSourceManifest $jobs
+    $first=New-DataSafeTransaction $repo (New-DataSafeIncrementalPlan $repo $null $old $cap 100GB -SourceEvidence $ev)
+    $null=Stage-DataSafeTransaction $first
+    $null=Invoke-DataSafeTransaction $first
+    $renamed=Join-Path $f.Source 'renamed.txt'
+    [IO.File]::Move((Join-Path $f.Source a.txt),$renamed)
+    [IO.File]::SetLastWriteTimeUtc($renamed,[datetime]::UtcNow.AddDays(-1))
+    if ($Mixed) {
+      [IO.Directory]::Move((Join-Path $f.Source Album),(Join-Path $f.Source Pictures))
+      [IO.File]::Move((Join-Path $f.Source b.txt),(Join-Path $f.Source 'Pictures\b.txt'))
+      [IO.File]::WriteAllText((Join-Path $f.Source c.txt),'edited')
+      [IO.File]::Delete((Join-Path $f.Source d.txt))
+    }
+    $new=New-DataSafeSourceManifest $jobs
+    $plan=New-DataSafeIncrementalPlan $repo $old $new $cap 100GB -SourceEvidence $ev
+    Assert-Move (!$plan.BlockingErrors.Count) ($plan.BlockingErrors -join ';')
+    $tx=New-DataSafeTransaction $repo $plan
+    $lease=Get-DataSafeTransactionOwner $tx
+    $null=Stage-DataSafeTransaction $tx
+    $moves=@($tx.operations | Where-Object kind -eq move)
+    Assert-Move ($moves.Count -eq $(if ($Mixed) {3} else {1}))
+    $leaf=$moves[0]
+    foreach ($m in $moves) { Assert-Move (!$m.stagedPath -and !$m.historyPath -and (Get-DataSafeSha256 $m.oldCurrentPath) -ceq $m.expectedOldSha256) }
+    if ($Stop -eq 'source') {
+      [IO.File]::WriteAllText($renamed,'changed')
+      Assert-MoveRejected { Invoke-DataSafeTransaction $tx } 'source edit' 'changed'
+      Assert-DataSafeTransactionTree $repo $old -Metadata
+      return
+    }
+    $fault=$Stop
+    if ($Stop -eq 'authority') { $fault='pointer' }
+    if ($Stop -in 'foreign','duplicate','missing','substitute','volume','parent') { $fault='hold-filesystem' }
+    $hook={param($event) if ($event.Phase -ceq $fault) { throw 'fixture interruption' }}
+    if ($Reverse) {
+      Assert-MoveRejected { Invoke-DataSafeTransaction $tx {param($event) if ($event.Phase -ceq $BeforeUndo) { throw 'fixture interruption' }} } $BeforeUndo 'fixture interruption'
+      if ($Stop -ceq 'foreignRollback') {
+        $other=$leaf.holdingPath+'.foreign'
+        [IO.File]::WriteAllText($other,'not ours')
+        $before=Get-DataSafeSha256 $lease.Path
+        Assert-MoveRejected { Undo-DataSafeTransaction $tx } $Stop 'holding'
+        Assert-Move ((Get-DataSafeSha256 $lease.Path) -ceq $before -and [IO.File]::ReadAllText($other) -ceq 'not ours' -and (Get-DataSafeSha256 $leaf.holdingPath) -ceq $leaf.expectedOldSha256) 'Rollback changed unknown content'
+        return
+      }
+      Assert-MoveRejected { Undo-DataSafeTransaction $tx $hook } $Stop 'fixture interruption'
+    } elseif ($Stop) {
+      Assert-MoveRejected { Invoke-DataSafeTransaction $tx $hook } $Stop 'fixture interruption'
+    } else { $null=Invoke-DataSafeTransaction $tx }
+    if ($lease.Handle) { Release-DataSafeOperationLock $lease.Handle (ConvertTo-DataSafeExtendedPath $lease.LockPath); $lease.Handle=$null }
+    if ($Stop -eq 'authority') {
+      $tx.sourceEvidence[0].volumeId='inconsistent'
+      $tx.priorEvidence[0].volumeId='inconsistent'
+      Write-DataSafeAtomicJson $lease.Path $tx
+      $before=Get-AppFixtureInventory $f
+      Assert-MoveRejected { Recover-DataSafeTransaction $repo $lease.Path } $Stop 'predecessor evidence'
+      Assert-Move ((Get-AppFixtureInventory $f) -ceq $before) 'Changed evidence after publication'
+      return
+    }
+    if ($fault -eq 'hold-filesystem') {
+      Assert-Move ((Get-DataSafePendingTransactionEvidence $repo).Pending.Count -eq 1)
+      switch ($Stop) {
+        volume {
+          [IO.File]::WriteAllText((Join-Path $f.Root volume.txt),'replacement-volume')
+          $before=Get-AppFixtureInventory $f
+          Assert-MoveRejected { Recover-DataSafeTransaction $repo $lease.Path } $Stop 'volume changed'
+          Assert-Move ((Get-AppFixtureInventory $f) -ceq $before) 'Mutated another volume'
+          return
+        }
+        parent {
+          $dir=[IO.Path]::GetDirectoryName($leaf.holdingPath)
+          [IO.Directory]::Move($dir,(Join-Path $f.Root 'saved'))
+          [IO.File]::WriteAllText($dir,'unrelated')
+        }
+        foreign { [IO.File]::WriteAllText(($leaf.holdingPath+'.other'),'foreign') }
+        duplicate { [IO.File]::Copy($leaf.holdingPath,$leaf.currentPath) }
+        missing { [IO.File]::Move($leaf.holdingPath,(Join-Path $f.Root 'missing')) }
+        substitute { [IO.File]::Move($leaf.holdingPath,(Join-Path $f.Root 'saved')); [IO.File]::WriteAllText($leaf.holdingPath,'unrelated') }
+      }
+      if ($Stop -ne $fault) {
+        $before=Get-AppFixtureInventory $f
+        Assert-MoveRejected { Recover-DataSafeTransaction $repo $lease.Path } $Stop
+        Assert-MoveRejected { Get-DataSafePendingTransactionEvidence $repo } $Stop
+        Assert-Move ((Get-AppFixtureInventory $f) -ceq $before) 'Changed ambiguous evidence'
+        return
+      }
+    }
+    if ($Stop -notin 'apply-journal','applying') { [IO.Directory]::Move($f.Source,($f.Source+'-offline')) }
+    foreach ($attempt in 1,2) {
+      $result=Recover-DataSafeTransaction $repo $lease.Path
+      Assert-Move ($result.FinalState -ceq $(if ($Reverse) {'rolledBack'} else {'committed'})) $Stop
+      Assert-DataSafeTransactionTree $repo $(if ($Reverse) {$old} else {$new}) -Metadata
+      foreach ($m in $moves) {
+        $remaining=@($m.currentPath,$m.oldCurrentPath,$m.holdingPath | Where-Object { Test-DataSafeFile $_ })
+        Assert-Move ($remaining.Count -eq 1 -and (Get-DataSafeSha256 $remaining[0]) -ceq $m.expectedOldSha256) $Stop
+      }
+    }
+    Write-Host "PASS move $Stop reverse=$Reverse mixed=$Mixed"
+  } finally {
+    if ($lease -and $lease.Handle) { Release-DataSafeOperationLock $lease.Handle (ConvertTo-DataSafeExtendedPath $lease.LockPath) }
+    Remove-AppFixture $f
+  }
+}
+if ('FileOnly' -match $CasePattern) {
+  $f=New-AppFixture $WindowsRoot
+  try {
+    $target=Join-Path $f.Root relocated
+    Assert-MoveRejected { Move-DataSafeSameVolume $f.Source $target -FileOnly } 'directory as moved leaf' 'file required'
+    Assert-Move ((Test-DataSafeDirectory $f.Source) -and !(Test-DataSafeDirectory $target))
+  } finally { Remove-AppFixture $f }
+}
+if ('Apply' -match $CasePattern) {
+  Test-MoveBoundary source
+  Test-MoveBoundary -Mixed
+  Test-MoveBoundary undoPlace-filesystem -Mixed -Reverse
+}
+if ('Crash' -match $CasePattern) {
+  foreach ($gap in 'hold-filesystem','place-filesystem','foreign','duplicate','missing','substitute','apply-journal','applying','hold-intent','hold-parent-filesystem','hold','place-intent','place','metadata-intent','metadata-attributes-cleared','metadata-time-filesystem','metadata-filesystem','metadata','manifest','pointer','committed') { Test-MoveBoundary $gap }
+  foreach ($gap in 'rollingBack','undoPlace-intent','undoPlace-filesystem','undoPlace','undoHold-intent','undoHold-filesystem','undoHold','rollbackMetadata-intent','metadata-time-filesystem','rolledBack') { Test-MoveBoundary $gap -Reverse }
+}
+if ('CrashVolume' -match $CasePattern) { Test-MoveBoundary volume; Test-MoveBoundary parent }
+if ('CrashAuthority' -match $CasePattern) { Test-MoveBoundary authority }
+if ('CrashCleanup' -match $CasePattern) {
+  Test-MoveBoundary holding-removed
+  Test-MoveBoundary holding-removed -Reverse
+}
+if ('CrashUndo' -match $CasePattern) {
+  Test-MoveBoundary foreignRollback -Reverse -BeforeUndo hold-filesystem
+  Test-MoveBoundary rollingBack -Reverse -BeforeUndo hold-intent
+  Test-MoveBoundary undoHold-filesystem -Reverse -BeforeUndo hold-filesystem
+  Test-MoveBoundary undoHold-intent -Reverse -BeforeUndo place-intent
+  Test-MoveBoundary undoPlace-filesystem -Reverse -BeforeUndo place-filesystem
+  Test-MoveBoundary undoPlace-parent-filesystem -Reverse
+  foreach ($gap in 'metadata-attributes-cleared','metadata-filesystem','metadata') { Test-MoveBoundary $gap -Reverse }
 }

@@ -284,7 +284,7 @@ function Assert-DataSafeNoReparsePath([string]$Path) {
   }
 }
 
-function Move-DataSafeSameVolume([string]$SourcePath, [string]$DestinationPath) {
+function Move-DataSafeSameVolume([string]$SourcePath, [string]$DestinationPath, [switch]$FileOnly) {
   Assert-DataSafeNoReparsePath $SourcePath
   Assert-DataSafeNoReparsePath $DestinationPath
   $source = [System.IO.Path]::GetFullPath((ConvertFrom-DataSafeExtendedPath $SourcePath))
@@ -298,6 +298,7 @@ function Move-DataSafeSameVolume([string]$SourcePath, [string]$DestinationPath) 
   if (Test-DataSafeFile $source) {
     [System.IO.File]::Move((ConvertTo-DataSafeExtendedPath $source), (ConvertTo-DataSafeExtendedPath $destination))
   } elseif (Test-DataSafeDirectory $source) {
+    if ($FileOnly) { throw 'DataSafe move blocked: ordinary file required.' }
     [System.IO.Directory]::Move((ConvertTo-DataSafeExtendedPath $source), (ConvertTo-DataSafeExtendedPath $destination))
   } else { throw "DataSafe move source is missing: $source" }
 }

@@ -586,16 +586,13 @@ try {
       Assert-Throws { Invoke-DataSafeTransaction $f.Tx { param($c) if ($c.Sequence -eq $script:rollbackMutationSequence -and $c.Phase -ceq 'metadata-filesystem') { throw 'apply crash' } } } 'apply crash'
       Assert-True (Test-DataSafeTransactionObject $metadataOps[0].currentPath $metadataOps[0].newEntry -Metadata) 'Forward metadata mutation was not reached.'
       Assert-True (-not (Test-DataSafeTransactionObject $metadataOps[0].oldCurrentPath $metadataOps[0].oldEntry -Metadata)) 'Rollback fixture has no real metadata to restore.'
-      $boundarySender=${function:Send-DataSafeTransactionBoundary}; $script:rollbackInternalPhase=$phase; $script:rollbackInternalFailed=$false
-      try {
-        function Send-DataSafeTransactionBoundary($Owner,$Operation,[string]$Phase,[scriptblock]$AfterOperation) {
-          & $boundarySender $Owner $Operation $Phase $AfterOperation
-          if ($Owner.Transaction.state -ceq 'rollingBack' -and $Phase -ceq $script:rollbackInternalPhase -and -not $script:rollbackInternalFailed) {
-            $script:rollbackInternalFailed=$true; throw 'rollback internal crash'
-          }
+      $script:rollbackInternalPhase=$phase
+      Assert-Throws {
+        Undo-DataSafeTransaction $f.Tx {
+          param($event)
+          if ($event.State -ceq 'rollingBack' -and $event.Phase -ceq $script:rollbackInternalPhase) { throw 'rollback internal crash' }
         }
-        Assert-Throws { Undo-DataSafeTransaction $f.Tx } 'rollback internal crash'
-      } finally { ${function:Send-DataSafeTransactionBoundary}=$boundarySender }
+      } 'rollback internal crash'
       Close-TestOwners
       Assert-True ((Recover-DataSafeTransaction $f.Repo $f.Path).FinalState -ceq 'rolledBack') 'Rollback metadata internal state blocked recovery.'
       Assert-DataSafeTransactionTree $f.Repo $f.Old -Metadata
