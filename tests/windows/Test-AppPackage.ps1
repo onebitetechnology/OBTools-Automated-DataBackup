@@ -82,7 +82,8 @@ function walk(relative, targetRoot) {
 // Enumerate source resources, not packaged resources: omissions must fail.
 walk('windows', resources);
 // Even a matching pair of trees is incomplete if a required worker is absent.
-for (const name of ['guided-restore.ps1', 'DataSafe.RecoveryIndex.ps1', 'DataSafe.RecoveryCopy.ps1']) {
+for (const name of ['guided-restore.ps1', 'DataSafe.RecoveryIndex.ps1', 'DataSafe.RecoveryCopy.ps1',
+  'backup-engine.ps1', 'DataSafe.Transaction.ps1', 'DataSafe.IncrementalPlan.ps1', 'DataSafe.AppIntegration.ps1']) {
   if (!hashes.some(file => file.path === 'windows/' + name)) throw new Error('Missing recovery resource: ' + name);
 }
 walk('data', resources);

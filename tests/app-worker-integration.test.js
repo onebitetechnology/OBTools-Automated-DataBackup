@@ -380,10 +380,6 @@ function createActualWorkerHarness(t) {
   for (const item of runtime.copiedFixtureHashes) assert.equal(sha(path.join(bin, item.name)), item.sha256);
   t.diagnostic(`Actual subprocess runtime ${runtime.powerShell} (${runtime.version}); copied source ${runtime.workerSource}; hashes ${JSON.stringify(runtime.copiedFixtureHashes)}`);
   const drive = owned('drive'), source = owned('source'), events = [], workers = [], children = new Set();
-  // Qualify the pending compatibility gate in a disposable sibling only.
-  const candidate = path.join(bin, 'qualification-engine.ps1');
-  fs.writeFileSync(candidate, fs.readFileSync(path.join(bin,'backup-engine.ps1'),'utf8')
-    .replace('$enableMoveJournal = $false','$enableMoveJournal = $true'), {flag:'wx'});
   const config = () => json(configPath), writeConfig = value => fs.writeFileSync(configPath, JSON.stringify(value));
   let authorityValue, workerGate, catalogGate;
   const h = { root, drive, source, owned, json, statusPath, config, writeConfig, events, workers, beforeWorker: null };
@@ -409,7 +405,6 @@ function createActualWorkerHarness(t) {
     return { child, done };
   }
   async function script(name, selected, args = [], onProgress) {
-    if (name === 'backup-engine.ps1' && (args.includes('-ScheduledAppRun') || args.includes('-ManualBetaRun'))) name = path.basename(candidate);
     const shadow = owned(`config-${crypto.randomUUID()}.json`);
     fs.writeFileSync(shadow, JSON.stringify(selected), { flag: 'wx' });
     try { return await processRun(['-File', path.join(bin, name), '-ConfigPath', shadow, '-StatusPath', statusPath, ...args], onProgress).done; }

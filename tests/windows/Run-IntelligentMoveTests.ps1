@@ -1,9 +1,59 @@
-param([string]$WindowsRoot=(Join-Path $PSScriptRoot '../../windows'),[string]$CasePattern='.')
+param([string]$WindowsRoot=(Join-Path $PSScriptRoot '../../windows'),[string]$CasePattern='.',[string]$LegacyInventory)
 $ErrorActionPreference='Stop'
 . (Join-Path $WindowsRoot 'DataSafe.Transaction.ps1')
 . (Join-Path $PSScriptRoot 'AppIntegrationTestHelpers.ps1')
 
 function Assert-Move($Condition,$Reason='Expected a unique move') { if (-not $Condition) { throw $Reason } }
+
+if ('Worker' -match $CasePattern) {
+  & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot Run-IncrementalEngineIntegrationTests.ps1) -WindowsRoot $WindowsRoot -CasePattern '^move qualification'
+  if ($LASTEXITCODE -ne 0) { throw 'Move worker qualification failed' }
+}
+
+# Explicitly supplied local, trusted build inventory only. Run the old writer
+# against a current committed journal, never against a real backup.
+function Test-LegacyWriter($Reader) {
+  $f=New-AppFixture $Reader.folder
+  try {
+    . (Join-Path $WindowsRoot 'DataSafe.AppIntegration.ps1')
+    function Get-DataSafeAppVolumeUniqueId($ResolvedPath) { 'fixture-volume' }
+    $id=Get-DataSafeComputerId (Join-Path $f.Root incremental-computer-id.json)
+    $repo=Initialize-DataSafeRepository $f.Destination $f.Config.computerName $id
+    $cap=Get-DataSafeFilesystemCapabilities NTFS
+    $cap | Add-Member TotalBytes ([long]20GB)
+    $jobs=$f.Config.jobs
+    $manifest=New-DataSafeSourceManifest $jobs
+    $plan=New-DataSafeIncrementalPlan $repo $null $manifest $cap 100GB -SourceEvidence @(Get-DataSafeSourceEvidence $jobs)
+    $tx=New-DataSafeTransaction $repo $plan
+    $null=Stage-DataSafeTransaction $tx
+    $null=Invoke-DataSafeTransaction $tx
+    Assert-Move ($tx.formatVersion -eq 4) 'Expected v4 authority'
+    $scripts=@{'DataSafe.Transaction.ps1'=$Reader.transaction;'backup-engine.ps1'=$Reader.worker;'DataSafe.AppIntegration.ps1'=$Reader.catalog}
+    foreach ($name in $scripts.Keys) {
+      # Fixture creation appends the volume shim to the catalog copy.
+      $path=if ($name -eq 'DataSafe.AppIntegration.ps1') { Join-Path $Reader.folder $name } else { Join-Path $f.Bin $name }
+      Assert-Move ((Get-FileHash -LiteralPath $path).Hash -eq $scripts[$name]) "Reader mismatch: $name"
+    }
+    $f.Config.destination.PSObject.Properties.Remove('backupFormatVersion')
+    $f.Config | Add-Member incrementalFormatVersion 2
+    Write-DataSafeJson $f.ConfigPath $f.Config
+    Write-DataSafeJson $f.StatusPath ([PSCustomObject]@{lastBackupAt=$null;lastBackupResult=$null;lastBackupMessage='';destinationStatus='Unknown';recentSnapshots=@()})
+    $drive=[PSCustomObject]@{Root=$f.Destination}
+    $before=Get-AppFixtureInventory $drive
+    $result=& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $f.Bin backup-engine.ps1) -ConfigPath $f.ConfigPath -StatusPath $f.StatusPath -AllowNewDestination
+    $code=$LASTEXITCODE
+    $message=(Read-DataSafeJson $f.StatusPath).lastBackupMessage
+    Assert-Move ((Get-AppFixtureInventory $drive) -ceq $before) 'Older worker changed repository'
+    Assert-Move ($code -eq 1 -and $message -match 'transaction schema') "Expected older worker refusal: $code $message $result"
+    Write-Host "PASS refused $($Reader.transaction) $($Reader.worker) $($Reader.catalog)"
+  } finally { Remove-AppFixture $f }
+}
+if ($CasePattern -eq 'Legacy' -and !$LegacyInventory) { throw 'Legacy qualification requires -LegacyInventory' }
+if ($LegacyInventory) {
+  $readers=@(Get-Content -Raw -LiteralPath $LegacyInventory | ConvertFrom-Json | ForEach-Object { $_ } | Sort-Object transaction,worker,catalog -Unique)
+  Assert-Move ($readers.Count -gt 0) 'Empty reader inventory'
+  foreach ($reader in $readers) { Test-LegacyWriter $reader }
+}
 
 if ('Matches' -match $CasePattern) {
   $f=New-AppFixture $WindowsRoot
@@ -131,7 +181,17 @@ if ('Plan' -match $CasePattern) {
     $other=Initialize-DataSafeRepository $f.Destination 'Legacy PC' ([guid]::NewGuid().ToString('D'))
     $v3=New-DataSafeTransaction $other (New-DataSafeIncrementalPlan $other $null $new $cap 100GB)
     $null=Stage-DataSafeTransaction $v3
-    $null=Invoke-DataSafeTransaction $v3
+    $legacyOwner=Get-DataSafeTransactionOwner $v3
+    Assert-MoveRejected {
+      Invoke-DataSafeTransaction $v3 { param($boundary) if ($boundary.Phase -ceq 'pointer') { throw 'legacy pointer interrupted' } }
+    } 'legacy pointer interruption' 'legacy pointer interrupted'
+    if ($legacyOwner.Handle) {
+      Release-DataSafeOperationLock $legacyOwner.Handle (ConvertTo-DataSafeExtendedPath $legacyOwner.LockPath)
+      $legacyOwner.Handle=$null
+    }
+    $recovered=Recover-DataSafeTransaction $other $legacyOwner.Path
+    Assert-Move ($recovered.FinalState -ceq 'committed') 'Interrupted v3 authority lost'
+    Assert-DataSafeTransactionTree $other $new -Metadata
     foreach ($name in 'a','b') { [IO.File]::Move((Join-Path $f.Source "new-$name.txt"),(Join-Path $f.Source "$name.txt")) }
     $upgrade=New-DataSafeIncrementalPlan $other $new (New-DataSafeSourceManifest $jobs) $cap 100GB -SourceEvidence $ev
     Assert-Move ($v3.formatVersion -eq 3 -and !$upgrade.BlockingErrors.Count -and $upgrade.DeletionReviewRequired -and $upgrade.StageBytes -eq 20) 'Missing predecessor evidence discounted'

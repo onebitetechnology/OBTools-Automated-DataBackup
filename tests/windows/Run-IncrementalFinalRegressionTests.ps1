@@ -149,7 +149,7 @@ try {
     Assert-DataSafeTransactionTree $f.Repo $current -Metadata
     Assert-True ([IO.File]::ReadAllText((Join-Path $f.Repo.LatestRoot 'Documents/nested/file-1.txt')) -ceq 'changed-literal-payload') 'Changed ordinary bytes missing.'
     $history=@(Get-DataSafeFileEntries $f.Repo.HistoryRoot)
-    Assert-True ($history.Count -eq 1 -and [IO.File]::ReadAllText($history[0].FullName) -ceq 'literal-payload-1') 'Prior ordinary file was not preserved.'
+    Assert-True ($history.Count -eq 1 -and [IO.File]::ReadAllText((ConvertTo-DataSafeExtendedPath $history[0].FullName)) -ceq 'literal-payload-1') 'Prior ordinary file was not preserved.'
   }
   Test-Case 'already-correct active metadata intent is durably finalized after recovery' {
     $f=New-MetadataFixture 2

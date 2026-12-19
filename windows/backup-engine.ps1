@@ -632,20 +632,14 @@ function Invoke-IncrementalBackup($Config, $Status) {
   $pointer = Read-DataSafeCurrentPointer $repo
   $previous = if ($null -ne $pointer) { Read-DataSafeManifest (Join-Path $repo.MetadataRoot $pointer.manifestPath) } else { $null }
   Write-ProgressMarker -Phase 'scanning' -JobName '' -Step 1 -TotalSteps 4 -Detail 'Scanning selected sources for the incremental development format.'
-  # Keep v4 writes off until older readers pass repository compatibility checks.
-  $enableMoveJournal = $false
-  $planningOptions = @{}
-  if ($enableMoveJournal) { $beforeScan = @(Get-DataSafeSourceEvidence $resolvedJobs) }
+  $beforeScan = @(Get-DataSafeSourceEvidence $resolvedJobs)
   $current = New-DataSafeSourceManifest $resolvedJobs $previous -ApplyWorkerExclusions
-  if ($enableMoveJournal) {
-    $afterScan = @(Get-DataSafeSourceEvidence $resolvedJobs)
-    if ((ConvertTo-Json -InputObject $beforeScan -Compress) -cne (ConvertTo-Json -InputObject $afterScan -Compress)) {
-      $Status.scanCounts.sourceErrors = 1
-      throw 'A protected location changed during the scan. Reconnect the original drive or use Change on the protected item and try again.'
-    }
-    $planningOptions.SourceEvidence = $afterScan
+  $afterScan = @(Get-DataSafeSourceEvidence $resolvedJobs)
+  if ((ConvertTo-Json -InputObject $beforeScan -Compress) -cne (ConvertTo-Json -InputObject $afterScan -Compress)) {
+    $Status.scanCounts.sourceErrors = 1
+    throw 'A protected location changed during the scan. Reconnect the original drive or use Change on the protected item and try again.'
   }
-  $plan = New-DataSafeIncrementalPlan $repo $previous $current $capabilities (Get-DataSafeFreeBytes $repo.Root) @planningOptions
+  $plan = New-DataSafeIncrementalPlan $repo $previous $current $capabilities (Get-DataSafeFreeBytes $repo.Root) -SourceEvidence $afterScan
   if ($null -ne $plan.ScanCounts) { $Status.scanCounts = $plan.ScanCounts }
   else {
     # A failed comparison can still provide useful scan diagnostics.

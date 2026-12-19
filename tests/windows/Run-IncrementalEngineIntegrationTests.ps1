@@ -42,7 +42,7 @@ function New-Fixture([bool]$Incremental = $true) {
 }
 function Invoke-Worker($Fixture, [int]$ExpectedExit=0) {
   Write-DataSafeJson $Fixture.ConfigPath $Fixture.Config
-  $ps=Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+  $ps=(Get-Process -Id $PID).Path
   $out=Join-Path $Fixture.Root out.txt; $err=Join-Path $Fixture.Root err.txt
   $args='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -ConfigPath "{1}" -StatusPath "{2}" -AllowNewDestination' -f (Join-Path $Fixture.Bin 'backup-engine.ps1'),$Fixture.ConfigPath,$Fixture.StatusPath
   $p=Start-Process $ps -WindowStyle Hidden -ArgumentList $args -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
@@ -64,8 +64,6 @@ function Assert-Status($Status) {
 try {
   Test-Case 'move qualification, edited rename and explicitly reselected root' {
     $f=New-Fixture
-    $engine=Join-Path $f.Bin backup-engine.ps1
-    Write-File $engine ([IO.File]::ReadAllText($engine).Replace('$enableMoveJournal = $false','$enableMoveJournal = $true'))
     $app=Join-Path $f.Bin DataSafe.AppIntegration.ps1
     [IO.File]::AppendAllText($app,"`nfunction Get-DataSafeAppVolumeUniqueId(`$Path) { 'fixture-volume' }`n")
     $s=Invoke-Worker $f
@@ -422,3 +420,4 @@ function Write-DataSafeTransactionJournal($Transaction, [string]$Path, [switch]$
 foreach ($failure in $failures) { Write-Host "FAIL: $failure" }
 Write-Host "$passes passed; $($failures.Count) failed."
 if ($failures.Count) { exit 1 }
+if (!$passes) { throw "No integration cases matched $CasePattern" }
