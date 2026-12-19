@@ -12,9 +12,11 @@ function Get-DataSafeRecoveryVolume([string]$DriveRoot) {
   Assert-AppFixtureRoot ([IO.Path]::GetDirectoryName($DriveRoot)) | Out-Null
   return [IO.File]::ReadAllText((Join-Path ([IO.Path]::GetDirectoryName($DriveRoot)) volume.txt))
 }
-function Add-GuidedCommit($Fixture,$Repo,$Previous=$null) {
+function Add-GuidedCommit($Fixture,$Repo,$Previous=$null,[switch]$Moves) {
   $current=New-DataSafeSourceManifest $Fixture.Config.jobs $Previous
-  $plan=New-DataSafeIncrementalPlan $Repo $Previous $current (Get-DataSafeDestinationCapabilities $Repo.Root) (Get-DataSafeFreeBytes $Repo.Root)
+  $options=@{}
+  if ($Moves) { $options.SourceEvidence=@(Get-DataSafeSourceEvidence $Fixture.Config.jobs) }
+  $plan=New-DataSafeIncrementalPlan $Repo $Previous $current (Get-DataSafeDestinationCapabilities $Repo.Root) (Get-DataSafeFreeBytes $Repo.Root) @options
   $tx=New-DataSafeTransaction $Repo $plan
   $null=Stage-DataSafeTransaction $tx
   $null=Invoke-DataSafeTransaction $tx
@@ -390,6 +392,75 @@ if ('Friendly' -match $CasePattern) {
     Assert-Guided (Test-GuidedBytes "$($done.outputFolder)\Manual Items\Photos\b.txt" 'original-b') 'Recovered folder name or bytes'
     Write-Host 'PASS Friendly'
   } finally { Remove-AppFixture $f }
+}
+if ('Moves' -match $CasePattern) {
+  . (Join-Path $WindowsRoot 'DataSafe.RecoveryCopy.ps1')
+  & {
+    $f=New-AppFixture $WindowsRoot
+    try {
+      . (Join-Path $f.Bin 'DataSafe.AppIntegration.ps1')
+      $id=[guid]::NewGuid().ToString('D')
+      $r=Initialize-DataSafeRepository $f.Destination 'Catalog PC' $id
+      $src=$f.Source
+      [IO.File]::Delete("$src\c.txt")
+      $null=[IO.Directory]::CreateDirectory("$src\old\nested\empty")
+      [IO.File]::Move("$src\a.txt","$src\old\nested\a.txt")
+      $a=Add-GuidedCommit $f $r -Moves
+      [IO.Directory]::Move("$src\old","$src\middle")
+      $b=Add-GuidedCommit $f $r $a -Moves
+      [IO.File]::Move("$src\middle\nested\a.txt","$src\c.txt")
+      $c=Add-GuidedCommit $f $r $b -Moves
+      $null=[IO.Directory]::CreateDirectory("$src\old\nested")
+      [IO.File]::WriteAllText("$src\old\nested\a.txt",'different')
+      [IO.File]::WriteAllText("$src\c.txt",'edited')
+      $edit=Add-GuidedCommit $f $r $c -Moves
+      [IO.File]::Delete("$src\c.txt")
+      $null=Add-GuidedCommit $f $r $edit -Moves
+      [IO.File]::Delete($f.ConfigPath)
+      Remove-DataSafeDirectoryTree $src
+      $drive=Join-Path $f.Root replacement
+      [IO.Directory]::Move($f.Destination,$drive)
+      function Get-DataSafeRecoveryTargetVolume { 'another' }
+      function Get-DataSafeRecoverySyncRoots { $f.Root+'\sync' }
+      function Get-DataSafeAppVolumeUniqueId { throw 'Live evidence probe' }
+      $before=Get-AppFixtureInventory $f
+      $idx=Get-DataSafeRecoveryIndex $drive
+      $pc=$idx.pcs[0]
+      $rows=@($pc.entries | Where-Object version -eq moved)
+      Assert-Guided ($rows.Count -eq 2) "Missing former names: $($pc.issues)"
+      $first=$rows | Where-Object relativePath -eq 'old/nested/a.txt'
+      $second=$rows | Where-Object relativePath -eq 'middle/nested/a.txt'
+      Assert-Guided ($first.createdUtc -ceq $a.createdUtc -and $second.createdUtc -ceq $b.createdUtc -and $first.key -ne $second.key) 'Wrong dates or keys'
+      $latest=@(Resolve-DataSafeRecoverySelection $pc @{group='latest';all=$true;keys=@()})
+      Assert-Guided (!($latest | Where-Object version -ne latest) -and @($latest | Where-Object relativePath -eq 'middle/nested/a.txt').Count -eq 0) 'Alias in latest'
+      Assert-Guided (Test-GuidedBytes ($latest | Where-Object relativePath -eq 'old/nested/a.txt').physicalPath 'different') 'Current name overwritten'
+      $folder=$pc.entries | Where-Object { $_.relativePath -eq 'old' -and $_.group -eq 'history' }
+      $pick=@{computerId=$id;group='history';all=$false;keys=@($folder.key,$second.key)}
+      $review=New-DataSafeRecoveryPlan $idx $pick $f.Root
+      $done=Invoke-DataSafeRecoveryPlan $review.plan $false
+      $out=$done.outputFolder
+      $restoredA="$out\Docs (2)\old\nested\a.txt"
+      Assert-Guided (Test-GuidedBytes $restoredA 'original-a') 'Wrong former A'
+      Assert-Guided ([IO.Directory]::Exists("$out\Docs (2)\old\nested\empty") -and (Test-GuidedBytes "$out\Docs\middle\nested\a.txt" 'original-a')) 'Missing second date or empty folder'
+      $null=Remove-DataSafeDirectoryTree $out
+      Assert-Guided ((Get-AppFixtureInventory $f) -ceq $before) 'Restore changed backup'
+      $root=$r.Root.Replace($f.Destination,$drive)
+      $pointer=Read-DataSafeRecoveryRecord "$root\.datasafe\current-manifest.json"
+      $journal="$root\.datasafe\transactions\$($pointer.transactionId).json"
+      $original=[IO.File]::ReadAllText($journal)
+      $forged=ConvertFrom-DataSafeTransactionJson $original
+      $forged.priorEvidence[0].volumeId='wrong-volume'
+      Write-DataSafeJson $journal $forged
+      Assert-Guided ((Get-DataSafeRecoveryIndex $drive).pcs[0].state -eq 'blocked') 'Forged predecessor evidence'
+      [IO.File]::WriteAllText($journal,$original)
+      [IO.File]::WriteAllText($first.physicalPath,'corrupted!')
+      $pick.keys=@($first.key)
+      $review=New-DataSafeRecoveryPlan $idx $pick $f.Root
+      $bad=Invoke-DataSafeRecoveryPlan $review.plan $false
+      Assert-Guided ($bad.status -eq 'failed' -and !$bad.verified) 'Corrupt target succeeded'
+      Write-Host 'PASS Moves'
+    } finally { Remove-AppFixture $f }
+  }
 }
 if ('Copy' -match $CasePattern) {
   . (Join-Path $WindowsRoot 'DataSafe.RecoveryCopy.ps1')

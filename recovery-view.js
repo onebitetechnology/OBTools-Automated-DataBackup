@@ -159,7 +159,7 @@ function createRecoveryView({document, desktop, getHelp}) {
       }, "recover-route");
       pick.disabled = item.state !== "ready";
       if (item.state === "capacity") {
-        warn("This backup is too large for guided restore in this beta. In File Explorer, open DataSafe Backups on the backup drive, then the computer folder. Copy files from Latest Backup or individual older copies from Earlier Versions to a new local folder. Manual copies are not verified by DataSafe.");
+        warn("This backup is too large for guided restore in this beta. In File Explorer, open DataSafe Backups on the backup drive, then the computer folder. Copy files from Latest Backup or individual older copies from Earlier Versions to a new local folder. Explorer cannot reconstruct former names or locations of moved files. Manual copies are not verified by DataSafe.");
       } else if (pick.disabled) warn("This backup is incomplete or unreadable. Reconnect the drive or choose another backup.");
       issues(item.issues);
     });
@@ -197,7 +197,7 @@ function createRecoveryView({document, desktop, getHelp}) {
   }
 
   function describe(row) {
-    const version = {deleted:"Deleted", replaced:"Replaced", history:"Saved contents only"}[row.version];
+    const version = {deleted:"Deleted", replaced:"Replaced", moved:"Moved or renamed", history:"Saved contents only"}[row.version];
     return [row.source, row.relativePath, row.kind === "directory" ? "Folder" : size(row.size),
       savedDate(row), version, !row.available && "Unavailable — check drive access or try another copy"].filter(Boolean).join(" · ");
   }

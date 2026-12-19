@@ -105,6 +105,7 @@ test('capacity explains manual recovery without suggesting damage or opening any
   assert.ok(h.find('Office').disabled);
   assert.match(h.text(),/256 MiB/);
   assert.match(h.text(),/File Explorer.*DataSafe Backups.*Latest Backup.*Earlier Versions/);
+  assert.match(h.text(),/Explorer cannot reconstruct former names/i);
   assert.doesNotMatch(h.text(),/reconnect|incomplete|damaged|unreadable/i);
   assert.deepEqual(h.calls,[]);
 });
@@ -113,7 +114,7 @@ test('history keeps selections across search pages and uses the chosen same-name
   const h=fixture({listRecovery:async p=>{
     h.calls.push(p);
     return p.cursor ? {ok:true,rows:[{...row,entryId:'b',kind:'directory',version:'history',relativePath:'Past'}]}
-      : {ok:true,rows:[row,{...row,version:'replaced',entryId:'c',available:false,selectable:false}],cursor:'next'};
+      : {ok:true,rows:[p.query ? {...row,version:'moved',relativePath:'work.txt'} : row,{...row,version:'replaced',entryId:'c',available:false,selectable:false}],cursor:'next'};
   }});
   await h.click('Recover an earlier version');
   await h.click('Refresh or change drive');
@@ -125,6 +126,7 @@ test('history keeps selections across search pages and uses the chosen same-name
   assert.ok(!h.find('All latest files'));
   h.all().find(n=>n.type==='search').value='work';
   await h.click('Search');
+  assert.match(h.text(),/work.txt.*Moved or renamed/);
   h.check();
   await h.click('Next page');
   assert.equal(h.calls.at(-1).query,'work');
@@ -133,6 +135,7 @@ test('history keeps selections across search pages and uses the chosen same-name
   h.check();
   await h.click('Choose destination');
   assert.deepEqual(h.calls.at(-1),{sessionId:'session',pcId:'2',mode:'history',entryIds:['a','b'],allLatest:false});
+  assert.match(h.text(),/work.txt.*Moved or renamed/);
   h.escape(); await settle();
   assert.ok(h.find('Choose destination'));
   assert.ok(!h.find('Restore'));

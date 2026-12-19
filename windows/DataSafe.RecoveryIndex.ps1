@@ -63,34 +63,17 @@ function ConvertTo-DataSafeRecoveryJournal($Tx,$Repo,$Path) {
     throw 'Recorded repository mismatch.'
   }
   $prefix=$root+'\'
-  $sources=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
-  $i=0
-  foreach ($source in $Tx.currentManifest.sources) {
-    $selected=Get-DataSafeManifestScalar $source path
-    Assert-DataSafeManifestSourcePath $selected
-    $i++
-    $source.path=$Repo.Root+"\selection-$i"
-    $sources.Add($source.sourceId,@{original=$selected.Replace('/','\').TrimEnd('\');local=$source.path})
-  }
+  # Keep source selections intact for lexical schema and evidence checks.
   foreach ($op in $Tx.operations) {
-    foreach ($name in 'currentPath','oldCurrentPath','historyPath','stagedPath') {
+    $fields=@('currentPath','oldCurrentPath','historyPath','stagedPath')
+    if ($Tx.formatVersion -eq 4 -and $op.kind -ceq 'move') { $fields+='holdingPath' }
+    foreach ($name in $fields) {
       $value=Get-DataSafeManifestScalar $op $name -AllowNull
       if ($null -eq $value) { continue }
       if (-not $value.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Wrong recorded repository.' }
       $relative=$value.Substring($prefix.Length)
       Assert-DataSafeRecoveryRelative $relative
       $op.$name=$Repo.Root+'\'+$relative
-    }
-    if ($null -ne $op.sourcePath) {
-      $source=$sources[$op.sourceId]
-      $relative=(ConvertTo-DataSafeManifestRelativePath $op.relativePath).Replace('/','\')
-      $recorded=(Get-DataSafeManifestScalar $op sourcePath).Replace('/','\')
-      if (-not $recorded.Equals(($source.original+'\'+$relative),[StringComparison]::OrdinalIgnoreCase) -and
-          -not ($op.newEntry.entryType -ceq 'file' -and $recorded.Equals($source.original,[StringComparison]::OrdinalIgnoreCase) -and
-          $recorded.EndsWith(('\'+$relative),[StringComparison]::OrdinalIgnoreCase) -and -not $relative.Contains('\'))) {
-        throw 'Wrong source record.'
-      }
-      $op.sourcePath=$source.local+'\'+$relative
     }
   }
   $Tx.repositoryRoot=$Repo.Root
@@ -188,6 +171,7 @@ function Read-DataSafeRecoverySet($Repo,$Pc) {
   $entries=[Collections.Generic.List[object]]::new()
   $history=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $latest=$true
+  $resolved=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
   while ($null -ne $pointer) {
     $path=Assert-DataSafeCurrentPointer $Repo $pointer
     $manifest=Read-DataSafeManifest $path
@@ -195,21 +179,61 @@ function Read-DataSafeRecoverySet($Repo,$Pc) {
     if ($null -eq $item -or -not $item.snapshot.Equals((ConvertTo-Json $manifest -Depth 12 -Compress),[StringComparison]::Ordinal)) { throw 'Uncommitted manifest.' }
     $journals.Remove($pointer.transactionId)
     $tx=$item.tx
+    if ($tx.formatVersion -eq 4) {
+      $expected=@()
+      if ($null -ne $tx.previousPointer) {
+        $prior=$journals[$tx.previousPointer.transactionId]
+        if ($null -eq $prior) { throw 'Missing predecessor.' }
+        if ($prior.tx.formatVersion -eq 4) { $expected=$prior.tx.sourceEvidence }
+      }
+      if (!(ConvertTo-Json -InputObject $expected -Depth 8 -Compress).Equals(
+          (ConvertTo-Json -InputObject $tx.priorEvidence -Depth 8 -Compress),[StringComparison]::Ordinal)) {
+        throw 'Inconsistent predecessor evidence.'
+      }
+    }
     if ($latest) {
       $Pc.createdUtc=$manifest.createdUtc
       foreach ($entry in $manifest.entries) {
-        $entries.Add((New-DataSafeRecoveryEntry $Repo $entry latest latest $manifest.createdUtc $entry.versionLocation $tx.transactionId))
+        $row=New-DataSafeRecoveryEntry $Repo $entry latest latest $manifest.createdUtc $entry.versionLocation $tx.transactionId
+        $entries.Add($row)
+        $resolved.Add(($entry.sourceId+[char]0+$entry.relativePath),$row)
       }
       $latest=$false
     }
+    # Read only from this transaction's successor map. Build the entire
+    # predecessor separately so reused names never resolve across dates.
+    $previous=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($op in $tx.operations) {
+      if ($op.kind -ceq 'move') {
+        $target=$resolved[$op.sourceId+[char]0+$op.relativePath]
+        if ($null -eq $target -or $target.kind -cne 'file' -or $target.sha256 -cne $op.oldEntry.sha256 -or
+            $target.size -ne $op.oldEntry.length) { throw 'Missing or mismatched move target.' }
+        $location=$target.physicalPath.Substring($Repo.Root.Length+1).Replace('\','/')
+        $row=New-DataSafeRecoveryEntry $Repo $op.oldEntry history moved $tx.previousBackupTimestamp $location $tx.transactionId
+        $entries.Add($row)
+        $previous.Add(($op.sourceId+[char]0+$op.oldRelativePath),$row)
+        continue
+      }
       if ($op.kind -cnotin 'replace','delete') { continue }
       if ($tx.formatVersion -ge 2 -and $op.archiveState -cne 'done') { throw 'Incomplete archive.' }
       if (-not $history.Add($op.historyPath)) { throw 'Ambiguous history.' }
       $version=if ($op.kind -ceq 'delete') {'deleted'} else {'replaced'}
       $location=$op.historyPath.Substring($Repo.Root.Length+1).Replace('\','/')
-      $entries.Add((New-DataSafeRecoveryEntry $Repo $op.oldEntry history $version $tx.previousBackupTimestamp $location $tx.transactionId))
+      $row=New-DataSafeRecoveryEntry $Repo $op.oldEntry history $version $tx.previousBackupTimestamp $location $tx.transactionId
+      $entries.Add($row)
+      $previous.Add(($op.sourceId+[char]0+$op.oldEntry.relativePath),$row)
     }
+    if ($null -ne $tx.previousManifest) {
+      foreach ($entry in $tx.previousManifest.entries) {
+        $key=$entry.sourceId+[char]0+$entry.relativePath
+        if ($previous.ContainsKey($key)) { continue }
+        $target=$resolved[$key]
+        if ($null -eq $target -or $target.kind -cne $entry.entryType -or $target.size -ne $entry.length -or
+            $target.sha256 -cne $entry.sha256) { throw 'Broken history chain.' }
+        $previous.Add($key,$target)
+      }
+    }
+    $resolved=$previous
     $pointer=$null
     if ($tx.formatVersion -ge 2) { $pointer=$tx.previousPointer }
     elseif ($null -ne $tx.previousManifest) {

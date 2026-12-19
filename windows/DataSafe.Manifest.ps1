@@ -93,7 +93,9 @@ function ConvertTo-DataSafeValidatedManifest($Manifest) {
     Assert-DataSafeManifestSourcePath $path
     # Physical paths are a collision guard only; sourceId remains identity.
     # Normalize Windows spelling without touching the selected filesystem.
-    $physicalPath = [IO.Path]::GetFullPath($path.Replace('/', '\')).TrimEnd('\')
+    # Validated absolute paths have no dot segments. Collapse repeated drive
+    # separators lexically; GetFullPath may expand aliases on an offline drive.
+    $physicalPath = $path.Replace('/', '\').TrimEnd('\') -replace '^([A-Za-z]:)\\+', '$1\'
     if (-not $physicalSources.Add($physicalPath)) { throw 'DataSafe manifest contains duplicate physical source mappings.' }
     $destination = ConvertTo-DataSafeManifestRelativePath (Get-DataSafeManifestScalar $source 'relativeDestination')
     if (-not $destinations.Add($destination)) { throw 'DataSafe manifest contains a destination collision.' }
