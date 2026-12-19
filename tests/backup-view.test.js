@@ -30,6 +30,10 @@ test('only confirmed incremental scans show complete counts including empty file
   a.scanCounts = { files: 1, added: 1, contentChanged: 0, metadataChanged: 0, unchanged: 0 };
   assert.match(view.projectBackupView(f).message, /1 added.*0 bytes copied/i);
   assert.doesNotMatch(view.projectBackupView(f).message, /no changes|no file content needed/i);
+  a.scanCounts.added = 0;
+  a.scanCounts.moved = 1;
+  assert.match(view.projectBackupView(f).message, /1 moved.*0 bytes copied/i);
+  assert.doesNotMatch(view.projectBackupView(f).message, /no changes|no file content needed/i);
   a.scanCounts = { files: 1 };
   assert.doesNotMatch(view.projectBackupView(f).message, /unchanged|added|%/i);
   a.recoveryAction = 'committed';
@@ -306,6 +310,26 @@ test('dashboard, result, tray and report show a cancellable preview without repl
   assert.equal(h.node('support-dialog').open,true);
 });
 const settle = async () => { for (let i = 0; i < 12; i++) await new Promise(setImmediate); };
+test('Change confirms a new root without changing job or backup label',async()=>{
+  const f=fixture();
+  f.config.jobs=[{id:'docs',name:'Docs',enabled:true,path:'C:\\old',type:'folder',relativeDestination:['Docs']}];
+  const h=renderer(f); await settle();
+  h.api.pickPath=async()=>({type:'folder',path:'C:\\renamed'});
+  const card=h.node('jobs-list').children[0].querySelector('.job-card');
+  h.api.inspectPath=async()=>({type:null});
+  await card.querySelector("[data-action='browse']").click();
+  assert.equal(h.node('result-modal-secondary').hidden,true);
+  assert.equal(h.run('state.config.jobs[0].path'),'C:\\old');
+  await h.node('result-modal-close').click();
+  h.api.inspectPath=async()=>({type:'folder'});
+  await card.querySelector("[data-action='browse']").click();
+  assert.match(h.node('result-modal-message').textContent,/renamed.*keep.*Docs/is);
+  assert.equal(h.run('state.config.jobs[0].path'),'C:\\old');
+  await h.node('result-modal-secondary').click();
+  assert.equal(h.run('state.config.jobs[0].path'),'C:\\renamed');
+  assert.equal(h.run('state.config.jobs[0].id'),'docs');
+  assert.equal(h.run('state.config.jobs[0].relativeDestination.join("/")'),'Docs');
+});
 function renderer(payload = fixture(), desktop = true) {
   const nodes = new Map(), calls = [], subscriptions = {};
   const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');

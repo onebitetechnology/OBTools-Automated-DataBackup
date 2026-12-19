@@ -23,6 +23,15 @@ function fixture(now = due) {
         computerId: 'pc', folderName: 'repo', state: 'committed', currentTransactionId: 'tx', currentManifestId: 'm' }] } };
 }
 
+test('scheduled source failure advises reconnect or Change without retrying automatically', () => {
+  const input = fixture();
+  input.journal = {failureCode:'source', firstFailureAt:'2026-01-05T13:59:00Z'};
+  assert.match(assessHealth(input).action, /reconnect.*Change/i);
+  assert.equal(nextAction(input).action,'blocked');
+  input.journal.failureCode = 'warning';
+  assert.doesNotMatch(assessHealth(input).action,/reconnect.*Change/i);
+});
+
 test('first wake runs at due; grace delays only reminders; active work silences them', () => {
   assert.equal(nextAction(fixture(due - 1)).nextEligibleAt, '2026-01-05T14:00:00.000Z');
   assert.equal(nextAction(fixture()).action, 'run');

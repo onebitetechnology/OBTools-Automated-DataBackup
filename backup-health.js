@@ -191,7 +191,11 @@ function assessHealth(input) {
   const urgent = [...issues].filter(issue => !['manual', 'never'].includes(issue));
   if (late) issues.add('late');
   const primary = running ? 'running' : [...issues][0] || 'ready';
-  const [title, action] = guidance[primary];
+  const [title, generalAction] = guidance[primary];
+  const sourceFailure = (outstanding ? journal.failureCode : input.lastAttempt?.failureCode) === 'source';
+  const action = primary === 'partial' && sourceFailure
+    ? 'Check the protected location. Reconnect the drive or use Change on the protected item to locate a renamed folder. Then run a backup.'
+    : generalAction;
   const [stage, severity] = milestone((now - dueAt) / day);
   const level = late ? severity : urgent.length || issues.has('never') ? 'warning' : 'info';
 

@@ -118,10 +118,29 @@ test('actual copied worker connects to the app service', { timeout: 600000, skip
       assert.equal(fs.existsSync(identity),false);
     } finally { fs.renameSync(held,identity); }
     assert.deepEqual(h.inventory(h.drive),before);
-    const result=await run(config);
-    assert.equal(result.data.outcome,'committed',result.stderr+result.stdout);
-    assert.notEqual(result.data.transactionId,lastClean.transactionId);
+    const hidden=h.owned('disconnected');
+    fs.renameSync(h.source,hidden);
+    try {
+      const missing=(await run(config)).data;
+      assert.equal(missing.outcome,'failed');
+      assert.equal(missing.failureCode,'source');
+      assert.match(missing.message,/reconnect.*Change/is);
+      assert.deepEqual(h.inventory(h.drive),before);
+    } finally { fs.renameSync(hidden,h.source); }
+    const a=path.join(h.source,'a.txt'), moved=path.join(h.source,'moved.txt');
+    fs.renameSync(a,moved);
+    const result=(await run(config)).data;
+    fs.renameSync(moved,a);
+    assert.equal(result.outcome,'committed',result.message);
+    assert.notEqual(result.transactionId,lastClean.transactionId);
     assert.equal((await run(config)).data.outcome,'blocked');
+    assert.equal(result.scanCounts.moved, 1);
+    assert.equal(result.copyBytes,0);
+    assert.deepEqual(result.historyCounts,{previousVersions:0,deletedFiles:0});
+    const back=await h.run();
+    await h.confirm(back);
+    assert.equal(back.lastAttempt.scanCounts.moved,1);
+    assert.deepEqual(h.latestBytes(),h.sourceBytes());
   });
   await t.test('ChangedPreservesPreviousBytes', async () => {
     const originalBytes = fs.readFileSync(path.join(h.source, 'a.txt'));
@@ -186,6 +205,7 @@ test('actual copied worker connects to the app service', { timeout: 600000, skip
     const missing = await h.run();
     assert.equal(missing.lastAttempt.outcome, 'failed'); assert.equal(missing.lastAttempt.scanCounts.sourceErrors, 1);
     assert.equal(missing.lastAttempt.failureCode, 'source');
+    assert.match(missing.lastAttempt.message,/reconnect.*Change/is);
     assert.deepEqual(missing.lastCommitted, prior); assert.deepEqual(fs.readFileSync(h.pointerPath()), pointerBefore);
     h.writeConfig(config);
     const a = fs.readFileSync(path.join(h.source, 'a.txt')), c = fs.readFileSync(path.join(h.source, 'c.txt'));
@@ -325,6 +345,10 @@ function createActualWorkerHarness(t) {
   for (const item of runtime.copiedFixtureHashes) assert.equal(sha(path.join(bin, item.name)), item.sha256);
   t.diagnostic(`Actual subprocess runtime ${runtime.powerShell} (${runtime.version}); copied source ${runtime.workerSource}; hashes ${JSON.stringify(runtime.copiedFixtureHashes)}`);
   const drive = owned('drive'), source = owned('source'), events = [], workers = [], children = new Set();
+  // Qualify the pending compatibility gate in a disposable sibling only.
+  const candidate = path.join(bin, 'qualification-engine.ps1');
+  fs.writeFileSync(candidate, fs.readFileSync(path.join(bin,'backup-engine.ps1'),'utf8')
+    .replace('$enableMoveJournal = $false','$enableMoveJournal = $true'), {flag:'wx'});
   const config = () => json(configPath), writeConfig = value => fs.writeFileSync(configPath, JSON.stringify(value));
   let authorityValue, workerGate, catalogGate;
   const h = { root, drive, source, owned, json, statusPath, config, writeConfig, events, workers, beforeWorker: null };
@@ -350,6 +374,7 @@ function createActualWorkerHarness(t) {
     return { child, done };
   }
   async function script(name, selected, args = [], onProgress) {
+    if (name === 'backup-engine.ps1' && (args.includes('-ScheduledAppRun') || args.includes('-ManualBetaRun'))) name = path.basename(candidate);
     const shadow = owned(`config-${crypto.randomUUID()}.json`);
     fs.writeFileSync(shadow, JSON.stringify(selected), { flag: 'wx' });
     try { return await processRun(['-File', path.join(bin, name), '-ConfigPath', shadow, '-StatusPath', statusPath, ...args], onProgress).done; }

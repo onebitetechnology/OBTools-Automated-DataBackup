@@ -17,9 +17,11 @@
   function scanSummary(attempt) {
     const c = attempt.scanCounts;
     const count = n => Number.isSafeInteger(n) && n >= 0;
-    if (!c || ![c.files, c.added, c.contentChanged, c.metadataChanged, c.unchanged, attempt.copyBytes].every(count)
-        || c.files !== c.added + c.contentChanged + c.metadataChanged + c.unchanged || c.sourceErrors) return "";
-    return ` ${c.files} ${c.files === 1 ? "file" : "files"} checked: ${c.added} added, ${c.contentChanged} content changed, ${c.metadataChanged} metadata only, ${c.unchanged} unchanged. ${attempt.copyBytes} ${attempt.copyBytes === 1 ? "byte" : "bytes"} copied.`;
+    const moved = c?.moved === undefined ? 0 : c.moved;
+    if (!c || ![c.files, c.added, moved, c.contentChanged, c.metadataChanged, c.unchanged, attempt.copyBytes].every(count)
+        || c.files !== c.added + moved + c.contentChanged + c.metadataChanged + c.unchanged || c.sourceErrors) return "";
+    const moves = moved ? `${moved} moved or renamed, ` : "";
+    return ` ${c.files} ${c.files === 1 ? "file" : "files"} checked: ${c.added} added, ${moves}${c.contentChanged} content changed, ${c.metadataChanged} metadata only, ${c.unchanged} unchanged. ${attempt.copyBytes} ${attempt.copyBytes === 1 ? "byte" : "bytes"} copied.`;
   }
 
   function localTime(value, offsetMinutes) {
@@ -91,7 +93,7 @@
           if (summary && Number.isSafeInteger(n) && n > 0) history.push(`${n} ${label}${n === 1 ? "" : "s"}`);
         }
         if (history.length) message += ` Earlier Versions now includes ${history.join(" and ")}.`;
-        if (attempt.copyBytes === 0 && !attempt.scanCounts?.added && !attempt.scanCounts?.contentChanged) {
+        if (attempt.copyBytes === 0 && !attempt.scanCounts?.moved && !attempt.scanCounts?.added && !attempt.scanCounts?.contentChanged) {
           message += " No file content needed copying. DataSafe still checks your files for changes.";
         }
       } else {

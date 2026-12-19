@@ -62,6 +62,46 @@ function Assert-Status($Status) {
   Assert-True ($Status.backupFormatVersion -eq 2) 'Internal v2 field did not route to v2.'
 }
 try {
+  Test-Case 'move qualification, edited rename and explicitly reselected root' {
+    $f=New-Fixture
+    $engine=Join-Path $f.Bin backup-engine.ps1
+    Write-File $engine ([IO.File]::ReadAllText($engine).Replace('$enableMoveJournal = $false','$enableMoveJournal = $true'))
+    $app=Join-Path $f.Bin DataSafe.AppIntegration.ps1
+    [IO.File]::AppendAllText($app,"`nfunction Get-DataSafeAppVolumeUniqueId(`$Path) { 'fixture-volume' }`n")
+    $s=Invoke-Worker $f
+    Assert-True ($s.scanCounts.moved -eq 0 -and $s.copyBytes -eq 40) 'Expected evidence baseline.'
+    $s=Invoke-Worker $f
+    Assert-True ($s.scanCounts.unchanged -eq 4 -and $s.copyBytes -eq 0) 'Expected unchanged scan.'
+    Rename-Item -LiteralPath (Join-Path $f.Source a.txt) -NewName moved.txt
+    $s=Invoke-Worker $f
+    Assert-True ($s.scanCounts.moved -eq 1 -and $s.copyBytes -eq 0 -and $s.historyCounts.deletedFiles -eq 0) 'Move incorrectly copied or archived.'
+    Rename-Item -LiteralPath (Join-Path $f.Source moved.txt) -NewName edited.txt
+    Write-File (Join-Path $f.Source edited.txt) edited
+    $s=Invoke-Worker $f
+    Assert-True ($s.scanCounts.moved -eq 0 -and $s.copyBytes -eq 6 -and $s.historyCounts.deletedFiles -eq 1) 'Edited rename incorrectly reused.'
+    $next=Join-Path $f.Root reselected
+    Rename-Item -LiteralPath $f.Source -NewName reselected
+    Rename-Item -LiteralPath (Join-Path $next edited.txt) -NewName fresh.txt
+    $f.Config.jobs[0].path=$next
+    $s=Invoke-Worker $f
+    Assert-True ($s.scanCounts.moved -eq 0 -and $s.copyBytes -eq 6) 'Changed root bypassed baseline.'
+    $repo=Get-Repository $f
+    $pointer=Read-DataSafeCurrentPointer $repo
+    [IO.File]::AppendAllText($app,@'
+
+$script:sourceLookup = 0
+function Get-DataSafeAppVolumeUniqueId($Path) {
+  if ($Path -like '*\reselected') {
+    $script:sourceLookup++
+    if ($script:sourceLookup -gt 1) { return 'changed' }
+  }
+  return 'fixture-volume'
+}
+'@)
+    $s=Invoke-Worker $f 1
+    Assert-True ($s.lastBackupMessage -match 'changed during the scan' -and $s.scanCounts.sourceErrors -gt 0) 'Mid-scan volume change ignored.'
+    Assert-True ((Read-DataSafeCurrentPointer $repo).transactionId -eq $pointer.transactionId) 'Published a mixed-volume scan.'
+  }
   foreach ($kind in @('file','folder')) {
     Test-Case "v2 $kind detects same-size same-time rewrite without redundant history" {
       $f=New-Fixture; $path=Join-Path $f.Source a.txt
@@ -75,13 +115,13 @@ try {
       $s=Invoke-Worker $f
       Assert-True ($s.copyBytes -eq 4 -and $s.historyCounts.previousVersions -eq 1) 'Expected exactly one four-byte replacement.'
       $history=@(Get-DataSafeFileEntries $repo.HistoryRoot)
-      Assert-True ($history.Count -eq 1 -and [IO.File]::ReadAllText($history[0].FullName) -ceq 'AAAA') 'Original bytes missing from history.'
+      Assert-True ($history.Count -eq 1 -and [IO.File]::ReadAllText((ConvertTo-DataSafeExtendedPath $history[0].FullName)) -ceq 'AAAA') 'Original bytes missing from history.'
       Assert-True ([IO.File]::ReadAllText($latest) -ceq 'BBBB') 'Hidden change missing from Latest.'
       foreach ($step in @('repeat','timestamp-only')) {
         if ($step -eq 'timestamp-only') { [IO.File]::SetLastWriteTimeUtc($path,$stamp.AddHours(-1)) }
         $s=Invoke-Worker $f
         Assert-True ($s.copyBytes -eq 0 -and $s.historyCounts.previousVersions -eq 0) "$step copied unchanged bytes."
-        Assert-True (@(Get-DataSafeFileEntries $repo.HistoryRoot).Count -eq 1 -and [IO.File]::ReadAllText($history[0].FullName) -ceq 'AAAA') "$step altered history."
+        Assert-True (@(Get-DataSafeFileEntries $repo.HistoryRoot).Count -eq 1 -and [IO.File]::ReadAllText((ConvertTo-DataSafeExtendedPath $history[0].FullName)) -ceq 'AAAA') "$step altered history."
         Assert-True ([IO.File]::ReadAllText($latest) -ceq 'BBBB') "$step altered Latest bytes."
       }
     }
@@ -112,7 +152,7 @@ try {
     $s=Invoke-Worker $f; Assert-True ($s.copyBytes -eq 16) 'Changed copy accounting incorrect.'
     Assert-True ([IO.File]::ReadAllText((Join-Path $latest a.txt)) -ceq 'changed-a-longer') 'Change not published.'
     $history=@(Get-DataSafeFileEntries $repo.HistoryRoot)
-    Assert-True ($history.Count -eq 1 -and [IO.File]::ReadAllText($history[0].FullName) -ceq 'original-a') 'Prior ordinary file missing.'
+    Assert-True ($history.Count -eq 1 -and [IO.File]::ReadAllText((ConvertTo-DataSafeExtendedPath $history[0].FullName)) -ceq 'original-a') 'Prior ordinary file missing.'
     [IO.File]::Delete((Join-Path $f.Source b.txt))
     $s=Invoke-Worker $f
     Assert-True (-not (Test-DataSafeFile (Join-Path $latest b.txt))) 'Deleted file remains latest.'

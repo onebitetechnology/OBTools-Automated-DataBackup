@@ -1830,19 +1830,34 @@ function renderJobs() {
         return;
       }
 
-      if (typeof selected === "string") {
-        job.path = selected;
-      } else {
-        job.path = selected.path || "";
-        if (selected.type === "file" || selected.type === "folder") {
-          job.type = selected.type;
-        }
+      const path = typeof selected === "string" ? selected : selected.path;
+      if (!path) return;
+      const applySelection = async () => {
+        job.path = path;
+        if (selected.type === "file" || selected.type === "folder") job.type = selected.type;
+        pathInput.value = path;
+        await syncJobTypeFromPath(job, typeDisplayInput);
+        updateJobCardSummary(card, job);
+        updateSaveButton();
+      };
+      if (!isIncremental() || !job.path || path === job.path) return applySelection();
+      const inspection = await window.onebiteDesktop.inspectPath(path).catch(() => null);
+      if (!inspection?.type || inspection.type !== job.type) {
+        showResultModal({
+          title: "Check the protected location",
+          message: "DataSafe could not confirm the selected item. Reconnect the drive and choose the same type of file or folder."
+        });
+        return;
       }
-
-      pathInput.value = job.path;
-      await syncJobTypeFromPath(job, typeDisplayInput);
-      updateJobCardSummary(card, job);
-      updateSaveButton();
+      showResultModal({
+        title: "Change protected location?",
+        message: `Use ${path}? DataSafe will keep the existing backup label “${backupDestinationSegments(job).join("\\")}” and history. Save your changes, then run a backup to check the new location.`,
+        closeLabel: "Cancel",
+        secondaryAction: { label: "Change", onClick: async () => {
+          await applySelection();
+          closeResultModal();
+        } }
+      });
     });
 
     card.querySelector("[data-action='remove']").addEventListener("click", () => {
