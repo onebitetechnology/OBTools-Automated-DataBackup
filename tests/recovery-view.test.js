@@ -72,6 +72,50 @@ function fixture(overrides={}, app=false) {
   return {calls,desktop,dialog,all,find,click,check,text,nodes,escape};
 }
 
+async function destinationChoice(h) {
+  await h.click('Restore files or folders');
+  await h.click('Office · PC 1 · Yesterday');
+  h.check();
+  await h.click('Choose destination');
+}
+
+test('original previews Keep both before confirmation and shows actual saved names afterwards',async()=>{
+  const h=fixture({
+    reviewRecovery:async p=>{
+      h.calls.push(p);
+      return {...review,destinationMode:'original',outputFolder:'C:\\Docs',partial:false,skipped:0,issues:[],
+        destinations:[{requested:'a.txt',actual:'a (recovered).txt'}]};
+    },
+    runRecovery:async p=>{
+      h.calls.push(p);
+      return {ok:true,status:'complete',verified:1,failed:0,skipped:0,issues:[]};
+    }
+  });
+  await destinationChoice(h);
+  assert.ok(h.find('Another location'));
+  await h.click('Original location');
+  assert.equal(h.calls.at(-1).destinationMode,'original');
+  assert.match(h.text(),/Keep both.*C:\\Docs.*a \(recovered\).txt/);
+  assert.ok(!h.calls.some(p=>p.reviewId));
+  await h.click('Restore');
+  assert.deepEqual(h.calls.at(-1),{reviewId:'review',allowPartial:false});
+  assert.match(h.text(),/Restore complete.*C:\\Docs.*a \(recovered\).txt/);
+});
+
+test('unverified original offers separate recovery without losing selection',async()=>{
+  const h=fixture({reviewRecovery:async p=>{
+    h.calls.push(p);
+    return p.destinationMode==='original' ? {ok:false,code:'unavailable'} : review;
+  }});
+  await destinationChoice(h);
+  await h.click('Original location');
+  assert.match(h.text(),/verify/i);
+  assert.ok(!h.find('Restore'));
+  await h.click('Another location');
+  assert.deepEqual(h.calls.at(-1).entryIds,['a']);
+  assert.match(h.text(),/Recovered files/);
+});
+
 test('dashboard and Settings open before any saved setup loads; Escape closes and restores focus',()=>{
   const h=fixture({},true);
   for(const id of ['open-restore','settings-recovery']){
@@ -105,6 +149,7 @@ test('Windows offsets override the renderer per backup in computer, history, sea
   assert.match(h.text(),/July 20, 2026 at 12:10 AM/);
   h.check();
   await h.click('Choose destination');
+  await h.click('Another location');
   assert.match(h.text(),/July 20, 2026 at 12:10 AM/);
 });
 
@@ -167,6 +212,7 @@ test('history keeps selections across search pages and uses the chosen same-name
   assert.match(h.text(),/saved contents only/i);
   h.check();
   await h.click('Choose destination');
+  await h.click('Another location');
   assert.deepEqual(h.calls.at(-1),{sessionId:'session',pcId:'2',mode:'history',entryIds:['a','b'],allLatest:false});
   assert.match(h.text(),/work.txt.*Moved or renamed/);
   h.escape(); await settle();
@@ -183,6 +229,7 @@ test('late review cannot revive confirmation after Back',async()=>{
   await h.click('Office · PC 1 · Yesterday');
   h.check();
   await h.click('Choose destination');
+  await h.click('Another location');
   await h.click('Back');
   resolve(review); await settle();
   assert.ok(!h.find('Restore'));
@@ -204,6 +251,7 @@ test('a folder selected on a different page can be cleared before a new review',
   assert.ok(h.find('Choose destination').disabled);
   h.check();
   await h.click('Choose destination');
+  await h.click('Another location');
   assert.deepEqual(h.calls.at(-1).entryIds,['a']);
 });
 
@@ -244,6 +292,7 @@ test('partial consent waits for the last skipped page and is withheld for missin
   await h.click('Office · PC 1 · Yesterday');
   h.check();
   await h.click('Choose destination');
+  await h.click('Another location');
   assert.ok(!h.find('Restore available files only'));
   assert.ok(h.find('Restore').disabled);
   await h.click('Next skipped items');
@@ -255,6 +304,7 @@ test('partial consent waits for the last skipped page and is withheld for missin
   await h.click('Back');
   issues.pop();
   await h.click('Choose destination');
+  await h.click('Another location');
   assert.ok(!h.find('Restore'));
   assert.match(h.text(),/smaller selection/i);
 });

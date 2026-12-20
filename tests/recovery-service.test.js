@@ -26,6 +26,93 @@ async function fixture() {
   const selection = {...scope,entryIds:[page.rows[0].entryId],allLatest:false};
   return {d,page,scope,selection,invoke,ports,calls,opens,service};
 }
+async function originalFixture() {
+  const h=await fixture();
+  h.selection.destinationMode='original';
+  h.ports.originalContext=()=>({configPath:'C:\\private\\config.json',identityPath:'C:\\private\\incremental-computer-id.json'});
+  const worker=h.ports.worker;
+  const outputFolder='C:\\Photos';
+  h.ports.worker=req=>{
+    const out=worker(req);
+    if(req.action==='plan' && req.originalContext){
+      out.plan={...out.plan,driveRoot:req.driveRoot,targetParent:outputFolder,destinationMode:'original',
+        originalContext:req.originalContext,selection:{computerId:req.computerId,group:req.group,all:false,keys:req.keys}};
+      Object.assign(out.summary,{outputFolder,destinationMode:'original',destinationsTruncated:false,
+        destinations:[{requested:'May\\Pic.jpg',actual:'May\\Pic (recovered).jpg'}]});
+    }
+    if(req.action==='run') out.outputFolder=outputFolder;
+    return out;
+  };
+  return h;
+}
+test('original plans use only local context and confirmed private plans without a picker',async()=>{
+  const {ports,invoke,calls,selection}=await originalFixture();
+  ports.pick=()=>assert.fail('no picker');
+  for(const bad of [{targetParent:'D:\\'},{originalContext:{}},{destinationMode:'replace'}])
+    assert.equal((await invoke('review',{...selection,...bad})).ok,false);
+  const review=await invoke('review',selection);
+  assert.ok(review.reviewId);
+  assert.equal(review.destinations[0].actual,'May\\Pic (recovered).jpg');
+  assert.doesNotMatch(JSON.stringify(review),/private/);
+  assert.deepEqual(calls.at(-1).originalContext,ports.originalContext());
+  assert.ok(!Object.hasOwn(calls.at(-1),'targetParent'));
+  const run={reviewId:review.reviewId,allowPartial:true};
+  assert.equal((await invoke('run',{...run,plan:{}})).ok,false);
+  assert.equal(calls.at(-1).action,'plan');
+  assert.equal((await invoke('run',run)).outputFolder,'C:\\Photos');
+  assert.equal(calls.at(-1).plan.review,'private');
+});
+test('original results retain the full reviewed skip name even when worker diagnostics are abbreviated',async()=>{
+  const {invoke,selection,ports}=await originalFixture();
+  const name='nested\\'.repeat(150)+'lost.jpg - Missing.';
+  const worker=ports.worker;
+  ports.worker=req=>{
+    const out=worker(req);
+    (out.summary || out).issues=[name];
+    return out;
+  };
+  const {reviewId}=await invoke('review',selection);
+  const result=await invoke('run',{reviewId,allowPartial:true});
+  assert.deepEqual(result.issues,[name]);
+});
+test('original confirmation cannot outlive review, context, cancellation or a newer plan',async()=>{
+  for(const change of ['expire','context','cancel','supersede']){
+    const {ports,invoke,calls,selection}=await originalFixture();
+    const {reviewId}=await invoke('review',selection);
+    assert.ok(reviewId);
+    if(change==='expire') ports.now=()=>300000;
+    if(change==='context') ports.originalContext=()=>({configPath:'D:\\config.json'});
+    if(change==='cancel') await invoke('cancel',{sessionId:selection.sessionId});
+    if(change==='supersede') await invoke('review',{...selection,destinationMode:'separate'});
+    assert.equal((await invoke('run',{reviewId,allowPartial:true})).ok,false);
+    assert.ok(!calls.some(r=>r.action==='run'));
+  }
+});
+test('replacement PC and all-latest cannot request original, even with valid IDs',async()=>{
+  const {invoke,selection,calls}=await originalFixture();
+  const request={...selection,mode:'newPC'};
+  request.entryIds=[(await invoke('list',{sessionId:selection.sessionId,pcId:selection.pcId,mode:'newPC'})).rows[0].entryId];
+  assert.equal((await invoke('review',request)).ok,false);
+  assert.equal((await invoke('review',{...selection,allLatest:true,entryIds:[]})).ok,false);
+  assert.equal(calls.at(-1).action,'list');
+  assert.ok((await invoke('review',{...request,destinationMode:'separate'})).reviewId);
+});
+test('malformed, incomplete or unbounded previews cannot authorize original writes',async()=>{
+  const {invoke,selection,ports}=await originalFixture();
+  const worker=ports.worker;
+  for(const bad of [{destinationsTruncated:true},{destinations:[]},{fileCount:2},{destinationMode:'separate'},
+    {outputFolder:'C:\\Elsewhere'},{destinations:Array(101).fill({requested:'a',actual:'a'})},
+    ...['..\\a','D:\\x','a\\..\\x','a:b','nested\\'.repeat(2400)+'x'].map(actual=>({destinations:[{requested:actual,actual}]}))]){
+    ports.worker=req=>{
+      const out=worker(req);
+      Object.assign(out.summary,bad);
+      return out;
+    };
+    assert.ok(!(await invoke('review',selection)).reviewId);
+  }
+  ports.worker=worker;
+  assert.ok((await invoke('review',selection)).reviewId);
+});
 test('review preserves every long omission and withholds confirmation for incomplete or excessive lists',async()=>{
   const {invoke,ports,selection}=await fixture();
   const worker=ports.worker;

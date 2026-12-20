@@ -29,10 +29,12 @@ reduce the size.
    Put a marker in an existing **Recovered files** folder at the destination.
 2. Choose **Restore files** on first launch or in Settings. Use Tab, Space and
    Enter to choose the drive and PC. Check the displayed dates against Windows
-   local time. Use **Restore files or folders** to find the nested file. Back
+   local time. Use **Restore files or folders** to find the nested file.
+   Select **Choose destination** → **Another location**. Back
    out at review: no files should appear. Repeat, check the proposed folder,
    count, size and free space, then confirm. Check the recovered file's hash.
-3. Choose **Recover an earlier version**. Restore the replaced “first” copy
+3. Choose **Recover an earlier version** and **Another location** after
+   selection. Restore the replaced “first” copy
    and the deleted “keep” copy. Check their labels and bytes. These are saved
    versions, not a snapshot of the entire PC.
 4. Choose **Recover onto a new computer** and select all latest files. Expect
@@ -41,9 +43,28 @@ reduce the size.
    should open automatically. **Open recovered folder** should show the result.
    This restores personal files, not Windows, installed programs or sign-ins.
 
+### Keep both on the original test computer
+
+1. Use a disposable protected folder outside sync roots with a new incremental
+   backup on a different volume. Back up `Change me.txt`, then change its
+   contents locally. Record both hashes.
+2. Select that file, **Choose destination** → **Original location**. Expect no
+   folder picker. Check the original folder and **Keep both** preview for
+   `Change me (recovered).txt`. Cancel and verify neither file changed or appeared.
+3. Repeat, create a test marker at the proposed name after review, then
+   confirm. Verify both existing files survived and the restore did not claim
+   success. Review again: check `Change me (recovered 2).txt`, confirm, and
+   verify the displayed location and backed-up hash. Repeat with an earlier
+   version and a nested folder. Check every skipped name before allowing a
+   partial restore, then check verified, skipped and failed counts.
+4. Let a review expire for five minutes and confirm it cannot copy. Try an
+   older backup without source evidence or select more than 100 files.
+   Expect an explanation and **Another location** with the selection intact.
+   Verify **Recover onto a new computer** only offers a separate folder.
+
 ## What still needs a real second PC
 
-Repeat steps 2–4 on a separate Windows PC with a different account and drive
+Repeat steps 2–4 of the Recovery walkthrough on a separate Windows PC with a different account and drive
 letter, without copying any DataSafe settings or connecting the original PC.
 Start before backup setup. Check the physical drive picker, read-only media,
 keyboard focus and access permissions. Confirm no backup job or ownership was

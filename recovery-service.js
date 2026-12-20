@@ -13,9 +13,41 @@ const issues = list => list.slice(0, 205).map(item => item.slice(0, 1024));
 const scope = ['sessionId','pcId','mode'];
 const rules = {
   list: [...scope,'query','parentId','cursor'],
-  review: [...scope,'entryIds','allLatest'],
+  review: [...scope,'entryIds','allLatest','destinationMode'],
   run: ['reviewId','allowPartial'], cancel: ['sessionId'], open: ['resultId']
 };
+
+function sameContext(a,b) {
+  return !!a?.configPath && !!a.identityPath && a.configPath === b?.configPath && a.identityPath === b.identityPath;
+}
+
+function relativeName(name) {
+  return typeof name === 'string' && !/[\x00-\x1f<>:"/|?*]/.test(name) &&
+    name.split('\\').every(part=>part.length && part.length <= 255 && !/[. ]$/.test(part));
+}
+
+function originalPreview({plan,summary},request) {
+  const {outputFolder,destinations,fileCount} = summary;
+  const selection = plan?.selection;
+  if (plan?.destinationMode !== 'original' || summary.destinationMode !== 'original' ||
+      !sameContext(plan.originalContext,request.originalContext) || plan.driveRoot !== request.driveRoot ||
+      !plan.review || selection?.computerId !== request.computerId || selection.group !== request.group ||
+      selection.all !== false || !Array.isArray(selection.keys) || selection.keys.length !== request.keys.length ||
+      selection.keys.some((key,i)=>key !== request.keys[i]) ||
+      plan.targetParent !== outputFolder || !/^[a-z]:\\/i.test(outputFolder) ||
+      (outputFolder.length > 3 && !relativeName(outputFolder.slice(3))) ||
+      summary.destinationsTruncated !== false || !Array.isArray(destinations) ||
+      destinations.length > 100 || destinations.length < fileCount || (summary.canRun && !destinations.length)) return null;
+  const names = [];
+  let chars = 0;
+  for (const {requested,actual} of destinations) {
+    if (!relativeName(requested) || !relativeName(actual) || path.dirname(requested) !== path.dirname(actual)) return null;
+    chars += requested.length + actual.length;
+    if (chars > 32768) return null;
+    names.push({requested,actual});
+  }
+  return names;
+}
 
 function workerFailure(error) {
   if (/^Choose a local folder outside/.test(error)) return fail('sync');
@@ -83,6 +115,8 @@ function createRecoveryService(ports) {
           (r.partial && !p.allowPartial)) return invalid;
       action = async () => {
         if (now()-r.created >= REVIEW) return fail('expired');
+        // The worker rebuilds the plan from disk and verifies the binding before copying.
+        if (r.original && !sameContext(r.plan.originalContext,ports.originalContext())) return fail('changed');
         copying = s.copying = true;
         try {
           const out = await ports.worker({action:'run',plan:r.plan,allowPartial:p.allowPartial}, progress=>{
@@ -103,7 +137,9 @@ function createRecoveryService(ports) {
               s.result = {identity,folder:outputFolder,resultId};
             }
           } catch { /* Keep the counts even when the drive is no longer available. */ }
-          return {ok:true,status,verified,skipped,failed,outputFolder,resultId,issues:issues(out.issues)};
+          // The worker prefixes diagnostics with the same omissions bound to this review.
+          const details = r.original ? [...r.omissions,...issues(out.issues.slice(skipped))] : issues(out.issues);
+          return {ok:true,status,verified,skipped,failed,outputFolder,resultId,issues:details};
         } finally { copying = s.copying = false; }
       };
     } else {
@@ -138,23 +174,37 @@ function createRecoveryService(ports) {
           return {ok:true,rows,cursor:s.page?.cursor ?? null};
         };
       } else {
-        const {entryIds,allLatest} = p;
+        const {entryIds,allLatest,destinationMode='separate'} = p;
+        const original = destinationMode === 'original';
+        if (original ? p.mode === 'newPC' || allLatest : destinationMode !== 'separate') return invalid;
         if (typeof allLatest !== 'boolean' || !Array.isArray(entryIds) || entryIds.length > 1000 ||
             new Set(entryIds).size !== entryIds.length ||
             (allLatest ? group !== 'latest' || entryIds.length : !sameScope || !entryIds.length) ||
             entryIds.some(id=>!s.entries.get(id)?.selectable)) return invalid;
         const keys = entryIds.map(id=>s.entries.get(id).key);
         action = async () => {
-          const targetParent = await ports.pick(false);
-          if (!targetParent) return {ok:false,canceled:true};
-          if (!current() || !/^[a-z]:\\/i.test(targetParent)) return fail('destination');
-          const reply = await ports.worker({...pc,action:'plan',group,keys,all:allLatest,targetParent});
+          const request = {...pc,action:'plan',group,keys,all:allLatest};
+          if (original) {
+            request.originalContext = ports.originalContext();
+          } else {
+            request.targetParent = await ports.pick(false);
+            if (!request.targetParent) return {ok:false,canceled:true};
+            if (!current() || !/^[a-z]:\\/i.test(request.targetParent)) return fail('destination');
+          }
+          const reply = await ports.worker(request);
           if (!current()) return invalid;
           if (reply.error) return workerFailure(reply.error);
           const {outputFolder,fileCount,bytes,freeBytes,skipped,partialHistory,canRun} = reply.summary;
-          if (![fileCount,bytes,freeBytes,skipped].every(count) ||
+          if (![fileCount,bytes,freeBytes,skipped].every(count) || typeof outputFolder !== 'string' ||
+              typeof partialHistory !== 'boolean' || typeof canRun !== 'boolean' ||
+              (canRun && bytes > freeBytes)) return fail('destination');
+          const destinations = original && originalPreview(reply,request);
+          if (original) {
+            if (!destinations) return fail('preview');
+          } else if (reply.plan.destinationMode !== undefined || reply.summary.destinationMode !== undefined ||
+              reply.plan.originalContext !== undefined ||
               !/^Recovered files(?: \(\d+\))?$/.test(path.basename(outputFolder)) ||
-              path.join(targetParent,path.basename(outputFolder)) !== outputFolder) return fail('destination');
+              path.join(request.targetParent,path.basename(outputFolder)) !== outputFolder) return fail('destination');
           const partial = skipped > 0;
           const detail = reply.summary.issues;
           // Match the worker budget. Never issue authority based on shortened paths or a summary.
@@ -164,8 +214,10 @@ function createRecoveryService(ports) {
           const complete = bounded && skipped <= 1000 && (!canRun || detail.length === skipped);
           const reviewId = canRun === true && complete ? randomUUID() : null;
           const list = complete ? detail : ['Cannot show every skipped item. Choose a smaller selection.'];
-          if (reviewId) s.review = {reviewId,created:now(),folder:outputFolder,plan:reply.plan,partial,skipped,fileCount};
+          if (reviewId) s.review = {reviewId,created:now(),folder:outputFolder,plan:reply.plan,
+            partial,skipped,fileCount,original,omissions:original ? list : null};
           return {ok:true,reviewId,outputFolder,fileCount,bytes,freeBytes,skipped,partialHistory,
+            destinationMode,...(original ? {destinations} : {}),
             partial,canRun:!!reviewId,issues:list};
         };
       }

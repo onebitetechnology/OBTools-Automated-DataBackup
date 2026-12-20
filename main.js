@@ -1901,7 +1901,7 @@ function withMainBackupOperation(action) {
   return operation;
 }
 
-// Guided recovery has no config, logging, cmd fallback or backup progress channel.
+// Only original-location recovery needs the local config and computer identity.
 async function recoveryWorker(request, progress) {
   const dir = await fs.promises.mkdtemp(path.join(app.getPath('userData'), '.recovery-'));
   const file = path.join(dir, 'request.json');
@@ -1968,6 +1968,10 @@ async function recoveryDriveHint() {
 }
 
 const recovery = require('./recovery-service').createRecoveryService({
+  originalContext: () => {
+    const {configPath,userDataDir} = dataPaths();
+    return {configPath,identityPath:path.join(userDataDir,'incremental-computer-id.json')};
+  },
   worker: recoveryWorker,
   queue: action => withMainBackupOperation(()=>isQuitting ? {ok:false,code:'busy'} : action()),
   identify: identifyRecoveryDirectory,

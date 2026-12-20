@@ -237,11 +237,11 @@ function createRecoveryView({document, desktop, getHelp}) {
     const submit = button(search, "Search", () => { query = input.value; list(); });
     input.addEventListener("keydown", e => { if (e.key === "Enter") submit.click(); });
     if (query || cursor) button(search, "Show first page", () => { query = ""; list(); });
-    add(body, "p", destinationNote);
+    if (mode === "newPC") add(body, "p", "On a new computer, files go into a separate folder. " + destinationNote);
     const clear = button(body, "Clear selection", () => { selected.clear(); list(); }, "quiet");
     const count = add(actions, "span");
     count.setAttribute("role","status");
-    const next = button(actions, "Choose destination", review, "primary");
+    const next = button(actions, "Choose destination", chooseDestination, "primary");
     function update() {
       clear.disabled = !selected.size;
       count.textContent = selected.size + " selected";
@@ -281,17 +281,54 @@ function createRecoveryView({document, desktop, getHelp}) {
     button(actions, "Choose destination", review, "primary");
   }
 
-  async function review() {
+  function chooseDestination() {
+    if (mode === "newPC") return review();
+    screen("Where should we restore your files?", reload);
+    button(body, "Original location", () => review("original"), "recover-route");
+    add(body, "p", "Keep both: existing files stay untouched. Recovered copies get new names if needed. Requires one protected source on the original computer and drive.");
+    button(body, "Another location", review, "recover-route");
+    add(body, "p", "Save copies in a new Recovered files folder. " + destinationNote);
+  }
+
+  function showNames(plan) {
+    const names = add(body, "ul");
+    for (const {requested,actual} of plan.destinations) {
+      add(names, "li", requested === actual ? actual : requested + " → " + actual);
+    }
+  }
+
+  async function review(destinationMode = "separate") {
+    const original = destinationMode === "original";
     const previous = allLatest ? () => { allLatest = false; list(); } : reload;
     const stamp = screen("Checking your selection…", previous);
-    add(body, "p", "Choose where to save the new folder. Nothing will be copied until you confirm.");
+    add(body, "p", "Nothing will be copied until you confirm.");
     const entryIds = allLatest ? [] : [...selected.keys()];
-    const reply = await request(() => desktop.reviewRecovery({...scope(), entryIds, allLatest}));
+    const selection = {...scope(), entryIds, allLatest};
+    if (original) selection.destinationMode = destinationMode;
+    const reply = await request(() => desktop.reviewRecovery(selection));
     if (stamp !== revision) return;
+    if (original && (!reply.ok || reply.destinationMode !== "original" || !reply.canRun)) {
+      screen("Original location unavailable", previous);
+      if (reply.code === "preview") warn("We cannot show every destination safely. Select fewer files or choose another location.");
+      else if (reply.ok) {
+        issues(reply.issues);
+        warn("Check free space and permissions or choose another location.");
+      } else {
+        warn("We couldn't verify a safe original location. Select files from one protected source on the original computer and drive, or choose another location.");
+        if (messages[reply.code] && reply.code !== "unavailable") warn(messages[reply.code]);
+      }
+      add(body, "p", destinationNote);
+      button(body, "Another location", review, "primary");
+      button(body, "Refresh or change drive", choose);
+      return;
+    }
     if (!reply.ok) return problem(reply, previous);
     screen("Review before restoring", previous);
     add(body, "strong", pc.label);
-    add(body, "p", "New folder: " + reply.outputFolder);
+    if (original) {
+      add(body, "p", "Keep both: no existing files will be replaced. Original location: " + reply.outputFolder);
+      showNames(reply);
+    } else add(body, "p", "New folder: " + reply.outputFolder);
     add(body, "p", `Files: ${reply.fileCount} · ${size(reply.bytes)} · ${size(reply.freeBytes)} free · Skipped: ${reply.skipped}`);
     if (reply.partialHistory || mode === "history") add(body, "p", historyNote, "recover-warning");
     if (allLatest) add(body, "p", "All latest files (no deleted or replaced versions)");
@@ -351,6 +388,11 @@ function createRecoveryView({document, desktop, getHelp}) {
       issues(result.issues);
     } else warn(messages[result.code] || "The restore was interrupted. We couldn't confirm how many files were copied.");
     add(body, "p", "Destination: " + (result.outputFolder || plan.outputFolder));
+    if (plan.destinationMode === "original") {
+      add(body, "strong", complete ? "Recovered files and folders" : "Planned names (some copies may be missing)");
+      showNames(plan);
+      if (!complete) button(body, "Another location", review);
+    }
     if (!complete) warn("Keep verified files. Ignore Incomplete-*.partial files. Check both drives, free space and permissions, and close any apps locking files before trying again.");
     if (result.resultId) {
       const current = revision;
@@ -363,7 +405,7 @@ function createRecoveryView({document, desktop, getHelp}) {
       }, "primary");
     }
     if (!complete) {
-      button(actions, "Review again", review);
+      button(actions, "Review again", () => review(plan.destinationMode));
       button(body, "Refresh or change drive", choose);
     }
   }
