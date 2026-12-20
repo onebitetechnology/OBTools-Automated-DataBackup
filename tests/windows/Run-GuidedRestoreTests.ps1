@@ -393,6 +393,58 @@ if ('Friendly' -match $CasePattern) {
     Write-Host 'PASS Friendly'
   } finally { Remove-AppFixture $f }
 }
+if ('DirectoryMoves' -match $CasePattern) {
+  & {
+    function Folder($Kind,$Path) {
+      $dir=@{entryType='directory';sourceId='docs';relativePath=$Path}
+      @{kind=$Kind;sourceId='docs';relativePath=$Path;oldEntry=$(if ($Kind -eq 'delete') {$dir});newEntry=$(if ($Kind -eq 'add') {$dir})}
+    }
+    function Leaf($From,$To) {
+      $file=@{entryType='file';sourceId='docs';relativePath=$From}
+      if (!$To) { return @{kind='delete';sourceId='docs';relativePath=$From;oldEntry=$file;newEntry=$null} }
+      @{kind='move';sourceId='docs';oldRelativePath=$From;relativePath=$To;oldEntry=$file;newEntry=@{entryType='file';sourceId='docs';relativePath=$To}}
+    }
+    $tx=@{formatVersion=4;operations=@(
+      Folder delete old
+      Folder add new
+      Leaf old/a new/a
+      Leaf old/b new/b
+      Folder delete renamed
+      Folder add renamedTarget
+      Leaf renamed/a renamedTarget/b
+      Folder delete split
+      Folder add left
+      Folder add right
+      Leaf split/a left/a
+      Leaf split/b right/b
+      Folder delete partial
+      Folder add remaining
+      Leaf partial/a remaining/a
+      Leaf partial/b
+      Folder delete gone
+      Leaf gone/a
+      Folder delete empty
+      Folder add vacant
+      Folder delete changed
+      Folder delete changed/empty
+      Folder add target
+      Folder add target/different
+      Leaf changed/a target/a
+      Folder delete first
+      Folder delete second
+      Folder add merged
+      Leaf first/a merged/a
+      Leaf second/b merged/b
+    )}
+    $tx.previousManifest=@{entries=@($tx.operations.oldEntry | Where-Object { $_ })}
+    $tx.currentManifest=@{entries=@($tx.operations.newEntry | Where-Object { $_ })}
+    $keys=Get-DataSafeMovedDirectoryKeys $tx
+    Assert-Guided ($keys.Count -eq 1 -and $keys.Contains(('docs'+[char]0+'old'))) "Expected only old to be moved: $keys"
+    $legacy=Get-DataSafeMovedDirectoryKeys @{formatVersion=3}
+    Assert-Guided ($legacy.Count -eq 0) 'Unexpected legacy folder move'
+    Write-Host 'PASS DirectoryMoves'
+  }
+}
 if ('Moves' -match $CasePattern) {
   . (Join-Path $WindowsRoot 'DataSafe.RecoveryCopy.ps1')
   & {
@@ -426,7 +478,7 @@ if ('Moves' -match $CasePattern) {
       $before=Get-AppFixtureInventory $f
       $idx=Get-DataSafeRecoveryIndex $drive
       $pc=$idx.pcs[0]
-      $rows=@($pc.entries | Where-Object version -eq moved)
+      $rows=@($pc.entries | Where-Object { $_.version -eq 'moved' -and $_.kind -eq 'file' })
       Assert-Guided ($rows.Count -eq 2) "Missing former names: $($pc.issues)"
       $first=$rows | Where-Object relativePath -eq 'old/nested/a.txt'
       $second=$rows | Where-Object relativePath -eq 'middle/nested/a.txt'
@@ -435,6 +487,9 @@ if ('Moves' -match $CasePattern) {
       Assert-Guided (!($latest | Where-Object version -ne latest) -and @($latest | Where-Object relativePath -eq 'middle/nested/a.txt').Count -eq 0) 'Alias in latest'
       Assert-Guided (Test-GuidedBytes ($latest | Where-Object relativePath -eq 'old/nested/a.txt').physicalPath 'different') 'Current name overwritten'
       $folder=$pc.entries | Where-Object { $_.relativePath -eq 'old' -and $_.group -eq 'history' }
+      Assert-Guided ($folder.version -ceq 'moved' -and $folder.available) "Old folder should be moved, got $($folder.version)"
+      $nested=$pc.entries | Where-Object { $_.relativePath -eq 'old/nested' -and $_.group -eq 'history' }
+      Assert-Guided ($nested.version -ceq 'moved') 'Nested folder move not recognized'
       $pick=@{computerId=$id;group='history';all=$false;keys=@($folder.key,$second.key)}
       $review=New-DataSafeRecoveryPlan $idx $pick $f.Root
       $done=Invoke-DataSafeRecoveryPlan $review.plan $false

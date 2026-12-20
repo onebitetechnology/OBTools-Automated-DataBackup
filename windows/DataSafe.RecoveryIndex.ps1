@@ -129,6 +129,88 @@ function Set-DataSafeRecoveryNames($Entries) {
   }
 }
 
+function Get-DataSafeMovedDirectoryKeys($Transaction) {
+  $moved=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  if ($Transaction.formatVersion -ne 4) { return ,$moved }
+
+  # Only validated move operations can establish a file's destination.
+  $files=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $deleted=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $added=[Collections.Generic.Dictionary[string,int]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($op in $Transaction.operations) {
+    $prefix=$op.sourceId+[char]0
+    if ($op.kind -ceq 'move') { $files.Add(($prefix+$op.oldRelativePath),$op.relativePath) }
+    elseif ($op.kind -ceq 'delete' -and $op.oldEntry.entryType -ceq 'directory') {
+      $null=$deleted.Add($prefix+$op.relativePath)
+    } elseif ($op.kind -ceq 'add' -and $op.newEntry.entryType -ceq 'directory') {
+      $added.Add(($prefix+$op.relativePath),0)
+    }
+  }
+  if (!$files.Count -or !$deleted.Count -or !$added.Count) { return ,$moved }
+
+  # Walk ancestors, never scan the whole manifest per directory. Count
+  # all destination descendants to rule out merges and extra children.
+  foreach ($entry in $Transaction.currentManifest.entries) {
+    $prefix=$entry.sourceId+[char]0
+    $parent=$entry.relativePath
+    while ($parent.Contains('/')) {
+      $parent=$parent.Substring(0,$parent.LastIndexOf('/'))
+      $key=$prefix+$parent
+      if ($added.ContainsKey($key)) { $added[$key]++ }
+    }
+  }
+  $candidates=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($entry in $Transaction.previousManifest.entries) {
+    if ($entry.entryType -ne 'file') { continue }
+    $prefix=$entry.sourceId+[char]0
+    $path=$files[$prefix+$entry.relativePath]
+    $parent=$entry.relativePath
+    while ($parent.Contains('/')) {
+      $parent=$parent.Substring(0,$parent.LastIndexOf('/'))
+      $key=$prefix+$parent
+      if (!$deleted.Contains($key)) { continue }
+      $suffix=$entry.relativePath.Substring($parent.Length)
+      if (!$path -or !$path.EndsWith($suffix,[StringComparison]::Ordinal)) {
+        $null=$deleted.Remove($key)
+        continue
+      }
+      $target=$prefix+$path.Substring(0,$path.Length-$suffix.Length)
+      if (!$candidates.ContainsKey($key)) {
+        $candidates.Add($key,@{target=$target;matched=1})
+      } elseif (!$target.Equals($candidates[$key].target,[StringComparison]::Ordinal)) {
+        $null=$deleted.Remove($key)
+      } else {
+        $candidates[$key].matched++
+      }
+    }
+  }
+  # Check directory structure after the files have identified targets,
+  # so no per-ancestor lists of descendant paths need to be retained.
+  foreach ($entry in $Transaction.previousManifest.entries) {
+    if ($entry.entryType -ne 'directory') { continue }
+    $prefix=$entry.sourceId+[char]0
+    $parent=$entry.relativePath
+    while ($parent.Contains('/')) {
+      $parent=$parent.Substring(0,$parent.LastIndexOf('/'))
+      $key=$prefix+$parent
+      $candidate=$candidates[$key]
+      if (!$candidate -or !$deleted.Contains($key)) { continue }
+      if (!$added.ContainsKey($candidate.target+$entry.relativePath.Substring($parent.Length))) {
+        $null=$deleted.Remove($key)
+      } else {
+        $candidate.matched++
+      }
+    }
+  }
+  foreach ($key in $deleted) {
+    $candidate=$candidates[$key]
+    if ($candidate -and $added[$candidate.target] -eq $candidate.matched) {
+      $null=$moved.Add($key)
+    }
+  }
+  return ,$moved
+}
+
 function Read-DataSafeRecoverySet($Repo,$Pc) {
   $lock=Join-Path $Repo.MetadataRoot operation.lock
   Assert-DataSafeNoReparsePath $lock
@@ -203,6 +285,7 @@ function Read-DataSafeRecoverySet($Repo,$Pc) {
     # Read only from this transaction's successor map. Build the entire
     # predecessor separately so reused names never resolve across dates.
     $previous=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $movedDirectories=Get-DataSafeMovedDirectoryKeys $tx
     foreach ($op in $tx.operations) {
       if ($op.kind -ceq 'move') {
         $target=$resolved[$op.sourceId+[char]0+$op.relativePath]
@@ -217,7 +300,9 @@ function Read-DataSafeRecoverySet($Repo,$Pc) {
       if ($op.kind -cnotin 'replace','delete') { continue }
       if ($tx.formatVersion -ge 2 -and $op.archiveState -cne 'done') { throw 'Incomplete archive.' }
       if (-not $history.Add($op.historyPath)) { throw 'Ambiguous history.' }
-      $version=if ($op.kind -ceq 'delete') {'deleted'} else {'replaced'}
+      $version=if ($op.kind -ceq 'replace') {'replaced'}
+        elseif ($movedDirectories.Contains($op.sourceId+[char]0+$op.relativePath)) {'moved'}
+        else {'deleted'}
       $location=$op.historyPath.Substring($Repo.Root.Length+1).Replace('\','/')
       $row=New-DataSafeRecoveryEntry $Repo $op.oldEntry history $version $tx.previousBackupTimestamp $location $tx.transactionId
       $entries.Add($row)
