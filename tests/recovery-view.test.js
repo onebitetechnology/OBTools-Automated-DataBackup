@@ -86,6 +86,39 @@ test('dashboard and Settings open before any saved setup loads; Escape closes an
   }
 });
 
+test('Windows offsets override the renderer per backup in computer, history, search and review labels',async t=>{
+  const previous = process.env.TZ;
+  process.env.TZ = 'America/Phoenix'; // Renderer UTC-0700 year-round.
+  t.after(()=>{ if (previous === undefined) delete process.env.TZ; else process.env.TZ = previous; });
+  const winter = {createdUtc:'2026-12-20T17:10:00Z',localLabel:'2026-12-20 11-10-00 UTC-0600'};
+  const summer = {createdUtc:'2026-07-20T05:10:00Z',localLabel:'2026-07-20 00-10-00 UTC-0500'};
+  const h=fixture({
+    chooseRecoveryDrive:async()=>({ok:true,sessionId:'session',pcs:[{pcId:'1',name:'Office',state:'ready',issues:[],...winter}]}),
+    listRecovery:async()=>({ok:true,rows:[{...row,...summer}]})
+  });
+  await h.click('Recover an earlier version');
+  assert.match(h.text(),/11:10 AM/);
+  await h.click('Office · December 20, 2026 at 11:10 AM');
+  assert.match(h.text(),/July 20, 2026 at 12:10 AM/);
+  h.all().find(n=>n.type==='search').value='txt';
+  await h.click('Search');
+  assert.match(h.text(),/July 20, 2026 at 12:10 AM/);
+  h.check();
+  await h.click('Choose destination');
+  assert.match(h.text(),/July 20, 2026 at 12:10 AM/);
+});
+
+test('missing and invalid Windows offsets fall back to renderer time',async()=>{
+  const createdUtc=new Date(2026,11,18,9,52,45).toISOString();
+  const labels=[undefined,'2026-12-18 09-52-45 UTC+1401','2026-12-18 09-52-45 UTC-0560'];
+  const h=fixture({listRecovery:async()=>({ok:true,rows:labels.map((localLabel,i)=>({
+    ...row,entryId:String(i),createdUtc,localLabel
+  }))})});
+  await h.click('Recover an earlier version');
+  await h.click('Office · PC 1 · Yesterday');
+  assert.equal(h.text().match(/December 18, 2026 at 9:52 AM/g)?.length,labels.length);
+});
+
 test('computer and saved version use local calendar dates instead of storage names',async()=>{
   const stamp={createdUtc:new Date(2026,11,18,9,52,45).toISOString(),localLabel:'raw timestamp'};
   const h=fixture({

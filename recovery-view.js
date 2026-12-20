@@ -190,10 +190,19 @@ function createRecoveryView({document, desktop, getHelp}) {
     return readable + " " + ["bytes","KB","MB","GB","TB"][unit] + " (" + exact + ")";
   }
 
-  const localDate = new Intl.DateTimeFormat("en-US", {dateStyle:"long", timeStyle:"short"});
+  const dateOptions = {dateStyle:"long", timeStyle:"short"};
+  const localDate = new Intl.DateTimeFormat("en-US", dateOptions);
+  const windowsDate = new Intl.DateTimeFormat("en-US", {...dateOptions, timeZone:"UTC"});
   function savedDate(item) {
     const time = Date.parse(item.createdUtc);
-    return Number.isFinite(time) ? localDate.format(time) : item.localLabel;
+    if (!Number.isFinite(time)) return item.localLabel;
+    // Windows supplies the offset at this backup instant, which can differ from Electron's.
+    const match = /^\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2} UTC([+-])(\d{2})([0-5]\d)$/.exec(item.localLabel);
+    if (match) {
+      const minutes = Number(match[2]) * 60 + Number(match[3]);
+      if (minutes <= 840) return windowsDate.format(time + (match[1] === "-" ? -minutes : minutes) * 60000);
+    }
+    return localDate.format(time);
   }
 
   function describe(row) {
