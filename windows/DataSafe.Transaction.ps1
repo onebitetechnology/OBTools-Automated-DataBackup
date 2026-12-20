@@ -1487,7 +1487,7 @@ function Resume-DataSafeMutationIntent($Owner,[scriptblock]$AfterOperation) {
   }
 }
 
-function Invoke-DataSafeTransaction($Transaction, [scriptblock]$AfterOperation = $null) {
+function Invoke-DataSafeTransaction($Transaction, [scriptblock]$AfterOperation = $null, [switch]$Recovering) {
   $owner = Get-DataSafeTransactionOwner $Transaction
   if ($Transaction.state -cnotin @('prepared','applying')) { throw 'DataSafe apply requires prepared/applying state.' }
   $repo = $owner.Repository
@@ -1518,9 +1518,16 @@ function Invoke-DataSafeTransaction($Transaction, [scriptblock]$AfterOperation =
   if ($Transaction.formatVersion -eq 4) {
     Assert-DataSafePriorEvidence $repo $Transaction
     if (!$progress) {
-      Assert-DataSafeLiveEvidence $Transaction.sourceEvidence
-      foreach ($op in $Transaction.operations) {
-        if ($op.kind -ceq 'move') { Assert-DataSafeTransactionSource $op $null }
+      # Only live source checks can divert recovery to validated rollback.
+      # A fresh apply must still report the failed check to its caller.
+      try {
+        Assert-DataSafeLiveEvidence $Transaction.sourceEvidence
+        foreach ($op in $Transaction.operations) {
+          if ($op.kind -ceq 'move') { Assert-DataSafeTransactionSource $op $null }
+        }
+      } catch {
+        if (!$Recovering) { throw }
+        return Undo-DataSafeTransaction $Transaction
       }
     }
   }
@@ -1813,7 +1820,7 @@ function Recover-DataSafeTransaction($Repository, [string]$TransactionPath) {
     $forward = $true
     try { Assert-DataSafeTransactionRecoverable $owner -Forward } catch { $forward = $false }
     if (-not $forward) { return Undo-DataSafeTransaction $tx }
-    return Invoke-DataSafeTransaction $tx
+    return Invoke-DataSafeTransaction $tx -Recovering
   } finally {
     if ($null -ne $owner -and $null -ne $owner.Handle) {
       Release-DataSafeOperationLock $owner.Handle (ConvertTo-DataSafeExtendedPath $lockPath); $owner.Handle = $null

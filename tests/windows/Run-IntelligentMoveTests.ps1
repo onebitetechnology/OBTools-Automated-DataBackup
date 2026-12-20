@@ -223,7 +223,7 @@ function Test-MoveBoundary([string]$Stop,[switch]$Reverse,[switch]$Mixed,[string
     if ($Mixed) {
       Ensure-DataSafeDirectory (Join-Path $f.Source 'Album\Nested\Empty')
       [IO.File]::WriteAllText((Join-Path $f.Source 'Album\Nested\x'),'photo')
-    } else {
+    } elseif ($Stop -ne 'source') {
       foreach ($name in 'b.txt','c.txt','d.txt') { [IO.File]::Delete((Join-Path $f.Source $name)) }
     }
     $old=New-DataSafeSourceManifest $jobs
@@ -249,10 +249,32 @@ function Test-MoveBoundary([string]$Stop,[switch]$Reverse,[switch]$Mixed,[string
     Assert-Move ($moves.Count -eq $(if ($Mixed) {3} else {1}))
     $leaf=$moves[0]
     foreach ($m in $moves) { Assert-Move (!$m.stagedPath -and !$m.historyPath -and (Get-DataSafeSha256 $m.oldCurrentPath) -ceq $m.expectedOldSha256) }
-    if ($Stop -eq 'source') {
-      [IO.File]::WriteAllText($renamed,'changed')
-      Assert-MoveRejected { Invoke-DataSafeTransaction $tx } 'source edit' 'changed'
+    if ($Stop -in 'source','offline') {
+      if ($Stop -eq 'source') {
+        [IO.File]::WriteAllText($renamed,'changed')
+        Assert-MoveRejected { Invoke-DataSafeTransaction $tx } 'source edit' 'changed'
+      } else {
+        Assert-MoveRejected { Invoke-DataSafeTransaction $tx {param($event) if ($event.Phase -ceq 'applying') { throw 'fixture interruption' }} } $Stop 'fixture interruption'
+        [IO.Directory]::Move($f.Source,($f.Source+'-offline'))
+      }
       Assert-DataSafeTransactionTree $repo $old -Metadata
+      Release-DataSafeOperationLock $lease.Handle (ConvertTo-DataSafeExtendedPath $lease.LockPath)
+      $lease.Handle=$null
+      foreach ($attempt in 1,2) {
+        $result=Recover-DataSafeTransaction $repo $lease.Path
+        Assert-Move ($result.FinalState -ceq 'rolledBack') $Stop
+        Assert-DataSafeTransactionTree $repo $old -Metadata
+        Assert-Move ((Get-DataSafePendingTransactionEvidence $repo).Pending.Count -eq 0) 'Journal still pending'
+      }
+      if ($Stop -eq 'offline') { [IO.Directory]::Move(($f.Source+'-offline'),$f.Source) }
+      else { Assert-Move ([IO.File]::ReadAllText($renamed) -ceq 'changed') 'Lost source edit' }
+      $retry=New-DataSafeSourceManifest $jobs
+      $next=New-DataSafeTransaction $repo (New-DataSafeIncrementalPlan $repo $old $retry $cap 100GB -SourceEvidence $ev)
+      $lease=Get-DataSafeTransactionOwner $next
+      $null=Stage-DataSafeTransaction $next
+      Assert-Move ((Invoke-DataSafeTransaction $next).FinalState -ceq 'committed') 'Retry failed'
+      Assert-DataSafeTransactionTree $repo $retry -Metadata
+      Write-Host "PASS move $Stop rollback twice and retry"
       return
     }
     $fault=$Stop
@@ -360,8 +382,9 @@ if ('FileOnly' -match $CasePattern) {
     Assert-Move ((Test-DataSafeDirectory $f.Source) -and !(Test-DataSafeDirectory $target))
   } finally { Remove-AppFixture $f }
 }
+if ('Apply' -match $CasePattern -or 'ApplySource' -match $CasePattern) { Test-MoveBoundary source }
+if ('Apply' -match $CasePattern -or 'ApplyOffline' -match $CasePattern) { Test-MoveBoundary offline }
 if ('Apply' -match $CasePattern) {
-  Test-MoveBoundary source
   Test-MoveBoundary -Mixed
   Test-MoveBoundary undoPlace-filesystem -Mixed -Reverse
 }
