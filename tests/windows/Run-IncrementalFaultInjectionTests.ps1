@@ -682,7 +682,7 @@ try {
     $job = [PSCustomObject]@{ id='docs'; path=$f.Source; name='Relocated' }
     $script:hashCalls = 0
     $current = New-DataSafeSourceManifest @($job) $f.New { param($path) $script:hashCalls++; Get-DataSafeSha256 $path }
-    Assert-True ($script:hashCalls -eq 0) 'Relocation disabled unchanged-source hash reuse.'
+    Assert-True ($script:hashCalls -eq 4) 'Relocation must rehash all four source files even when metadata is unchanged.'
     $tx = New-DataSafeTransaction $f.Repo (New-Plan $f.Repo $f.New $current)
     Assert-True (@($tx.operations | Where-Object { $_.kind -ne 'replace' -or $null -eq $_.stagedPath }).Count -eq 0) 'Relocation did not require staging.'
     $null = Stage-DataSafeTransaction $tx; $null = Invoke-DataSafeTransaction $tx
