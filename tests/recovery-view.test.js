@@ -102,6 +102,37 @@ test('original previews Keep both before confirmation and shows actual saved nam
   assert.match(h.text(),/Restore complete.*C:\\Docs.*a \(recovered\).txt/);
 });
 
+test('reverse selection preserves each Windows-local date beside its assigned name through completion',async()=>{
+  const older={createdUtc:'2026-07-20T05:10:00Z',localLabel:'2026-07-20 00-10-00 UTC-0500'};
+  const newer={createdUtc:'2026-12-20T17:10:00Z',localLabel:'2026-12-20 11-10-00 UTC-0600'};
+  const requested='a.txt';
+  const h=fixture({
+    listRecovery:async()=>({ok:true,rows:[newer,older].map((date,i)=>({...row,...date,relativePath:requested,entryId:String(i)}))}),
+    reviewRecovery:async p=>{
+      h.calls.push(p);
+      return {...review,destinationMode:'original',fileCount:2,partial:false,skipped:0,issues:[],
+        destinations:[{requested,...newer,actual:'a (recovered).txt'},{requested,...older,actual:'a (recovered 2).txt'}]};
+    },
+    runRecovery:async()=>({ok:true,status:'complete',verified:2,failed:0,skipped:0,issues:[]})
+  });
+  await h.click('Recover an earlier version');
+  await h.click('Office · PC 1 · Yesterday');
+  h.check(1);
+  h.check(0);
+  await h.click('Choose destination');
+  await h.click('Original location');
+  assert.deepEqual(h.calls.at(-1).entryIds,['1','0']);
+  function checkNames() {
+    const names=h.all().filter(n=>n.tag==='li').map(n=>n.textContent);
+    assert.match(names[0],/December 20, 2026 at 11:10 AM.*a \(recovered\).txt/);
+    assert.match(names[1],/July 20, 2026 at 12:10 AM.*a \(recovered 2\).txt/);
+  }
+  checkNames();
+  await h.click('Restore');
+  assert.ok(h.find('Restore complete'));
+  checkNames();
+});
+
 test('unverified original offers separate recovery without losing selection',async()=>{
   const h=fixture({reviewRecovery:async p=>{
     h.calls.push(p);

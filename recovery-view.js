@@ -292,8 +292,10 @@ function createRecoveryView({document, desktop, getHelp}) {
 
   function showNames(plan) {
     const names = add(body, "ul");
-    for (const {requested,actual} of plan.destinations) {
-      add(names, "li", requested === actual ? actual : requested + " → " + actual);
+    for (const destination of plan.destinations) {
+      const {requested,actual} = destination;
+      const name = requested === actual ? actual : requested + " → " + actual;
+      add(names, "li", [savedDate(destination),name].filter(Boolean).join(" · "));
     }
   }
 

@@ -62,6 +62,20 @@ test('original plans use only local context and confirmed private plans without 
   assert.equal((await invoke('run',run)).outputFolder,'C:\\Photos');
   assert.equal(calls.at(-1).plan.review,'private');
 });
+test('original mapping passes bounded worker timestamps without private fields',async()=>{
+  const {invoke,selection,ports}=await originalFixture();
+  const worker=ports.worker;
+  const date={createdUtc:'2026-07-20T05:10:00Z',localLabel:'2026-07-20 00-10-00 UTC-0500'};
+  ports.worker=req=>{
+    const out=worker(req);
+    Object.assign(out.summary.destinations[0],date,{secret:'private'});
+    return out;
+  };
+  const review=await invoke('review',selection);
+  assert.deepEqual(review.destinations[0],{requested:'May\\Pic.jpg',actual:'May\\Pic (recovered).jpg',...date});
+  date.localLabel='x'.repeat(1000);
+  assert.ok(!(await invoke('review',selection)).reviewId);
+});
 test('original results retain the full reviewed skip name even when worker diagnostics are abbreviated',async()=>{
   const {invoke,selection,ports}=await originalFixture();
   const name='nested\\'.repeat(150)+'lost.jpg - Missing.';

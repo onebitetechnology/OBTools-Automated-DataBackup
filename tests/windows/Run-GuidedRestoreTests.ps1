@@ -612,12 +612,16 @@ if ('Original' -match $CasePattern) {
       $idx=Get-DataSafeRecoveryIndex $f.Destination
       $rows=$idx.pcs[0].entries
       $changes=@($rows | Where-Object relativePath -eq 'Change me.txt')
-      $selection=@{computerId=$id;group='history';all=$false;keys=@($changes[1].key,$changes[2].key)}
+      # Select oldest first; collision names are assigned in index order (newest first).
+      $selection=@{computerId=$id;group='history';all=$false;keys=@($changes[2].key,$changes[1].key)}
       function Review { New-DataSafeRecoveryPlan $idx $selection -OriginalContext $ctx }
       $review=Review
       Assert-Guided ($review.summary.destinationMode -eq 'original' -and $review.summary.outputFolder -eq $src -and
         $review.summary.destinations[0].actual -ceq 'Change me (recovered).txt' -and
         $review.summary.destinations[1].actual -ceq 'Change me (recovered 2).txt') 'Did not preview both collisions'
+      $names=$review.summary.destinations
+      Assert-Guided ($names[0].createdUtc -ceq $b.createdUtc -and $names[0].localLabel -ceq $changes[1].localLabel -and
+        $names[1].createdUtc -ceq $a.createdUtc -and $names[1].localLabel -ceq $changes[2].localLabel) 'Wrong collision dates'
       $result=Invoke-DataSafeRecoveryPlan $review.plan $false
       Assert-Guided ($result.verified -eq 2 -and (Test-GuidedBytes $file 'third') -and
         (Test-GuidedBytes "$src\Change me (recovered).txt" 'second') -and

@@ -461,7 +461,11 @@ function New-DataSafeRecoveryPlan($Index,$Selection,[string]$TargetParent,$Origi
       if ($original) {
         $previewChars+=$requested.Length+$relative.Length
         if ($destinations.Count -lt 100 -and $previewChars -le 32768) {
-          $destinations.Add(@{requested=$requested;actual=$relative})
+          $destinations.Add(@{
+            requested=$requested;actual=$relative
+            createdUtc=Get-DataSafeProperty $e createdUtc
+            localLabel=Get-DataSafeProperty $e localLabel
+          })
         }
       }
     }

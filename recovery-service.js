@@ -40,11 +40,17 @@ function originalPreview({plan,summary},request) {
       destinations.length > 100 || destinations.length < fileCount || (summary.canRun && !destinations.length)) return null;
   const names = [];
   let chars = 0;
-  for (const {requested,actual} of destinations) {
+  for (const {requested,actual,createdUtc,localLabel} of destinations) {
     if (!relativeName(requested) || !relativeName(actual) || path.dirname(requested) !== path.dirname(actual)) return null;
     chars += requested.length + actual.length;
     if (chars > 32768) return null;
-    names.push({requested,actual});
+    const name = {requested,actual};
+    for (const [key,value] of Object.entries({createdUtc,localLabel})) {
+      if (value == null) continue;
+      if (typeof value !== 'string' || value.length > 64) return null;
+      name[key] = value;
+    }
+    names.push(name);
   }
   return names;
 }
