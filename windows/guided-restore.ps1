@@ -34,7 +34,7 @@ function Invoke-GuidedRequest($Request) {
   $pc=$matchesPc[0]
   if ($Request.action -ceq 'plan') {
     $selection=[pscustomobject]@{computerId=$pc.computerId;group=$Request.group;keys=$Request.keys;all=$Request.all}
-    return New-DataSafeRecoveryPlan $index $selection $Request.targetParent | Select-Object plan,summary
+    return New-DataSafeRecoveryPlan $index $selection (Get-DataSafeProperty $Request targetParent) (Get-DataSafeProperty $Request originalContext) | Select-Object plan,summary
   }
   if ($Request.action -cne 'list' -or $Request.group -cnotin 'latest','history') { throw 'Choose files again.' }
   if ((Get-DataSafeProperty $Request source) -or (Get-DataSafeProperty $Request search)) {

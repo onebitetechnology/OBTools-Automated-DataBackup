@@ -103,7 +103,7 @@ function New-DataSafeRecoveryEntry($Repo,$Entry,$Group,$Version,$Date,$Location,
     key=Get-DataSafeAppOpaqueId ($Repo.ComputerId+'|'+$TransactionId+'|'+$Location)
     group=$Group; source=$source; sourceId=$Entry.sourceId; relativePath=$Entry.relativePath; kind=$Entry.entryType
     version=$Version; createdUtc=$Date; localLabel=(Get-DataSafeHistoryName $Date).Substring(12)
-    size=$Entry.length; sha256=$Entry.sha256; available=$available; physicalPath=$physical
+    size=$Entry.length; sha256=$Entry.sha256; available=$available; physicalPath=$physical; evidence=$null
   }
 }
 
@@ -261,7 +261,11 @@ function Read-DataSafeRecoverySet($Repo,$Pc) {
     if ($null -eq $item -or -not $item.snapshot.Equals((ConvertTo-Json $manifest -Depth 12 -Compress),[StringComparison]::Ordinal)) { throw 'Uncommitted manifest.' }
     $journals.Remove($pointer.transactionId)
     $tx=$item.tx
+    $currentEvidence=@{}
+    $priorEvidence=@{}
     if ($tx.formatVersion -eq 4) {
+      foreach ($record in $tx.sourceEvidence) { $currentEvidence[$record.sourceId]=$record }
+      foreach ($record in $tx.priorEvidence) { $priorEvidence[$record.sourceId]=$record }
       $expected=@()
       if ($null -ne $tx.previousPointer) {
         $prior=$journals[$tx.previousPointer.transactionId]
@@ -277,6 +281,7 @@ function Read-DataSafeRecoverySet($Repo,$Pc) {
       $Pc.createdUtc=$manifest.createdUtc
       foreach ($entry in $manifest.entries) {
         $row=New-DataSafeRecoveryEntry $Repo $entry latest latest $manifest.createdUtc $entry.versionLocation $tx.transactionId
+        $row.evidence=$currentEvidence[$entry.sourceId]
         $entries.Add($row)
         $resolved.Add(($entry.sourceId+[char]0+$entry.relativePath),$row)
       }
@@ -293,6 +298,7 @@ function Read-DataSafeRecoverySet($Repo,$Pc) {
             $target.size -ne $op.oldEntry.length) { throw 'Missing or mismatched move target.' }
         $location=$target.physicalPath.Substring($Repo.Root.Length+1).Replace('\','/')
         $row=New-DataSafeRecoveryEntry $Repo $op.oldEntry history moved $tx.previousBackupTimestamp $location $tx.transactionId
+        $row.evidence=$priorEvidence[$op.sourceId]
         $entries.Add($row)
         $previous.Add(($op.sourceId+[char]0+$op.oldRelativePath),$row)
         continue
@@ -305,6 +311,7 @@ function Read-DataSafeRecoverySet($Repo,$Pc) {
         else {'deleted'}
       $location=$op.historyPath.Substring($Repo.Root.Length+1).Replace('\','/')
       $row=New-DataSafeRecoveryEntry $Repo $op.oldEntry history $version $tx.previousBackupTimestamp $location $tx.transactionId
+      $row.evidence=$priorEvidence[$op.sourceId]
       $entries.Add($row)
       $previous.Add(($op.sourceId+[char]0+$op.oldEntry.relativePath),$row)
     }

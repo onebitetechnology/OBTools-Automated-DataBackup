@@ -40,7 +40,7 @@ public sealed class RecoveryTree : IDisposable {
     }
     // FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT and either
     // DIRECTORY_FILE or NON_DIRECTORY_FILE. FILE_CREATE fails if present.
-    static SafeFileHandle Child(SafeFileHandle parent,string leaf,bool dir,bool create) {
+    static SafeFileHandle Child(SafeFileHandle parent,string leaf,bool dir,bool create,bool optional=false) {
         if(leaf.Length<1 || leaf.Length>255 || leaf=="." || leaf==".." || leaf.IndexOfAny(Path.GetInvalidFileNameChars())>=0)
             throw new InvalidDataException("Unsafe name.");
         Name n=new Name();
@@ -55,6 +55,7 @@ public sealed class RecoveryTree : IDisposable {
             uint access=dir?0x1000a0u:(create?0x13019fu:0x120089u);
             int rc=NtCreateFile(out h,access,ref a,out s,IntPtr.Zero,0,dir?3:(create?0:1),
                 create?2:1,0x200020|(dir?1:(create?64:0)),IntPtr.Zero,0);
+            if(optional && rc==unchecked((int)0xC0000034)) return null; // STATUS_OBJECT_NAME_NOT_FOUND
             if(rc<0) throw new IOException("Cannot open recovery item: "+rc.ToString("X"));
             try { Check(h,dir); return h; } catch { h.Dispose(); throw; }
         } finally { Marshal.FreeHGlobal(n.text); Marshal.FreeHGlobal(a.name); GC.KeepAlive(parent); }
@@ -98,7 +99,27 @@ public sealed class RecoveryTree : IDisposable {
         if(watch!=null) watch.Dispose();
         for(int j=pins.Count-1;j>=0;--j) pins[j].Dispose();
     }
+    // Pin only reviewed existing directories. Missing children must still
+    // be absent when Make uses FILE_CREATE, even if another process races us.
+    public string ReviewDirectory(string relative) {
+        SafeFileHandle parent=root;
+        string key="", binding="";
+        if(relative.Length==0) return binding;
+        foreach(string part in relative.Split('\\')) {
+            key+="\\"+part;
+            SafeFileHandle child;
+            if(!created.TryGetValue(key,out child)) {
+                child=Child(parent,part,true,false,true);
+                if(child==null) return binding+":missing";
+                pins.Add(child); created.Add(key,child);
+            }
+            binding+=DirectoryId(child);
+            parent=child;
+        }
+        return binding;
+    }
     public void Make(string relative) {
+        if(relative.Length==0) return;
         SafeFileHandle parent=root;
         string key="";
         foreach(string part in relative.Split('\\')) {
@@ -141,7 +162,7 @@ public sealed class RecoveryTree : IDisposable {
         }
     }
     public void Copy(RecoveryTree source,string relative,string folder,string leaf,long length,string sha256) {
-        SafeFileHandle parent=created["\\"+folder];
+        SafeFileHandle parent=folder.Length==0?root:created["\\"+folder];
         using(var input=source.OpenRelative(relative)) {
             if(input.Length!=length) throw new InvalidDataException();
             using(var temp=Child(parent,"Incomplete-"+Guid.NewGuid().ToString("N")+".partial",false,true))
@@ -249,12 +270,79 @@ function Resolve-DataSafeRecoverySelection($Pc,$Selection) {
     if ($include) { $entry }
   }
 }
-function New-DataSafeRecoveryPlan($Index,$Selection,[string]$TargetParent) {
+function Resolve-DataSafeOriginalJob($Context,$Pc,$Entries) {
+  $identity=Read-DataSafeRepositoryJson $Context.identityPath
+  Assert-DataSafeIdentitySchema $identity 1
+  if ($identity.computerId -ne $Pc.computerId) { throw 'Choose another location on this computer.' }
+  $config=Read-DataSafeRepositoryJson $Context.configPath
+  $compare=[StringComparer]::OrdinalIgnoreCase
+  $jobs=@($config.jobs | Where-Object { $_.id -is [string] -and $compare.Equals($_.id,$Entries[0].sourceId) })
+  if ($jobs.Count -ne 1 -or $jobs[0].enabled -isnot [bool] -or !$jobs[0].enabled -or
+      $jobs[0].type -isnot [string] -or $jobs[0].type -cnotin 'file','folder') {
+    throw 'Choose another location. The protected source is unavailable.'
+  }
+  $job=$jobs[0]
+  # Mirror backup-engine's local path expansion. Never accept a redirected
+  # known folder or legacy Public overlay as authority for a fallback path.
+  $path=Expand-DataSafePath (Get-DataSafeManifestScalar $job path)
+  Assert-DataSafeManifestSourcePath $path
+  $root=$path.Replace('/','\').TrimEnd('\')
+  if ((Get-DataSafeProperty $job includePublicFolder) -or (Get-DataSafeProperty $job includePublicDesktop)) {
+    throw 'Choose another location. Merged Public folders are unsupported.'
+  }
+  $known=Get-DataSafeProperty $job windowsKnownFolder
+  if ($known) {
+    $special=switch ($known) {
+      'Desktop' { 'DesktopDirectory' }
+      'MyDocuments' { 'MyDocuments' }
+      'MyPictures' { 'MyPictures' }
+      default { throw 'Choose another location. Unknown protected folder.' }
+    }
+    if (!$compare.Equals($root,[Environment]::GetFolderPath([Environment+SpecialFolder]$special))) {
+      throw 'Choose another location. The protected folder was redirected.'
+    }
+  }
+  if ($root -notmatch '\A[A-Za-z]:\\.') { throw 'Choose another location. Select a local folder or file.' }
+  Assert-DataSafeRecoveryRelative $root.Substring(3)
+  $parent=$root
+  if ($job.type -eq 'file') {
+    $parent=[IO.Path]::GetDirectoryName($root)
+    Assert-DataSafeNoReparsePath $root
+    if (Test-DataSafeDirectory $root) { throw 'Choose another location. The protected file changed.' }
+  }
+  foreach ($e in $Entries) {
+    if (!$e.evidence -or !$compare.Equals($job.id,$e.sourceId) -or !$compare.Equals($job.id,$e.evidence.sourceId) -or
+        !$compare.Equals($root,$e.evidence.root) -or
+        ($job.type -eq 'file' -and ($e.kind -ne 'file' -or !$compare.Equals($e.relativePath,[IO.Path]::GetFileName($root))))) {
+      throw 'Choose another location. Select one verified protected source.'
+    }
+  }
+  return $parent
+}
+
+function Get-DataSafeOriginalName($Prefix,$Requested,$Paths) {
+  $extension=[IO.Path]::GetExtension($Requested)
+  $stem=$Requested.Substring(0,$Requested.Length-$extension.Length)
+  for ($n=0;$n -le 10000;$n++) {
+    $candidate=if (!$n) { $Requested } elseif ($n -eq 1) { "$stem (recovered)$extension" } else { "$stem (recovered $n)$extension" }
+    if (!$Paths.Contains($candidate) -and !(Test-DataSafeDirectory ($Prefix+$candidate)) -and !(Test-DataSafeFile ($Prefix+$candidate))) {
+      return $candidate
+    }
+  }
+  throw 'Choose another location. Too many files with similar names.'
+}
+
+function New-DataSafeRecoveryPlan($Index,$Selection,[string]$TargetParent,$OriginalContext=$null) {
   $pcs=@($Index.pcs | Where-Object { $_.computerId -eq $Selection.computerId -and $_.state -eq 'ready' })
   if ($pcs.Count -ne 1) { throw 'Refresh and select a readable backup.' }
   $pc=$pcs[0]
   $entries=@(Resolve-DataSafeRecoverySelection $pc $Selection)
   if (-not $entries.Count) { throw 'There are no saved files in this selection.' }
+  $original=$null -ne $OriginalContext
+  if ($original) {
+    if ($TargetParent -or $Selection.all) { throw 'Choose files or folders from one protected source.' }
+    $TargetParent=Resolve-DataSafeOriginalJob $OriginalContext $pc $entries
+  }
   $marker='\DataSafe Backups\'
   $physical=$entries[0].physicalPath
   $drive=$physical.Substring(0,$physical.IndexOf($marker,[StringComparison]::OrdinalIgnoreCase)+1)
@@ -269,7 +357,8 @@ function New-DataSafeRecoveryPlan($Index,$Selection,[string]$TargetParent) {
     $targetId=Get-DataSafeRecoveryTargetVolume $TargetParent
     if (-not $targetId -or $targetId -eq $Index.volumeId) { throw 'Choose a folder on another local drive.' }
     $prefix=$TargetParent.TrimEnd('\')+'\'
-    foreach ($sync in Get-DataSafeRecoverySyncRoots) {
+    $syncRoots=@(Get-DataSafeRecoverySyncRoots)
+    foreach ($sync in $syncRoots) {
       if ($sync -and $prefix.StartsWith(($sync.TrimEnd('\')+'\'),[StringComparison]::OrdinalIgnoreCase)) {
         throw 'Choose a local folder outside OneDrive or other synced folders.'
       }
@@ -277,62 +366,106 @@ function New-DataSafeRecoveryPlan($Index,$Selection,[string]$TargetParent) {
     $cap=Get-DataSafeDestinationCapabilities $TargetParent
     if (-not $cap.Supported) { throw 'Choose an NTFS, exFAT or FAT32 drive.' }
     $free=Get-DataSafeFreeBytes $TargetParent.Substring(0,3)
-    $name='Recovered files'
-    for ($n=2;(Test-DataSafeDirectory ($prefix+$name)) -or (Test-DataSafeFile ($prefix+$name));$n++) {
-      if ($n -gt 10000) { throw 'Choose another local folder.' }
-      $name="Recovered files ($n)"
+    if ($original) {
+      $name=''
+      $output=$TargetParent
+      $destinations=[Collections.Generic.List[object]]::new()
+      $previewChars=0
+      $directories=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    } else {
+      $name='Recovered files'
+      for ($n=2;(Test-DataSafeDirectory ($prefix+$name)) -or (Test-DataSafeFile ($prefix+$name));$n++) {
+        if ($n -gt 10000) { throw 'Choose another local folder.' }
+        $name="Recovered files ($n)"
+      }
+      $output=$prefix+$name
     }
-    $output=$prefix+$name
     $identity=$target.Identity
-  } finally { $target.Dispose() }
-  $items=[Collections.Generic.List[object]]::new()
-  $issues=[Collections.Generic.List[string]]::new()
-  $paths=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-  $binding=[Collections.Generic.List[string]]::new()
-  $fileCount=0; $bytes=0L; $skipped=0; $partialHistory=$false
-  # Keep even JSON-escaped details well inside the 8 MiB worker channel.
-  $issueChars=0; $overflow=$false
-  if ($Selection.group -eq 'history') {
-    $partialHistory=@($entries | Where-Object { $Selection.keys -contains $_.key }).Count -lt $Selection.keys.Count
-  }
-  $groups=@{}
-  foreach ($e in $entries) {
-    $groupId=$e.source+'|'+$e.createdUtc
-    if (-not $groups.ContainsKey($groupId)) {
-      $label=$e.source.Replace('/','\')
-      $candidate=$label
-      for ($n=2;$groups.ContainsValue($candidate);$n++) { $candidate="$label ($n)" }
-      $groups.Add($groupId,$candidate)
+    $items=[Collections.Generic.List[object]]::new()
+    $issues=[Collections.Generic.List[string]]::new()
+    $paths=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $binding=[Collections.Generic.List[string]]::new()
+    $fileCount=0; $bytes=0L; $skipped=0; $partialHistory=$false
+    # Keep even JSON-escaped details well inside the 8 MiB worker channel.
+    $issueChars=0; $overflow=$false
+    if ($Selection.group -eq 'history') {
+      $partialHistory=@($entries | Where-Object { $Selection.keys -contains $_.key }).Count -lt $Selection.keys.Count
     }
-    $relative=$groups[$groupId]+'\'+$e.relativePath.Replace('/','\')
-    Assert-DataSafeRecoveryRelative $relative
-    if (-not $paths.Add($relative)) { throw 'Conflicting names. Choose one version at a time.' }
-    $reason=$null
-    if ($relative.Length+$output.Length -gt 32600 -or @($relative.Split('\') | Where-Object Length -gt 255).Count) {
-      $reason='Path too long. Choose a shorter destination.'
-    } elseif (-not $e.available) { $reason='Missing or unavailable.' }
-    elseif ($e.kind -eq 'file') {
-      if ($e.size -gt $cap.MaxFileBytes) { $reason='File too large for this disk. Choose NTFS or exFAT.' }
-      else {
-        try {
-          $stream=[RecoveryTree]::Read($e.physicalPath)
-          try { if ($stream.Length -ne $e.size) { $reason='File size changed.' } } finally { $stream.Dispose() }
-        } catch { $reason='Locked or unreadable. Check permissions and close other apps.' }
+    $groups=@{}
+    if ($original) {
+      # Reserve even implicit parents before allocating any file name. A
+      # historical file may have become a directory in a later version.
+      foreach ($e in $entries) {
+        if (![StringComparer]::OrdinalIgnoreCase.Equals($targetId,$e.evidence.volumeId)) {
+          throw 'Choose another location. The protected drive changed.'
+        }
+        $requested=$e.relativePath.Replace('/','\')
+        Assert-DataSafeRecoveryRelative $requested
+        $folder=if ($e.kind -eq 'directory') { $requested } else { [IO.Path]::GetDirectoryName($requested) }
+        if (!$directories.ContainsKey($folder)) {
+          $directories.Add($folder,$target.ReviewDirectory($folder))
+          $binding.Add($folder+'|'+$directories[$folder])
+          while ($folder -and $paths.Add($folder)) { $folder=[IO.Path]::GetDirectoryName($folder) }
+        }
       }
     }
-    if ($e.kind -eq 'directory' -and $e.group -eq 'history') { $partialHistory=$true }
-    $binding.Add($e.key+'|'+$relative+'|'+$reason)
-    if ($reason) {
-      $skipped++
-      $issue="$relative - $reason"
-      $issueChars+=$issue.Length
-      if ($skipped -gt 1000 -or $issueChars -gt 524288) { $overflow=$true }
-      else { $issues.Add($issue) }
-      continue
+    foreach ($e in $entries) {
+      if ($original) {
+        $requested=$e.relativePath.Replace('/','\')
+        $relative=$requested
+        if ($e.kind -eq 'file') { $relative=Get-DataSafeOriginalName $prefix $requested $paths }
+        foreach ($sync in $syncRoots) {
+          if ($sync -and ($prefix+$relative+'\').StartsWith(($sync.TrimEnd('\')+'\'),[StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Choose another location outside synced folders.'
+          }
+        }
+      } else {
+        $groupId=$e.source+'|'+$e.createdUtc
+        if (-not $groups.ContainsKey($groupId)) {
+          $label=$e.source.Replace('/','\')
+          $candidate=$label
+          for ($n=2;$groups.ContainsValue($candidate);$n++) { $candidate="$label ($n)" }
+          $groups.Add($groupId,$candidate)
+        }
+        $relative=$groups[$groupId]+'\'+$e.relativePath.Replace('/','\')
+      }
+      Assert-DataSafeRecoveryRelative $relative
+      if (!($original -and $e.kind -eq 'directory') -and !$paths.Add($relative)) {
+        throw 'Conflicting names. Choose one version at a time.'
+      }
+      $reason=$null
+      if ($relative.Length+$output.Length -gt 32600 -or @($relative.Split('\') | Where-Object Length -gt 255).Count) {
+        $reason='Path too long. Choose a shorter destination.'
+      } elseif (-not $e.available) { $reason='Missing or unavailable.' }
+      elseif ($e.kind -eq 'file') {
+        if ($e.size -gt $cap.MaxFileBytes) { $reason='File too large for this disk. Choose NTFS or exFAT.' }
+        else {
+          try {
+            $stream=[RecoveryTree]::Read($e.physicalPath)
+            try { if ($stream.Length -ne $e.size) { $reason='File size changed.' } } finally { $stream.Dispose() }
+          } catch { $reason='Locked or unreadable. Check permissions and close other apps.' }
+        }
+      }
+      if ($e.kind -eq 'directory' -and $e.group -eq 'history') { $partialHistory=$true }
+      $binding.Add($e.key+'|'+$relative+'|'+$reason)
+      if ($reason) {
+        $skipped++
+        $issue="$relative - $reason"
+        $issueChars+=$issue.Length
+        if ($skipped -gt 1000 -or $issueChars -gt 524288) { $overflow=$true }
+        else { $issues.Add($issue) }
+        continue
+      }
+      if ($e.kind -eq 'file') { $fileCount++; $bytes+=$e.size }
+      $items.Add(@{entry=$e;relative=$relative})
+      if ($original) {
+        $previewChars+=$requested.Length+$relative.Length
+        if ($destinations.Count -lt 100 -and $previewChars -le 32768) {
+          $destinations.Add(@{requested=$requested;actual=$relative})
+        }
+      }
     }
-    if ($e.kind -eq 'file') { $fileCount++; $bytes+=$e.size }
-    $items.Add(@{entry=$e;relative=$relative})
-  }
+  } finally { $target.Dispose() }
   if ($overflow) {
     $issues.Clear()
     $issues.Add('Cannot show every skipped item. Choose a smaller selection.')
@@ -343,16 +476,30 @@ function New-DataSafeRecoveryPlan($Index,$Selection,[string]$TargetParent) {
   $review=Get-DataSafeAppOpaqueId (@($drive,$Index.volumeId,$pc.computerId,$pc.authorityDigest,$output,$identity,$targetId,$cap.FileSystem,($binding -join '|')) -join '|')
   $plan=[pscustomobject]@{driveRoot=$drive;selection=$Selection;targetParent=$TargetParent;review=$review}
   $summary=[pscustomobject]@{outputFolder=$output;fileCount=$fileCount;bytes=$bytes;freeBytes=$free;skipped=$skipped;issues=$issues.ToArray();partialHistory=$partialHistory;canRun=$canRun}
+  if ($original) {
+    $plan | Add-Member destinationMode original
+    $plan | Add-Member originalContext $OriginalContext
+    $summary | Add-Member destinationMode original
+    $summary | Add-Member destinations $destinations.ToArray()
+    $summary | Add-Member destinationsTruncated ($destinations.Count -lt $items.Count)
+    return [pscustomobject]@{plan=$plan;summary=$summary;items=$items;identity=$identity;name=$name;targetId=$targetId;directories=$directories}
+  }
   [pscustomobject]@{plan=$plan;summary=$summary;items=$items;identity=$identity;name=$name;targetId=$targetId}
 }
 
 function Invoke-DataSafeRecoveryPlan($Plan,[bool]$AllowPartial) {
   $index=Get-DataSafeRecoveryIndex $Plan.driveRoot
-  $fresh=New-DataSafeRecoveryPlan $index $Plan.selection $Plan.targetParent
+  $original=(Get-DataSafeProperty $Plan destinationMode) -ceq 'original'
+  if ($original) {
+    $fresh=New-DataSafeRecoveryPlan $index $Plan.selection -OriginalContext $Plan.originalContext
+    if ($fresh.plan.targetParent -cne $Plan.targetParent) { throw 'Refresh and review the original location again.' }
+  } else {
+    $fresh=New-DataSafeRecoveryPlan $index $Plan.selection $Plan.targetParent
+  }
   $summary=$fresh.summary
   if ($Plan.review -cne $fresh.plan.review -or -not $summary.canRun) { throw 'Backup or destination changed. Refresh and review again.' }
   if ($summary.skipped -and -not $AllowPartial) { throw 'Confirm that you want available files only.' }
-  $tree=[RecoveryTree]::new($Plan.targetParent)
+  $tree=[RecoveryTree]::new($fresh.plan.targetParent)
   $verified=0; $failed=0; $processed=0
   $issues=[Collections.Generic.List[string]]::new()
   $issues.AddRange([string[]]$summary.issues)
@@ -377,22 +524,32 @@ function Invoke-DataSafeRecoveryPlan($Plan,[bool]$AllowPartial) {
         $current[0].state -ne 'ready' -or $current[0].authorityDigest -cne $expected.authorityDigest) {
       throw 'Backup changed. Refresh and review again.'
     }
-    $tree.Make($fresh.name)
-    $outputIdentity=$tree.CreatedIdentity($fresh.name)
+    if ($original) {
+      foreach ($folder in $fresh.directories.Keys) {
+        if ($tree.ReviewDirectory($folder) -cne $fresh.directories[$folder]) { throw 'Refresh and review changed folders.' }
+      }
+      if ((Get-DataSafeFreeBytes $fresh.plan.targetParent.Substring(0,3)) -lt $summary.bytes) { throw 'Choose a drive with more free space.' }
+      $outputIdentity=$tree.Identity
+    } else {
+      $tree.Make($fresh.name)
+      $outputIdentity=$tree.CreatedIdentity($fresh.name)
+    }
     try {
       foreach ($item in $fresh.items) {
         if ($tree.Changed -or (Test-DataSafeFile "$meta\operation.lock")) { throw 'Backup changed.' }
         $entry=$item.entry
-        $path=$fresh.name+'\'+$item.relative
+        $path=if ($original) { $item.relative } else { $fresh.name+'\'+$item.relative }
         if ($entry.kind -eq 'directory') { $tree.Make($path); continue }
-        $folder=$path.Substring(0,$path.LastIndexOf('\'))
+        $split=$path.LastIndexOf('\')
+        $folder=$path.Substring(0,[Math]::Max(0,$split))
         $tree.Make($folder)
         try {
           $relative=$entry.physicalPath.Substring($repository.Length+1)
-          $tree.Copy($inputTree,$relative,$folder,$path.Substring($folder.Length+1),$entry.size,$entry.sha256)
+          $tree.Copy($inputTree,$relative,$folder,$path.Substring($split+1),$entry.size,$entry.sha256)
           $verified++
         } catch {
           if ($inputTree.Changed -or $tree.Changed) { throw 'Backup changed.' }
+          if ($original) { throw 'Cannot safely publish the verified file.' }
           $failed++
           if ($failed -le 100) { $issues.Add("$($item.relative) - Could not copy or verify. Check the drive, permissions and free space.") }
           if ((Get-DataSafeRecoveryVolume $Plan.driveRoot) -ne $index.volumeId -or

@@ -517,6 +517,166 @@ if ('Moves' -match $CasePattern) {
     } finally { Remove-AppFixture $f }
   }
 }
+if ('OriginalSingle' -match $CasePattern) {
+  . (Join-Path $WindowsRoot 'DataSafe.RecoveryCopy.ps1')
+  & {
+    $f=New-AppFixture $WindowsRoot
+    try {
+      $single="$($f.Source)\a.txt"
+      function Get-DataSafeAppVolumeUniqueId($ResolvedPath) {
+        if ($ResolvedPath -eq $single) { return 'source-volume' }
+        'fixture-volume'
+      }
+      function Get-DataSafeRecoveryTargetVolume($Path) {
+        if ($Path -eq $f.Source) { return 'source-volume' }
+        'fixture-volume'
+      }
+      function Get-DataSafeRecoverySyncRoots {}
+      $ctx=@{configPath=$f.ConfigPath;identityPath="$($f.Root)\pc.json"}
+      $id=Get-DataSafeComputerId $ctx.identityPath
+      $f.Config.jobs[0].type='file'
+      $f.Config.jobs[0].path=$single
+      Write-DataSafeJson $f.ConfigPath $f.Config
+      $r=Initialize-DataSafeRepository $f.Destination 'Catalog PC' $id
+      $null=Add-GuidedCommit $f $r -Moves
+      [IO.File]::Delete($single)
+      $idx=Get-DataSafeRecoveryIndex $f.Destination
+      $row=$idx.pcs[0].entries[0]
+      $selection=@{computerId=$id;group='latest';all=$false;keys=@($row.key)}
+      $row.relativePath='elsewhere'
+      Assert-Rejected { New-DataSafeRecoveryPlan $idx $selection -OriginalContext $ctx }
+      $row.relativePath='a.txt'
+      $review=New-DataSafeRecoveryPlan $idx $selection -OriginalContext $ctx
+      $roundTrip=ConvertFrom-DataSafeTransactionJson ($review.plan | ConvertTo-Json -Depth 8)
+      $result=Invoke-DataSafeRecoveryPlan $roundTrip $false
+      Assert-Guided ($result.status -eq 'complete' -and (Test-GuidedBytes $single 'original-a')) 'Missing single-file restore'
+      # A path can be a file on one date and a parent on another. Model the
+      # two indexed versions using the same real saved bytes for both.
+      $f.Config.jobs[0].type='folder'
+      $f.Config.jobs[0].path=$f.Source
+      Write-DataSafeJson $f.ConfigPath $f.Config
+      $row.evidence.root=$f.Source
+      $row.group='history'
+      $row.relativePath='missing'
+      $child=$row.PSObject.Copy()
+      $child.key='older'
+      $child.relativePath='missing/child'
+      $child.createdUtc='2020-01-01T00:00:00.0000000Z'
+      $idx.pcs[0].entries=@($row,$child)
+      $selection.group='history'
+      $selection.keys=@($row.key,$child.key)
+      $review=New-DataSafeRecoveryPlan $idx $selection -OriginalContext $ctx
+      Assert-Guided ($review.summary.destinations[0].actual -ceq 'missing (recovered)') 'File claimed a required directory name'
+      $savedVariable=$env:DATASAFE_ORIGINAL_FIXTURE
+      try {
+        $env:DATASAFE_ORIGINAL_FIXTURE=$f.Root
+        $f.Config.jobs[0].path='%DATASAFE_ORIGINAL_FIXTURE%\source'
+        Write-DataSafeJson $f.ConfigPath $f.Config
+        $review=New-DataSafeRecoveryPlan $idx $selection -OriginalContext $ctx
+        Assert-Guided ($review.summary.outputFolder -ceq $f.Source) 'Failed to bind expanded config path'
+        $f.Config.jobs[0] | Add-Member includePublicFolder Documents
+        Write-DataSafeJson $f.ConfigPath $f.Config
+        Assert-Rejected { New-DataSafeRecoveryPlan $idx $selection -OriginalContext $ctx }
+      } finally { $env:DATASAFE_ORIGINAL_FIXTURE=$savedVariable }
+      Write-Host 'PASS OriginalSingle'
+    } finally { Remove-AppFixture $f }
+  }
+}
+if ('Original' -match $CasePattern) {
+  . (Join-Path $WindowsRoot 'DataSafe.RecoveryCopy.ps1')
+  & {
+    $f=New-AppFixture $WindowsRoot
+    try {
+      $src=$f.Source
+      function Get-DataSafeAppVolumeUniqueId($ResolvedPath) {
+        if ($ResolvedPath.StartsWith($src)) { return 'source-volume' }
+        'fixture-volume'
+      }
+      function Get-DataSafeRecoveryTargetVolume { 'source-volume' }
+      function Get-DataSafeRecoverySyncRoots {}
+      $ctx=@{configPath=$f.ConfigPath;identityPath="$($f.Root)\pc.json"}
+      $id=Get-DataSafeComputerId $ctx.identityPath
+      [IO.File]::Delete("$src\c.txt")
+      [IO.File]::Delete("$src\d.txt")
+      $r=Initialize-DataSafeRepository $f.Destination 'Catalog PC' $id
+      $null=[IO.Directory]::CreateDirectory("$src\sub\deep")
+      [IO.File]::WriteAllText("$src\sub\deep\README",'nested')
+      $file="$src\Change me.txt"
+      [IO.File]::WriteAllText($file,'first')
+      $a=Add-GuidedCommit $f $r -Moves
+      [IO.File]::WriteAllText($file,'second')
+      $b=Add-GuidedCommit $f $r $a -Moves
+      [IO.File]::WriteAllText($file,'third')
+      $null=Add-GuidedCommit $f $r $b -Moves
+      [IO.Directory]::Move("$src\sub\deep","$src\away")
+      $idx=Get-DataSafeRecoveryIndex $f.Destination
+      $rows=$idx.pcs[0].entries
+      $changes=@($rows | Where-Object relativePath -eq 'Change me.txt')
+      $selection=@{computerId=$id;group='history';all=$false;keys=@($changes[1].key,$changes[2].key)}
+      function Review { New-DataSafeRecoveryPlan $idx $selection -OriginalContext $ctx }
+      $review=Review
+      Assert-Guided ($review.summary.destinationMode -eq 'original' -and $review.summary.outputFolder -eq $src -and
+        $review.summary.destinations[0].actual -ceq 'Change me (recovered).txt' -and
+        $review.summary.destinations[1].actual -ceq 'Change me (recovered 2).txt') 'Did not preview both collisions'
+      $result=Invoke-DataSafeRecoveryPlan $review.plan $false
+      Assert-Guided ($result.verified -eq 2 -and (Test-GuidedBytes $file 'third') -and
+        (Test-GuidedBytes "$src\Change me (recovered).txt" 'second') -and
+        (Test-GuidedBytes "$src\Change me (recovered 2).txt" 'first')) 'Overwrote or lost a version'
+      $selection.group='latest'
+      $selection.keys=@(($rows | Where-Object relativePath -eq sub).key)
+      $nested=Review
+      Assert-Guided (-not [IO.Directory]::Exists("$src\sub\deep")) 'Planning changed source'
+      [IO.Directory]::Move("$src\sub","$src\moved")
+      $null=New-Item -ItemType Junction -Path "$src\sub" -Target "$src\away"
+      try { Assert-Rejected { Invoke-DataSafeRecoveryPlan $nested.plan $false } }
+      finally { [IO.Directory]::Delete("$src\sub") }
+      Assert-Guided (-not [IO.Directory]::Exists("$src\away\deep")) 'Followed junction'
+      [IO.Directory]::Move("$src\moved","$src\sub")
+      $result=Invoke-DataSafeRecoveryPlan $nested.plan $false
+      Assert-Guided ($result.status -eq 'complete' -and (Test-GuidedBytes "$src\sub\deep\README" 'nested')) 'Missing nested file'
+      $readme=$rows | Where-Object relativePath -eq 'sub/deep/README'
+      $selection.keys=@($readme.key)
+      $review=Review
+      Assert-Guided ($review.summary.destinations[0].actual -ceq 'sub\deep\README (recovered)') 'Extensionless collision'
+      [IO.File]::WriteAllText("$src\sub\deep\README (RECOVERED)",'late')
+      Assert-Rejected { Invoke-DataSafeRecoveryPlan $review.plan $false }
+      Assert-Guided ((Test-GuidedBytes "$src\sub\deep\README (RECOVERED)" 'late') -and
+        (Review).summary.destinations[0].actual -ceq 'sub\deep\README (recovered 2)') 'Late case collision'
+      & { function Get-DataSafeRecoveryTargetVolume { 'replacement' }; Assert-Rejected { Review } }
+      & { function Get-DataSafeRecoverySyncRoots { "$src\sub" }; Assert-Rejected { Review } }
+      & { function Get-DataSafeFreeBytes { 1 }; Assert-Guided (-not (Review).summary.canRun) 'Ignored low space' }
+      $f.Config.jobs[0].path="$src\away"
+      Write-DataSafeJson $f.ConfigPath $f.Config
+      Assert-Rejected { Review }
+      $f.Config.jobs[0].path=$src
+      Write-DataSafeJson $f.ConfigPath $f.Config
+      $readme.relativePath='../escape'
+      Assert-Rejected { Review }
+      $readme.relativePath='sub/deep/README'
+      $selection.keys=@(($rows | Where-Object relativePath -eq 'a.txt').key,($rows | Where-Object relativePath -eq 'b.txt').key)
+      $review=Review
+      $result=& {
+        function Write-Host { [IO.File]::WriteAllText("$src\b (recovered).txt",'unexpected') }
+        Invoke-DataSafeRecoveryPlan $review.plan $false
+      }
+      Assert-Guided ($result.status -eq 'incomplete' -and $result.verified -eq 1 -and $result.failed -eq 1 -and
+        (Test-GuidedBytes "$src\b (recovered).txt" 'unexpected')) 'Late collision not preserved'
+      $selection.keys=@($readme.key)
+      [IO.File]::WriteAllText($readme.physicalPath,'broken')
+      $result=Invoke-DataSafeRecoveryPlan (Review).plan $false
+      Assert-Guided ($result.status -eq 'failed' -and -not [IO.File]::Exists("$src\sub\deep\README (recovered 2)")) 'Published damaged bytes'
+      $readme.evidence=$null
+      Assert-Rejected { Review }
+      $selection.keys=@($changes[0].key)
+      [IO.File]::Delete($ctx.identityPath)
+      Assert-Rejected { Review }
+      Assert-Guided (-not [IO.File]::Exists($ctx.identityPath)) 'Created missing PC identity'
+      $null=Get-DataSafeComputerId $ctx.identityPath
+      Assert-Rejected { Review }
+      Write-Host 'PASS Original'
+    } finally { Remove-AppFixture $f }
+  }
+}
 if ('Copy' -match $CasePattern) {
   . (Join-Path $WindowsRoot 'DataSafe.RecoveryCopy.ps1')
   Test-GuidedCopy
