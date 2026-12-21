@@ -520,13 +520,18 @@ function buildBackupTiming(progress = null) {
 }
 
 function getBackupProgressView(progress = state.backupProgress) {
-  if (!progress) {
+  if (!progress && !state.activeOperation) {
     return null;
   }
 
   if (isIncremental()) {
     const projected = window.DataSafeBackupView.projectBackupProgress({ operation: state.activeOperation || { startedAt: state.backupTiming?.startedAt, backupFormatVersion: 2 }, progress });
-    return { ...projected, detail: projected.label, timing: { elapsedText: `Elapsed: ${formatDuration(projected.elapsedSeconds * 1000)}`, etaText: "Estimated remaining: Not available for phase-only progress" } };
+    if (state.activeOperation && !window.DataSafeBackupView.driveConnected(state.catalog)) {
+      projected.label = "Checking the backup drive…";
+      projected.etaSeconds = null;
+      projected.etaText = "Waiting for the drive…";
+    }
+    return { ...projected, detail: projected.label, timing: { elapsedText: `Elapsed: ${formatDuration(projected.elapsedSeconds * 1000)}`, etaText: projected.etaText } };
   }
 
   const detail = progress?.jobName
@@ -548,16 +553,16 @@ function stopBackupProgressTimer() {
   }
 }
 
-function refreshBackupProgressModal() {
-  if (el.resultModal.hidden || el.resultModalTitle.textContent !== "Backup In Progress") {
-    return;
-  }
-
+function refreshBackupProgress() {
   const progressView = getBackupProgressView();
   if (!progressView) {
     return;
   }
 
+  if (isIncremental() && state.activeOperation && window.DataSafeBackupView.driveConnected(state.catalog)) {
+    el.protectionMessage.textContent = `${progressView.detail} · ${progressView.timing.elapsedText} · ${progressView.etaText}`;
+  }
+  if (el.resultModal.hidden || el.resultModalTitle.textContent !== "Backup In Progress") return;
   renderResultProgress(progressView);
   el.resultModalMessage.textContent = progressView.detail;
 }
@@ -568,7 +573,7 @@ function ensureBackupProgressTimer() {
   }
 
   backupProgressTimer = setInterval(() => {
-    refreshBackupProgressModal();
+    refreshBackupProgress();
   }, 1000);
 }
 
@@ -1917,6 +1922,13 @@ function applyBackupProjection(payload) {
   const operation = payload.activeOperation;
   state.activeOperation = operation?.destinationId === destinationId && operation.backupFormatVersion === format && operation.operationId ? operation : null;
   if (state.backupProgress && state.backupProgress.operationId !== state.activeOperation?.operationId) state.backupProgress = null;
+  if (format === 2 && state.activeOperation) {
+    state.backupTiming = { startedAt: Date.parse(operation.startedAt) };
+    ensureBackupProgressTimer();
+  } else if (format === 2 && !state.backupProgress) {
+    state.backupTiming = null;
+    stopBackupProgressTimer();
+  }
   return true;
 }
 
@@ -1952,15 +1964,18 @@ async function receiveBackupProgress(progress) {
     if (!state.activeOperation) await refreshBackupCatalog({ force: false });
     if (progress.destinationId !== state.config.destination.id || progress.operationId !== state.activeOperation?.operationId) return;
     if (["complete", "finished-with-issue"].includes(progress.phase)) {
+      state.backupProgress = progress;
+      refreshBackupProgress();
       await refreshBackupCatalog({ force: false });
       return;
     }
+    if (["complete", "finished-with-issue"].includes(state.backupProgress?.phase)) return;
   } else if (progress?.backupFormatVersion === 2 || progress?.destinationId && progress.destinationId !== state.config.destination.id) return;
   state.backupProgress = progress || null;
   if (progress && !state.backupTiming?.startedAt) state.backupTiming = { startedAt: state.activeOperation?.startedAt ? new Date(state.activeOperation.startedAt).getTime() : Date.now() };
   if (progress?.phase === "complete") stopBackupProgressTimer();
   else if (progress) ensureBackupProgressTimer();
-  refreshBackupProgressModal();
+  refreshBackupProgress();
 }
 
 const automatic = name => document.getElementById("automatic-" + name);
@@ -2257,6 +2272,7 @@ function renderStatus() {
   }
   el.protectionState.textContent = summary.title;
   el.protectionMessage.textContent = summary.message;
+  if (projected && state.activeOperation) refreshBackupProgress();
   el.lastBackup.textContent = summary.last || formatDate(state.status.lastBackupAt);
   el.lastBackupDetail.textContent = el.lastBackup.textContent;
   el.cloudSummary.textContent = state.status.cloud?.summary || "Cloud check has not been run yet.";
@@ -3030,7 +3046,7 @@ async function invokeAction(path, options = {}) {
     ensureBackupProgressTimer();
     showResultModal({
       title: "Backup In Progress",
-      message: "Copying files to the selected backup drive. This may take a while for large folders.",
+      message: isIncremental() ? "Preparing your backup…" : "Copying files to the selected backup drive. This may take a while for large folders.",
       hideClose: true,
       progress: getBackupProgressView()
     });

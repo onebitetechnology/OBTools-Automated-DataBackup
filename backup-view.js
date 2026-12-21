@@ -9,9 +9,41 @@
 
   function projectBackupProgress({ operation, progress, now = Date.now() } = {}) {
     const started = new Date(operation?.startedAt).getTime();
-    const elapsedSeconds = Number.isFinite(started) ? Math.max(0, Math.floor((new Date(now).getTime() - started) / 1000)) : 0;
-    const labels = { starting: "Checking the backup drive", scanning: "Checking your files", staging: "Copying and checking changes", applying: "Saving the update", complete: "Confirming the saved update", "finished-with-issue": "Backup needs attention" };
-    return { label: labels[progress?.phase || operation?.phase] || "Working on your backup", elapsedSeconds, indeterminate: true, percent: null, etaSeconds: null };
+    const current = new Date(now).getTime();
+    const elapsedSeconds = Number.isFinite(started) && Number.isFinite(current) ? Math.max(0, Math.floor((current - started) / 1000)) : 0;
+    const active = operation?.backupFormatVersion === 2 && operation.operationId && operation.destinationId;
+    const matches = active && progress?.operationId === operation.operationId &&
+      progress.destinationId === operation.destinationId && progress.backupFormatVersion === 2;
+    const terminal = matches && ["complete", "finished-with-issue"].includes(progress.phase);
+    const newerSnapshot = operation?.timing && (!progress?.timing ||
+      Date.parse(operation.timing.sampledAt) > Date.parse(progress.timing.sampledAt));
+    const sample = matches && (terminal || !newerSnapshot) ? progress : operation;
+    const phase = sample?.phase || "starting";
+    const timing = active && sample.timing;
+    const activity = timing?.activity;
+    const measured = (phase === "staging" && ["copying", "verifying"].includes(activity)) ||
+      (["scanning", "applying"].includes(phase) && phase === activity);
+    const labels = { starting: "Preparing your backup…", scanning: "Checking files…", staging: "Copying and checking changes…",
+      copying: "Copying files…", verifying: "Verifying files…", applying: "Saving changes…", complete: "Confirming your backup…",
+      "finished-with-issue": "Backup needs attention" };
+    let label = labels[measured ? activity : phase] || "Working on your backup…";
+    const checked = timing?.filesChecked;
+    if (measured && Number.isSafeInteger(checked) && checked > 0) {
+      label += ` ${checked.toLocaleString()} ${checked === 1 ? "file" : "files"} checked`;
+    }
+    const sampled = Date.parse(timing?.sampledAt);
+    const age = (current - sampled) / 1000;
+    let etaSeconds = null;
+    let etaText = ["applying", "complete"].includes(phase) ? "Finishing up…" :
+      phase === "finished-with-issue" ? "Check the backup result." : "Calculating backup time…";
+    if (measured && sampled >= started && age >= 0 && age < 30 &&
+        Number.isSafeInteger(timing.etaSeconds) && timing.etaSeconds > age) {
+      etaSeconds = timing.etaSeconds - Math.floor(age);
+      const minutes = Math.round(etaSeconds / 60);
+      etaText = etaSeconds < 60 ? "Less than a minute remaining" :
+        `About ${minutes} ${minutes === 1 ? "minute" : "minutes"} remaining`;
+    }
+    return { label, elapsedSeconds, indeterminate: true, percent: null, etaSeconds, etaText };
   }
 
   function scanSummary(attempt) {
@@ -48,13 +80,17 @@
       attempt:outcome ? `Latest attempt: ${outcome.replaceAll("-", " ")} · ${localTime(attempt.attemptedAt,health.attemptOffset) || "Time unavailable"}` : "No attempt recorded"};
   }
 
+  function driveConnected(current, v2 = true) {
+    return current?.connection === "connected" && (!v2 || current.volumeMatch === true) && !current.lastKnown && current.state !== "invalid";
+  }
+
   function projectBackupView({ config, catalog, lastAttempt, activeOperation, meta, health } = {}) {
     const backupFormatVersion = format(config);
     const destinationId = config?.destination?.id;
     const valid = catalog?.schema === "datasafe.app-catalog" && catalog.formatVersion === 1 && catalog.destinationId === destinationId && catalog.backupFormatVersion === backupFormatVersion;
     const current = valid ? catalog : null;
     const v2 = backupFormatVersion === 2;
-    const connected = current?.connection === "connected" && (!v2 || current.volumeMatch === true) && !current.lastKnown && current.state !== "invalid";
+    const connected = driveConnected(current, v2);
     const jobs = (config?.jobs || []).filter(job => job.enabled);
     const publicJobs = jobs.filter(job => (job.includePublicFolder && String(job.includePublicFolder).trim()) || job.includePublicDesktop);
     const enrollmentIssue = publicJobs.length
@@ -125,7 +161,7 @@
         ? "Keep the drive connected and select Run backup to recover the unfinished backup."
         : "Leave the backup files in place and contact One Bite Technology for help.";
     }
-    if (operation && connected) { title = "Backup in progress"; tone = "warning"; message = "Incremental backup. Elapsed time is shown; a copy ETA is not available."; }
+    if (operation && connected) { title = "Backup in progress"; tone = "warning"; message = projectBackupProgress({ operation }).label; }
     if (health && title === "Your backup is up to date") title = "Backup scan completed";
     const offline = current?.connection === "disconnected" || current?.lastKnown;
     const known = connected || offline ? own : null;
@@ -149,5 +185,5 @@
       limitations: "Verify, assisted restore and automatic retention are unavailable for incremental beta. Browse ordinary files to recover them; full point-in-time restore, migration and deletion approval are not included."
     };
   }
-  return { projectBackupView, projectBackupProgress, projectHealth };
+  return { projectBackupView, projectBackupProgress, projectHealth, driveConnected };
 });

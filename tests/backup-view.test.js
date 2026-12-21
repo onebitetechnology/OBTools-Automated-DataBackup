@@ -21,6 +21,24 @@ test('v2 phases have elapsed time but no guessed ETA', () => {
     assert.equal(result.elapsedSeconds, 1200); assert.equal(result.etaSeconds, null); assert.equal(result.indeterminate, true); assert.equal(result.percent, null);
   }
 });
+test('only fresh matching samples count down, never beyond confirmation', () => {
+  const operation = { operationId: 'run', destinationId, backupFormatVersion: 2, startedAt: '2026-10-19T00:00:00Z' };
+  const sampledAt = '2026-10-19T00:20:00Z';
+  const project = (etaSeconds, age = 0, overrides = {}) => view.projectBackupProgress({
+    operation, now: Date.parse(sampledAt) + age * 1000,
+    progress: { ...operation, phase: 'scanning', timing: { activity: 'scanning', filesChecked: 1245, sampledAt, etaSeconds }, ...overrides }
+  });
+  assert.equal(project(150).etaText, 'About 3 minutes remaining');
+  assert.equal(project(45).etaText, 'Less than a minute remaining');
+  assert.equal(project(65, 10).etaSeconds, 55);
+  assert.equal(project(null).label, 'Checking files… ' + (1245).toLocaleString() + ' files checked');
+  for (const result of [project(150, 30), project(5, 5), project(150, -1), project('150'),
+    project(150, 0, { operationId: 'old' }), project(150, 0, { destinationId: 'other' })]) {
+    assert.equal(result.etaSeconds, null);
+    assert.doesNotMatch(result.etaText, /remaining|success|complete/i);
+  }
+  assert.equal(project(150, 0, { phase: 'complete' }).etaText, 'Finishing up…');
+});
 test('only confirmed incremental scans show complete counts including empty files', () => {
   const f = fixture();
   const a = f.lastAttempt = { destinationId, backupFormatVersion: 2, outcome: 'committed', transactionId: 'tx-A', recoveryAction: 'none', copyBytes: 13,
@@ -366,13 +384,60 @@ test('renderer refuses v2 restore even with forged selectors; legacy still previ
   h.payload.status.recentSnapshots = ['2026-10-18_10-00-00']; h.payload.status.snapshotCatalog = [{ name: '2026-10-18_10-00-00', jobs: [{ id: 'job', name: 'Sample', sourcePath: 'C:\\sample' }] }];
   await h.run('load()'); await h.run('runRestore()'); await h.run('performRestore()'); assert.deepEqual(h.calls.filter(c => ['plan', 'restore'].includes(c[0])).map(c => c[0]), ['plan', 'restore']);
 });
-test('renderer ignores foreign/stale progress and raw status success; matching progress has no ETA', async () => {
+test('reopened dashboard updates on the timer without replacing another dialog or masking disconnects', async () => {
+  const f = fixture();
+  const now = Date.now();
+  f.activeOperation = { operationId: 'active', destinationId, backupFormatVersion: 2,
+    startedAt: new Date(now - 120000).toISOString(), phase: 'staging',
+    timing: { activity: 'copying', filesChecked: 21, sampledAt: new Date(now).toISOString(), etaSeconds: 160 } };
+  const h = renderer(f);
+  let tick;
+  h.context.setInterval = (fn, ms) => { if (ms === 1000) tick = fn; return 1; };
+  await settle();
+  const message = () => h.node('protection-message').textContent;
+  assert.match(message(), /Copying.*21 files checked.*Elapsed: 2m.*About 3 minutes remaining/);
+  h.run("showResultModal({title:'Settings', message:'Other dialog'})");
+  h.run("state.activeOperation.timing.sampledAt = new Date(Date.now() - 31000).toISOString()");
+  tick();
+  assert.doesNotMatch(message(), /remaining/);
+  assert.equal(h.node('result-modal-message').textContent, 'Other dialog');
+  h.run("showResultModal({title:'Backup In Progress', message:'Working'})");
+  h.subscriptions.progress({ ...f.activeOperation, timing: { ...f.activeOperation.timing, activity: 'verifying', etaSeconds: 45 } });
+  await settle();
+  assert.match(message(), /Verifying.*Less than a minute remaining/);
+  assert.equal(h.node('result-progress-eta').textContent, 'Less than a minute remaining');
+  f.catalog.connection = 'disconnected';
+  await h.run('refreshBackupCatalog()');
+  tick();
+  assert.doesNotMatch(message(), /remaining/);
+  assert.doesNotMatch(h.node('result-progress-eta').textContent, /minute/);
+});
+test('newer snapshots supersede earlier events and final markers wait for confirmation', async () => {
+  const f = fixture();
+  const now = Date.now();
+  const op = f.activeOperation = { operationId: 'active', destinationId, backupFormatVersion: 2,
+    startedAt: new Date(now - 120000).toISOString(), phase: 'scanning' };
+  const h = renderer(f);
+  await settle();
+  h.subscriptions.progress({ ...op, timing: { activity: 'scanning', filesChecked: 5, sampledAt: new Date(now - 10000).toISOString(), etaSeconds: 200 } });
+  await settle();
+  op.phase = 'staging';
+  op.timing = { activity: 'copying', filesChecked: 20, sampledAt: new Date(now).toISOString(), etaSeconds: 45 };
+  await h.run('refreshBackupCatalog()');
+  assert.match(h.node('protection-message').textContent, /Copying.*Less than a minute/);
+  h.subscriptions.progress({ ...op, phase: 'complete' });
+  await settle();
+  assert.match(h.node('protection-message').textContent, /Finishing up/);
+  assert.equal(h.node('protection-state').textContent, 'Backup in progress');
+});
+test('renderer ignores foreign/stale progress and raw status success; old workers show activity', async () => {
   const f = fixture(); f.activeOperation = { operationId: 'op-current', destinationId, backupFormatVersion: 2, startedAt: '2026-10-19T00:00:00Z' };
   const h = renderer(f); await settle();
   h.subscriptions.progress({ operationId: 'op-old', destinationId, backupFormatVersion: 2, phase: 'complete', percent: 100 }); await settle(); assert.equal(h.run('state.backupProgress'), null);
   h.subscriptions.progress({ operationId: 'op-current', destinationId: 'other', backupFormatVersion: 2, phase: 'scanning', percent: 90 }); await settle(); assert.equal(h.run('state.backupProgress'), null);
   h.subscriptions.progress({ operationId: 'op-current', destinationId, backupFormatVersion: 2, phase: 'scanning', percent: 90 }); await settle();
-  assert.equal(h.run('getBackupProgressView().indeterminate'), true); assert.match(h.run('getBackupProgressView().timing.etaText'), /not available/i);
+  assert.equal(h.run('getBackupProgressView().indeterminate'), true); assert.match(h.run('getBackupProgressView().timing.etaText'), /calculating/i);
+  assert.match(h.node('protection-message').textContent, /Checking files/);
   h.subscriptions.status({ status: { lastBackupResult: 'success', lastBackupAt: '2099-01-01', recentSnapshots: ['forged'] }, catalog: { ...f.catalog, destinationId: 'other' } }); await settle();
   assert.notEqual(h.node('last-backup').textContent, '2099-01-01'); assert.equal(h.node('snapshot-count').textContent, '1');
 });
