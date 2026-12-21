@@ -62,14 +62,14 @@ function timedFixture() {
         time += seconds * 1000;
         const phase = ['copying', 'verifying'].includes(activity) ? 'staging' : activity;
         const filesChecked = activity === 'scanning' ? done : 100;
-        const work = { activity, filesChecked, bytesScanned: filesChecked * 10 };
+        const work = { activity, filesChecked, bytesScanned: filesChecked * (f.fileSize ?? 10) };
         if (phase === 'staging') Object.assign(work, { bytesDone: done, bytesTotal: total, filesDone: 0, filesTotal: total ? 1 : 0 });
         args.onProgress({ operationId: args.operationId, destinationId: args.config.destination.id,
           backupFormatVersion: 2, phase, percent: 99, work, ...extra });
         await new Promise(resolve => setImmediate(resolve));
         return f.events.at(-1)?.timing;
       },
-      finish(outcome = 'committed') { time += 5000; release(outcome); return running; }
+      finish(outcome = 'committed', seconds = 5) { time += seconds * 1000; release(outcome); return running; }
     };
   };
   return f;
@@ -90,6 +90,44 @@ test('cold ETA uses measured speed, includes verification, adapts and drops stal
   assert.equal((await run.send(-1, 'copying', 140)).etaSeconds, null);
   await run.finish('failed');
   assert.equal(f.status.appBackups[beta.id].timingHistory?.length || 0, 0);
+});
+
+test('a tiny change still budgets full-tree reads on a cold run and after the tree grows', async () => {
+  for (const warm of [false, true]) {
+    const f = timedFixture();
+    if (warm) {
+      const small = await f.start();
+      await small.send(0, 'scanning');
+      await small.send(1, 'copying');
+      await small.send(1, 'verifying');
+      await small.send(1, 'applying');
+      await small.finish();
+    }
+    f.fileSize = 100_000_000;
+    const large = await f.start();
+    await large.send(0, 'scanning');
+    for (const checked of [20, 40, 60, 80]) await large.send(20, 'scanning', checked);
+    await large.send(20, 'copying');
+    assert.ok((await large.send(1, 'copying', 500)).etaSeconds >= 200);
+    assert.ok((await large.send(1, 'verifying')).etaSeconds >= 200);
+    assert.ok((await large.send(1, 'applying')).etaSeconds >= 200);
+    await large.finish('committed', 210);
+    f.fileSize *= 2;
+    const larger = await f.start();
+    await larger.send(0, 'scanning');
+    assert.ok((await larger.send(10, 'copying', 0, 0)).etaSeconds >= 400);
+    await larger.finish('failed');
+  }
+});
+
+test('hours of silence after a tiny scan cannot train future estimates', async () => {
+  const f = timedFixture(), run = await f.start();
+  await run.send(0, 'scanning');
+  await run.send(2, 'copying');
+  await run.send(1, 'verifying');
+  await run.send(1, 'applying');
+  assert.ok((await run.finish('committed', 7200)).lastClean);
+  assert.equal(f.status.appBackups[beta.id].timingHistory.length, 0);
 });
 
 test('a stalled copy cannot supply a verification rate or train the next run', async () => {

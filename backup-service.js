@@ -9,7 +9,7 @@ function sourceFingerprint(config) {
 const activities = ['scanning', 'copying', 'verifying', 'applying'];
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const maxDuration = 7 * 86400000;
-const metrics = ['filesChecked', 'copyFiles', 'copyBytes', 'verifyFiles', 'verifyBytes'];
+const metrics = ['filesChecked', 'bytesScanned', 'copyFiles', 'copyBytes', 'verifyFiles', 'verifyBytes'];
 
 function validRun(run) {
   return run && typeof run.key === 'string' && /^[a-f0-9]{64}$/.test(run.key) &&
@@ -26,24 +26,40 @@ function median(values) {
 
 // Durations and rates use milliseconds throughout. Only an independently
 // confirmed clean result can promote this operation's observations to history.
-function measureBackup(config, saved, started) {
+function measureBackup(config, saved, started, hasPreviousTree) {
   const key = createHash('sha256').update(JSON.stringify([config.destination.id,
     config.destination.volumeUniqueId, getBackupFormat(config), sourceFingerprint(config)])).digest('hex');
   const history = saved.filter(run => run.key === key);
   const typical = field => median(history.map(run => run[field]));
   const run = { key };
   let previous, phaseStart, last = started, rate = 0, copyRate = 0, reliable = true;
+  let scanProxy = 0;
+
+  // Apply hashes the current tree twice and, when present, its predecessor.
+  // Changed bytes alone cannot predict that cost. Prefer destination timings
+  // with a similar tree shape; otherwise use the measured source hash pass.
+  function applyDuration() {
+    if (!count(run.bytesScanned)) return 0;
+    const comparable = history.filter(h => ['bytesScanned', 'filesChecked'].every(field =>
+      h[field] >= run[field] / 4 && h[field] <= run[field] * 4));
+    return median(comparable.map(h => h.applying * Math.max(
+      h.bytesScanned ? run.bytesScanned / h.bytesScanned : 0,
+      h.filesChecked ? run.filesChecked / h.filesChecked : 0
+    ))) || scanProxy;
+  }
 
   function estimate(work, elapsed, unit) {
     const { activity, filesChecked } = work;
-    const overhead = typical('applying');
-    if (activity === 'applying') return overhead - elapsed;
     if (activity === 'scanning') {
+      if (work.bytesScanned > typical('bytesScanned')) return null;
       const left = typical('filesChecked') - filesChecked;
       const scan = rate ? left / rate : typical('scanning') - elapsed;
       if (scan <= 0) return null;
-      return scan + typical('copying') + typical('verifying') + overhead;
+      return scan + typical('copying') + typical('verifying') + typical('applying');
     }
+    const overhead = applyDuration();
+    if (!overhead) return null;
+    if (activity === 'applying') return overhead - elapsed;
 
     // Rechecking staged files reads the same logical work. On a cold run
     // use copy throughput as a proxy until verification has its own rate.
@@ -91,6 +107,9 @@ function measureBackup(config, saved, started) {
     if (gap < 0 || stale) reliable = false;
     if (changed) {
       if (previous) run[previous.activity] = now - phaseStart;
+      if (previous?.activity === 'scanning' && reliable) {
+        scanProxy = run.scanning * (hasPreviousTree ? 3 : 2);
+      }
       if (previous?.activity === 'copying' && previous.bytesTotal && reliable && now > phaseStart) {
         copyRate = previous.bytesTotal / (now - phaseStart);
       }
@@ -108,6 +127,7 @@ function measureBackup(config, saved, started) {
       rate = rate ? (rate + current) / 2 : current;
     }
     run.filesChecked = filesChecked;
+    run.bytesScanned = bytesScanned;
     previous = work;
     last = now;
     const ms = gap < 0 || (!changed && !rate) ? null : estimate(work, now - phaseStart, unit);
@@ -118,6 +138,9 @@ function measureBackup(config, saved, started) {
   function finish(now) {
     if (!reliable || previous?.activity !== 'applying' || now < last) return;
     run.applying = now - phaseStart;
+    // No ticks during final tree checks: allow sustained hashing but don't
+    // teach the estimator a sleep-sized outlier after a short scan.
+    if (run.applying > Math.max(300000, 10 * scanProxy, 10 * applyDuration())) return;
     if (validRun(run)) return [...history, run].slice(-5);
   }
   return { observe, finish };
@@ -388,7 +411,8 @@ function createBackupService(ports) {
         await assertVolume(config);
         if (!same(await ports.readConfig(), config)) throw new Error('Configuration changed before backup started.');
         const operation = activeOperation;
-        const timer = measureBackup(config, records.get(destinationId)?.timingHistory || [], Date.parse(operation.startedAt));
+        const timer = measureBackup(config, records.get(destinationId)?.timingHistory || [],
+          Date.parse(operation.startedAt), Boolean(previousRepository?.currentManifestId));
         let received = 0, measured = false;
         async function onProgress(progress) {
           if (!accepting || progress?.operationId !== operationId || progress.destinationId !== destinationId ||
