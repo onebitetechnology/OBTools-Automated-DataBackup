@@ -6,6 +6,123 @@ function sourceFingerprint(config) {
   return createHash('sha256').update(JSON.stringify(config.jobs.filter(job => job.enabled))).digest('hex');
 }
 
+const activities = ['scanning', 'copying', 'verifying', 'applying'];
+const count = value => Number.isSafeInteger(value) && value >= 0;
+const maxDuration = 7 * 86400000;
+const metrics = ['filesChecked', 'copyFiles', 'copyBytes', 'verifyFiles', 'verifyBytes'];
+
+function validRun(run) {
+  return run && typeof run.key === 'string' && /^[a-f0-9]{64}$/.test(run.key) &&
+    Object.keys(run).length === 1 + activities.length + metrics.length &&
+    activities.every(k => count(run[k]) && run[k] <= maxDuration) &&
+    metrics.every(k => count(run[k]));
+}
+
+function median(values) {
+  values.sort((a, b) => a - b);
+  const mid = Math.floor(values.length / 2);
+  return values.length ? (values[mid] + values[(values.length - 1) - mid]) / 2 : 0;
+}
+
+// Durations and rates use milliseconds throughout. Only an independently
+// confirmed clean result can promote this operation's observations to history.
+function measureBackup(config, saved, started) {
+  const key = createHash('sha256').update(JSON.stringify([config.destination.id,
+    config.destination.volumeUniqueId, getBackupFormat(config), sourceFingerprint(config)])).digest('hex');
+  const history = saved.filter(run => run.key === key);
+  const typical = field => median(history.map(run => run[field]));
+  const run = { key };
+  let previous, phaseStart, last = started, rate = 0, copyRate = 0, reliable = true;
+
+  function estimate(work, elapsed, unit) {
+    const { activity, filesChecked } = work;
+    const overhead = typical('applying');
+    if (activity === 'applying') return overhead - elapsed;
+    if (activity === 'scanning') {
+      const left = typical('filesChecked') - filesChecked;
+      const scan = rate ? left / rate : typical('scanning') - elapsed;
+      if (scan <= 0) return null;
+      return scan + typical('copying') + typical('verifying') + overhead;
+    }
+
+    // Rechecking staged files reads the same logical work. On a cold run
+    // use copy throughput as a proxy until verification has its own rate.
+    const total = work[unit + 'Total'], left = total - work[unit + 'Done'];
+    const copy = activity === 'copying';
+    // Do not extrapolate the fixed costs of tiny changes to a large transfer.
+    function historicalDuration(stage) {
+      const field = (stage === 'copying' ? 'copy' : 'verify') + (unit === 'bytes' ? 'Bytes' : 'Files');
+      return median(history.filter(h => h[field] >= total / 4 && h[field] <= total * 4)
+        .map(h => total ? h[stage] * total / h[field] : h[stage]));
+    }
+    const duration = historicalDuration(activity);
+    const speed = rate || (duration && total / duration) || (!copy && unit === 'bytes' && copyRate);
+    if (left && !speed) return null;
+    const remaining = left ? left / speed : 0;
+    if (!copy) return remaining + overhead;
+    const verification = historicalDuration('verifying') || (speed ? total / speed : 0);
+    return remaining + verification + overhead;
+  }
+
+  function observe(phase, work, now) {
+    const { activity, filesChecked, bytesScanned } = work;
+    const index = activities.indexOf(activity);
+    const staging = index === 1 || index === 2;
+    const changed = previous?.activity !== activity;
+    if (index < 0 || phase !== (staging ? 'staging' : activity) ||
+        index < activities.indexOf(previous?.activity) || !count(filesChecked) ||
+        filesChecked < previous?.filesChecked || (bytesScanned !== undefined &&
+          (!count(bytesScanned) || bytesScanned < previous?.bytesScanned))) return;
+    if (staging && ['files', 'bytes'].some(unit => {
+      const done = unit + 'Done', total = unit + 'Total';
+      return !count(work[done]) || !count(work[total]) || work[done] > work[total] ||
+        (!changed && (work[done] < previous[done] || work[total] !== previous[total]));
+    })) return;
+
+    if (!Number.isFinite(now)) {
+      rate = 0;
+      reliable = false;
+      return { activity, filesChecked, sampledAt: new Date(last).toISOString(), etaSeconds: null };
+    }
+    const gap = now - last;
+    const unit = work.bytesTotal ? 'bytes' : 'files';
+    const counter = staging ? unit + 'Done' : 'filesChecked';
+    const stale = previous && gap >= 30000;
+    if (gap < 0 || stale) reliable = false;
+    if (changed) {
+      if (previous) run[previous.activity] = now - phaseStart;
+      if (previous?.activity === 'copying' && previous.bytesTotal && reliable && now > phaseStart) {
+        copyRate = previous.bytesTotal / (now - phaseStart);
+      }
+      if (staging) {
+        const prefix = activity === 'copying' ? 'copy' : 'verify';
+        run[prefix + 'Files'] = work.filesTotal;
+        run[prefix + 'Bytes'] = work.bytesTotal;
+      }
+      phaseStart = now;
+      rate = 0;
+    } else if (gap <= 0 || stale || work[counter] === previous[counter]) {
+      rate = 0;
+    } else {
+      const current = (work[counter] - previous[counter]) / gap;
+      rate = rate ? (rate + current) / 2 : current;
+    }
+    run.filesChecked = filesChecked;
+    previous = work;
+    last = now;
+    const ms = gap < 0 || (!changed && !rate) ? null : estimate(work, now - phaseStart, unit);
+    return { activity, filesChecked, sampledAt: new Date(now).toISOString(),
+      etaSeconds: ms > 0 && ms <= maxDuration ? Math.ceil(ms / 1000) : null };
+  }
+
+  function finish(now) {
+    if (!reliable || previous?.activity !== 'applying' || now < last) return;
+    run.applying = now - phaseStart;
+    if (validRun(run)) return [...history, run].slice(-5);
+  }
+  return { observe, finish };
+}
+
 function verifiedScan(result, before, fresh, own, config, operation, now) {
   const verified = Date.parse(result.verifiedAt);
   const started = Date.parse(operation.startedAt);
@@ -78,7 +195,9 @@ function createBackupService(ports) {
     const id = config.destination.id;
     if (!records.has(id)) {
       const saved = (await ports.readStatus()).appBackups?.[id];
-      records.set(id, { lastAttempt: clone(saved?.lastAttempt || null), lastCommitted: clone(saved?.lastCommitted || null), lastClean: clone(saved?.lastClean || null) });
+      const history = saved?.timingHistory;
+      records.set(id, { lastAttempt: clone(saved?.lastAttempt || null), lastCommitted: clone(saved?.lastCommitted || null),
+        lastClean: clone(saved?.lastClean || null), timingHistory: Array.isArray(history) ? history.slice(-5).filter(validRun) : [] });
     }
     return records.get(id);
   }
@@ -113,7 +232,9 @@ function createBackupService(ports) {
     if (!record.lastCommitted && connected(catalog) && own?.currentTransactionId && own.currentManifestId) {
       record.lastCommitted = { destinationId: config.destination.id, transactionId: own.currentTransactionId, committedAt: own.committedAt ?? null };
     }
-    return clone({ catalog: strictFresh ? fresh : catalog, ...record, activeOperation: activeOperation?.destinationId === config.destination.id ? activeOperation : null });
+    const { lastAttempt, lastCommitted, lastClean } = record;
+    return clone({ catalog: strictFresh ? fresh : catalog, lastAttempt, lastCommitted, lastClean,
+      activeOperation: activeOperation?.destinationId === config.destination.id && getBackupFormat(config) === 2 ? activeOperation : null });
   }
   function compatibleSources(config) {
     const jobs = (config.jobs || []).filter(job => job.enabled);
@@ -224,8 +345,9 @@ function createBackupService(ports) {
       return getState({ refresh: true });
     });
   }
-  async function persistAttempt(config, result, committed, clean) {
+  async function persistAttempt(config, result, committed, clean, history) {
     const record = clone(await recordFor(config));
+    if (clean && history) record.timingHistory = history;
     if (committed) record.lastCommitted = committed;
     if (clean) record.lastClean = clean;
     record.lastAttempt = { ...clone(result), attemptedAt: activeOperation.startedAt };
@@ -248,6 +370,7 @@ function createBackupService(ports) {
       activeOperation = { operationId, destinationId, backupFormatVersion: 2, startedAt: ports.now().toISOString(), phase: 'starting' };
       let result = { schema: 'datasafe.app-backup-result', formatVersion: 1, operationId, destinationId, backupFormatVersion: 2, outcome: 'blocked', transactionId: null, committedAt: null, recoveryAction: 'none', scanCounts: null, copyBytes: null, historyCounts: null, warnings: [], message: '' };
       let workerStarted = false, previousRepository = null, committed = null, clean = null;
+      let history, accepting = false;
       try {
         compatibleSources(config);
         const before = await getState({ refresh: true, strictFresh: Boolean(scheduled) });
@@ -264,19 +387,37 @@ function createBackupService(ports) {
         }
         await assertVolume(config);
         if (!same(await ports.readConfig(), config)) throw new Error('Configuration changed before backup started.');
-        workerStarted = true;
+        const operation = activeOperation;
+        const timer = measureBackup(config, records.get(destinationId)?.timingHistory || [], Date.parse(operation.startedAt));
+        let received = 0, measured = false;
+        async function onProgress(progress) {
+          if (!accepting || progress?.operationId !== operationId || progress.destinationId !== destinationId ||
+              progress.backupFormatVersion !== 2 || ['complete', 'finished-with-issue'].includes(progress.phase)) return;
+          try {
+            const { work, timing: ignored, ...event } = clone(progress);
+            if (work) {
+              event.timing = timer.observe(event.phase, work, ports.now().getTime());
+              if (!event.timing) return;
+              measured = true;
+            } else if (measured) return;
+            // Measure on arrival; an older asynchronous selection check
+            // cannot roll back a newer publication or outlive this worker.
+            const sequence = ++received;
+            const current = await ports.readConfig();
+            if (!accepting || operation !== activeOperation || sequence !== received ||
+                key(current) !== key(config) || !same(current.jobs, config.jobs)) return;
+            operation.phase = event.phase;
+            operation.timing = event.timing;
+            ports.publish(event);
+          } catch { /* Optional telemetry never controls backup completion. */ }
+        }
+        workerStarted = accepting = true;
         const response = await ports.runWorker({ config: clone(config), operationId, manualBetaRun: !scheduled,
           scheduledAppRun: Boolean(scheduled), scheduledIntentHash: scheduled?.enrollment.scheduledIntentHash,
-          allowNewDestination: Boolean(allowNewDestination), onProgress: progress => {
-          if (progress?.operationId !== operationId || progress.destinationId !== destinationId || progress.backupFormatVersion !== 2 || progress.phase === 'complete') return;
-          // Progress itself is not commit evidence; even phase-local 100% is
-          // only a stage update. Check current selection before publication.
-          Promise.resolve(ports.readConfig()).then(current => {
-            if (key(current) === key(config) && activeOperation?.operationId === operationId) {
-              activeOperation.phase = progress.phase; ports.publish(clone(progress));
-            }
-          }).catch(() => {});
-        } });
+          allowNewDestination: Boolean(allowNewDestination), onProgress });
+        accepting = false;
+        try { history = timer.finish(ports.now().getTime()); }
+        catch { /* Failure to record timing is not a worker failure. */ }
         if (!await selected(config)) return getState({ refresh: true });
         const data = response?.data;
         if (!data || data.schema !== result.schema || data.formatVersion !== 1 || data.operationId !== operationId || data.destinationId !== destinationId || data.backupFormatVersion !== 2 || !['committed', 'committed-with-warning', 'blocked', 'failed', 'busy'].includes(data.outcome)) {
@@ -307,6 +448,7 @@ function createBackupService(ports) {
           }
         }
       } catch (error) {
+        accepting = false;
         result = { ...result, outcome: workerStarted ? 'failed' : 'blocked', message: error.message,
           failureCode: scheduled && workerStarted ? 'interrupted' : 'blocked' };
       }
@@ -322,7 +464,7 @@ function createBackupService(ports) {
               result.outcome === 'failed' && ['source','access','low-space','interrupted','transient'].includes(result.failureCode)
                 ? result.failureCode : result.outcome;
           }
-          await persistAttempt(config, result, committed, clean);
+          await persistAttempt(config, result, committed, clean, history);
           if (await selected(config)) ports.publish({ operationId, destinationId, backupFormatVersion: 2, phase: result.outcome === 'committed' ? 'complete' : 'finished-with-issue', outcome: result.outcome, detail: result.message });
         }
       } finally { activeOperation = null; }

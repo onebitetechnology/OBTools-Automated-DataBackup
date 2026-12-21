@@ -72,7 +72,9 @@ function publishUpdateStatus() {
 }
 
 function publishBackupProgress(progress) {
-  writeRuntimeLog(`Backup progress: phase=${progress?.phase || "unknown"} percent=${progress?.percent ?? "?"} job=${progress?.jobName || ""} detail=${progress?.detail || ""}`);
+  if (!progress?.timing) {
+    writeRuntimeLog(`Backup progress: phase=${progress?.phase || "unknown"} percent=${progress?.percent ?? "?"} job=${progress?.jobName || ""} detail=${progress?.detail || ""}`);
+  }
   for (const window of BrowserWindow.getAllWindows()) {
     if (!window.isDestroyed()) {
       window.webContents.send("backup:progress", progress);
@@ -1616,7 +1618,7 @@ function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
           try {
             const progress = JSON.parse(rawPayload);
             (options.onProgress || publishBackupProgress)(progress);
-            writeLauncherLog(`Backup progress from ${scriptForLog}: ${rawPayload}`);
+            if (!progress.work) writeLauncherLog(`Backup progress from ${scriptForLog}: ${rawPayload}`);
           } catch (error) {
             writeLauncherLog(`Failed to parse backup progress from ${scriptForLog}: ${error.message}`);
           }

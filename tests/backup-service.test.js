@@ -32,6 +32,159 @@ function fixture(v2 = false) {
 }
 const enroll = service => service.enrollIncrementalTest({ destinationId: legacy.id, confirmedManualTesting: true, confirmedLimitations: true });
 
+function timedFixture() {
+  const f = fixture(true), worker = f.ports.runWorker;
+  let time = Date.parse(timestamp), sequence = 0;
+  f.ports.now = () => new Date(time);
+  f.ports.catalogReader.refresh = async config => {
+    const catalog = f.makeCatalog(config);
+    Object.assign(catalog.repositories[0], { folderName: 'repo', currentManifestId: 'hash' + sequence,
+      currentTransactionId: 'tx' + sequence, committedAt: null });
+    return catalog;
+  };
+  f.start = async () => {
+    const service = f.service();
+    let ready, release;
+    const started = new Promise(resolve => { ready = resolve; });
+    f.ports.runWorker = async args => {
+      ready(args);
+      const outcome = await new Promise(resolve => { release = resolve; });
+      const response = await worker(args);
+      Object.assign(response.data, { outcome, transactionId: 'tx' + ++sequence, freshScan: true,
+        committedAt: null, verifiedAt: f.ports.now().toISOString(), scanCounts: { sourceErrors: 0 } });
+      return response;
+    };
+    const running = service.runBackup();
+    const args = await started;
+    return {
+      service,
+      async send(seconds, activity, done = 0, total = 1000, extra = {}) {
+        time += seconds * 1000;
+        const phase = ['copying', 'verifying'].includes(activity) ? 'staging' : activity;
+        const filesChecked = activity === 'scanning' ? done : 100;
+        const work = { activity, filesChecked, bytesScanned: filesChecked * 10 };
+        if (phase === 'staging') Object.assign(work, { bytesDone: done, bytesTotal: total, filesDone: 0, filesTotal: total ? 1 : 0 });
+        args.onProgress({ operationId: args.operationId, destinationId: args.config.destination.id,
+          backupFormatVersion: 2, phase, percent: 99, work, ...extra });
+        await new Promise(resolve => setImmediate(resolve));
+        return f.events.at(-1)?.timing;
+      },
+      finish(outcome = 'committed') { time += 5000; release(outcome); return running; }
+    };
+  };
+  return f;
+}
+
+test('cold ETA uses measured speed, includes verification, adapts and drops stalled predictions', async () => {
+  const f = timedFixture(), run = await f.start();
+  assert.deepEqual(await run.send(0, 'scanning'), { activity: 'scanning', filesChecked: 0, sampledAt: timestamp, etaSeconds: null });
+  assert.equal((await run.send(2, 'copying')).etaSeconds, null);
+  const fast = await run.send(1, 'copying', 100);
+  assert.ok(Number.isSafeInteger(fast.etaSeconds) && fast.etaSeconds > 9);
+  const slow = await run.send(4, 'copying', 110);
+  assert.ok(slow.etaSeconds > fast.etaSeconds);
+  assert.deepEqual((await run.service.getState()).activeOperation.timing, slow);
+  assert.equal((await run.send(40, 'copying', 120)).etaSeconds, null);
+  assert.equal((await run.send(2, 'copying', 120)).etaSeconds, null);
+  assert.equal((await run.send(1, 'copying', 130)).etaSeconds > 0, true);
+  assert.equal((await run.send(-1, 'copying', 140)).etaSeconds, null);
+  await run.finish('failed');
+  assert.equal(f.status.appBackups[beta.id].timingHistory?.length || 0, 0);
+});
+
+test('a stalled copy cannot supply a verification rate or train the next run', async () => {
+  const f = timedFixture(), run = await f.start();
+  await run.send(0, 'scanning');
+  await run.send(2, 'copying');
+  await run.send(40, 'copying', 100);
+  assert.equal((await run.send(1, 'verifying')).etaSeconds, null);
+  await run.send(1, 'applying');
+  assert.ok((await run.finish()).lastClean);
+  assert.equal(f.status.appBackups[beta.id].timingHistory.length, 0);
+});
+
+test('long preflight still learns; tiny past changes cannot predict a much larger copy', async () => {
+  const f = timedFixture(), first = await f.start();
+  await first.send(45, 'scanning');
+  await first.send(2, 'copying', 0, 1);
+  await first.send(1, 'verifying', 0, 1);
+  await first.send(1, 'applying');
+  await first.finish();
+  const next = await f.start();
+  assert.equal((await next.send(0, 'scanning')).etaSeconds, 9);
+  assert.equal((await next.send(2, 'copying', 0, 100000)).etaSeconds, null);
+  assert.ok((await next.send(1, 'copying', 1000, 100000)).etaSeconds > 190);
+  await next.finish('failed');
+});
+
+test('only comparable clean timings survive restart, including fast transitions and zero-change overhead', async () => {
+  const f = timedFixture();
+  for (const seconds of [2, 2, 2, 2, 2, 12]) {
+    const run = await f.start();
+    await run.send(0, 'scanning');
+    await run.send(seconds, 'copying');
+    await run.send(1, 'verifying');
+    await run.send(3, 'applying');
+    const state = await run.finish();
+    assert.ok(state.lastClean);
+    assert.equal('timingHistory' in state, false);
+  }
+  const history = f.status.appBackups[beta.id].timingHistory;
+  assert.equal(history.length, 5);
+  assert.doesNotMatch(JSON.stringify(history), /fixture-source/);
+  const repeat = await f.start();
+  assert.equal((await repeat.send(0, 'scanning')).etaSeconds, 11);
+  assert.equal((await repeat.send(2, 'copying', 0, 0)).etaSeconds >= 5, true);
+  assert.equal((await repeat.send(1, 'verifying', 0, 0)).etaSeconds >= 5, true);
+  await repeat.send(1, 'applying');
+  await repeat.finish('failed');
+  assert.deepEqual(f.status.appBackups[beta.id].timingHistory, history);
+  for (const change of ['source', 'destination']) {
+    f.config.jobs[0].path = change === 'source' ? 'C:\\other' : 'C:\\fixture-source';
+    if (change === 'destination') f.config.destination.id = '55555555-5555-4555-8555-555555555555';
+    const other = await f.start();
+    assert.equal((await other.send(0, 'scanning')).etaSeconds, null);
+    await other.finish('failed');
+  }
+});
+
+test('regressions, malformed counters, late config reads and worker terminals cannot replace current progress', async () => {
+  const f = timedFixture(), run = await f.start(), read = f.ports.readConfig;
+  await run.send(0, 'scanning');
+  await run.send(1, 'copying');
+  let resolve;
+  f.ports.readConfig = () => new Promise(r => { resolve = r; });
+  await run.send(1, 'copying', 50);
+  f.ports.readConfig = read;
+  await run.send(1, 'copying', 100);
+  const count = f.events.length;
+  resolve(await read());
+  await run.send(1, 'scanning');
+  await run.send(1, 'scanning', 0, 0, { work: undefined });
+  for (const done of [-1, 50, NaN, 1001, '101']) await run.send(1, 'copying', done);
+  for (const extra of [{ destinationId: legacy.id }, { operationId: 'x' }, { backupFormatVersion: 1 },
+    { phase: 'complete' }, { phase: 'finished-with-issue' }]) await run.send(1, 'copying', 150, 1000, extra);
+  assert.equal(f.events.length, count);
+  await run.finish();
+  await run.send(1, 'verifying');
+  assert.equal(f.events.length, count + 1);
+  assert.equal(f.events.at(-1).phase, 'complete');
+});
+
+test('invalid sample clock clears a running estimate without affecting clean result', async () => {
+  const f = timedFixture(), run = await f.start(), now = f.ports.now;
+  await run.send(0, 'scanning');
+  await run.send(2, 'copying');
+  assert.ok((await run.send(1, 'copying', 100)).etaSeconds > 0);
+  f.ports.now = () => new Date(NaN);
+  assert.equal((await run.send(1, 'copying', 150)).etaSeconds, null);
+  f.ports.now = now;
+  await run.send(1, 'verifying');
+  await run.send(1, 'applying');
+  assert.ok((await run.finish()).lastClean);
+  assert.equal(f.status.appBackups[beta.id].timingHistory.length, 0);
+});
+
 test('only a verified fresh transaction advances clean evidence across restarts', async () => {
   const f = fixture(true), worker = f.ports.runWorker;
   let sequence = 0, variant = 'clean';
