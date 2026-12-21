@@ -222,7 +222,8 @@ function Write-ProgressMarker(
   [string]$JobName,
   [int]$Step,
   [int]$TotalSteps,
-  [string]$Detail
+  [string]$Detail,
+  [hashtable]$Work = $null
 ) {
   $percent = if ($TotalSteps -le 0) { 0 } else { [Math]::Min([Math]::Round(($Step / $TotalSteps) * 100), 100) }
   if ($Phase -ne "complete" -and $percent -ge 100) {
@@ -240,6 +241,16 @@ function Write-ProgressMarker(
     $payload.operationId = $AppOperationId
     $payload.destinationId = $script:appDestinationId
     $payload.backupFormatVersion = $script:effectiveFormat
+  }
+  if ($Work) {
+    foreach ($key in @($Work.Keys)) {
+      if ($key -ne 'activity' -and ($Work[$key] -lt 0 -or $Work[$key] -gt 9007199254740991L)) { $Work.Remove($key) }
+    }
+    $payload.work = $Work
+    # Scan and staging return objects through the pipeline. Write directly
+    # so a captured return value never swallows or contains a marker.
+    [Console]::WriteLine('__OB_PROGRESS__:' + ($payload | ConvertTo-Json -Compress))
+    return
   }
   $payload = $payload | ConvertTo-Json -Compress
 
@@ -631,9 +642,27 @@ function Invoke-IncrementalBackup($Config, $Status) {
   }
   $pointer = Read-DataSafeCurrentPointer $repo
   $previous = if ($null -ne $pointer) { Read-DataSafeManifest (Join-Path $repo.MetadataRoot $pointer.manifestPath) } else { $null }
-  Write-ProgressMarker -Phase 'scanning' -JobName '' -Step 1 -TotalSteps 4 -Detail 'Scanning selected sources for the incremental development format.'
+  $workClock = [Diagnostics.Stopwatch]::StartNew()
+  $workGate = @{}
+  $scanTotals = @{filesChecked=0; bytesScanned=0L}
+  $reportWork = {
+    param($sample)
+    if ($sample.activity -eq 'scanning') {
+      $scanTotals.filesChecked = $sample.filesChecked
+      $scanTotals.bytesScanned = $sample.bytesScanned
+    }
+    if (-not (Test-DataSafeWorkDue $workGate $sample.activity $workClock.ElapsedMilliseconds)) { return }
+    if ($sample.activity -eq 'scanning') {
+      Write-ProgressMarker scanning '' 1 4 'Scanning selected sources for the incremental development format.' $sample
+    } elseif ($sample.activity -eq 'applying') {
+      Write-ProgressMarker applying '' 3 4 'Applying the verified journaled transaction.' ($sample + $scanTotals)
+    } else {
+      Write-ProgressMarker staging '' 2 4 'Copying and verifying changed files before any latest-tree mutation.' ($sample + $scanTotals)
+    }
+  }
+  Send-DataSafeWork (@{activity='scanning'} + $scanTotals) $reportWork
   $beforeScan = @(Get-DataSafeSourceEvidence $resolvedJobs)
-  $current = New-DataSafeSourceManifest $resolvedJobs $previous -ApplyWorkerExclusions
+  $current = New-DataSafeSourceManifest $resolvedJobs $previous -ApplyWorkerExclusions -OnProgress $reportWork
   $afterScan = @(Get-DataSafeSourceEvidence $resolvedJobs)
   if ((ConvertTo-Json -InputObject $beforeScan -Compress) -cne (ConvertTo-Json -InputObject $afterScan -Compress)) {
     $Status.scanCounts.sourceErrors = 1
@@ -669,10 +698,9 @@ function Invoke-IncrementalBackup($Config, $Status) {
   }
   $transaction = New-DataSafeTransaction $repo $plan
   $script:incrementalOwner = Get-DataSafeTransactionOwner $transaction
-  Write-ProgressMarker -Phase 'staging' -JobName '' -Step 2 -TotalSteps 4 -Detail 'Copying and verifying changed files before any latest-tree mutation.'
-  $null = Stage-DataSafeTransaction $transaction
+  $null = Stage-DataSafeTransaction $transaction -OnProgress $reportWork
   $Status.copyBytes = $plan.StageBytes
-  Write-ProgressMarker -Phase 'applying' -JobName '' -Step 3 -TotalSteps 4 -Detail 'Applying the verified journaled transaction.'
+  Send-DataSafeWork @{activity='applying'} $reportWork
   try { $result = Invoke-DataSafeTransaction $transaction }
   catch {
     # A terminal journal write can fail AFTER pointer publication. Only the

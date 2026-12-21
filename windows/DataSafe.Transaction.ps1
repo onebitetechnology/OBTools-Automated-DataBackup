@@ -666,7 +666,7 @@ function Assert-DataSafeTransactionSource($Operation, [scriptblock]$HashProvider
   }
 }
 
-function Copy-DataSafeTransactionFile($Operation) {
+function Copy-DataSafeTransactionFile($Operation, $CopyWork = $null, [scriptblock]$OnProgress = $null) {
   Assert-DataSafeNoReparsePath $Operation.sourcePath
   Assert-DataSafeNoReparsePath $Operation.stagedPath
   Ensure-DataSafeDirectory ([IO.Path]::GetDirectoryName($Operation.stagedPath))
@@ -675,7 +675,18 @@ function Copy-DataSafeTransactionFile($Operation) {
     # CreateNew is essential: a collision is never a retry/overwrite.
     $target = New-Object IO.FileStream((ConvertTo-DataSafeExtendedPath $Operation.stagedPath), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 65536, [IO.FileOptions]::WriteThrough)
     try {
-      $source.CopyTo($target, 65536)
+      if ($OnProgress -and $Operation.newEntry.length -gt 1MB) {
+        $buffer = [byte[]]::new(1MB)
+        $priorBytes = $CopyWork.bytesDone
+        while (($read = $source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+          $target.Write($buffer, 0, $read)
+          if ($source.Position -lt $Operation.newEntry.length) {
+            $CopyWork.bytesDone = $priorBytes + $source.Position
+            Send-DataSafeWork $CopyWork $OnProgress
+          }
+        }
+        $CopyWork.bytesDone = $priorBytes
+      } else { $source.CopyTo($target, 65536) }
       $target.Flush($true)
       if ($source.Position -ne $Operation.newEntry.length -or $target.Length -ne $Operation.newEntry.length) { throw 'DataSafe source short read or staged length mismatch.' }
     } finally { $target.Dispose() }
@@ -689,9 +700,21 @@ function Assert-DataSafeTransactionStaged($Operation, [scriptblock]$HashProvider
       (Get-DataSafeTransactionHash $Operation.stagedPath $HashProvider) -cne $Operation.expectedNewSha256) { throw 'DataSafe staged file length/hash verification failed.' }
 }
 
-function Stage-DataSafeTransaction($Transaction, [scriptblock]$HashProvider = $null) {
+function Stage-DataSafeTransaction($Transaction, [scriptblock]$HashProvider = $null, [scriptblock]$OnProgress = $null) {
   $owner = Get-DataSafeTransactionOwner $Transaction
   if ($Transaction.state -cne 'staging' -or $null -ne $Transaction.failure) { throw 'DataSafe transaction staging requires a fresh staging state.' }
+  if ($OnProgress) {
+    $copy = @{activity='copying'; filesTotal=0; bytesTotal=$Transaction.stageBytes; filesDone=0; bytesDone=0L}
+    $verify = @{activity='verifying'; filesTotal=0; bytesTotal=0L; filesDone=0; bytesDone=0L}
+    foreach ($op in $Transaction.operations) {
+      if ($null -ne $op.stagedPath) { $copy.filesTotal++ }
+      if ($null -ne $op.newEntry -and $op.newEntry.entryType -ceq 'file') {
+        $verify.filesTotal++
+        $verify.bytesTotal += $op.newEntry.length
+      }
+    }
+    Send-DataSafeWork $copy $OnProgress
+  } else { $copy = $null }
   $active = $null
   try {
     Assert-DataSafeTransactionSelections $Transaction
@@ -701,7 +724,12 @@ function Stage-DataSafeTransaction($Transaction, [scriptblock]$HashProvider = $n
       if ($op.kind -cne 'delete') { Assert-DataSafeTransactionSource $op $HashProvider }
       if ($null -ne $op.stagedPath) {
         $op.status = 'copying'; Save-DataSafeOwnedTransaction $owner
-        Copy-DataSafeTransactionFile $op
+        Copy-DataSafeTransactionFile $op $copy $OnProgress
+        if ($OnProgress) {
+          $copy.filesDone++
+          $copy.bytesDone += $op.newEntry.length
+          Send-DataSafeWork $copy $OnProgress
+        }
         Assert-DataSafeTransactionSource $op $HashProvider
         Assert-DataSafeTransactionStaged $op $HashProvider
       }
@@ -709,10 +737,16 @@ function Stage-DataSafeTransaction($Transaction, [scriptblock]$HashProvider = $n
     }
     # Recheck earlier copies after all later I/O: corruption/source changes
     # introduced while processing another operation cannot escape preparation.
+    if ($OnProgress) { Send-DataSafeWork $verify $OnProgress }
     foreach ($op in $Transaction.operations) {
       $active = $op
       if ($op.kind -cne 'delete') { Assert-DataSafeTransactionSource $op $HashProvider }
       if ($null -ne $op.stagedPath) { Assert-DataSafeTransactionStaged $op $HashProvider }
+      if ($OnProgress -and $null -ne $op.newEntry -and $op.newEntry.entryType -ceq 'file') {
+        $verify.filesDone++
+        $verify.bytesDone += $op.newEntry.length
+        Send-DataSafeWork $verify $OnProgress
+      }
     }
     Assert-DataSafeTransactionSelections $Transaction
     Assert-DataSafeTransactionSpaceAndHistory $Transaction $owner.Repository 0

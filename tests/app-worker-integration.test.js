@@ -58,11 +58,39 @@ test('actual copied worker connects to the app service', { timeout: 1200000, ski
   assert.equal(supplied.length, 4, 'All four fixture paths must be supplied by the PowerShell wrapper.');
   const h = createActualWorkerHarness(t);
   let authority, originalTransaction;
+  function checkProgress(files, bytes) {
+    const prefix = '__OB_PROGRESS__:';
+    const markers = h.lastWorker.stdout.split(/\r?\n/).filter(line => line.startsWith(prefix))
+      .map(line => JSON.parse(line.slice(prefix.length))).filter(e => e.work);
+    assert.deepEqual([...new Set(markers.map(e => e.work.activity))], ['scanning','copying','verifying','applying']);
+    for (const e of markers) {
+      assert.equal(e.operationId, h.lastWorker.data.operationId);
+      assert.equal(e.destinationId, h.lastWorker.data.destinationId);
+      assert.equal(e.backupFormatVersion, 2);
+      const {activity, ...counts} = e.work;
+      const staging = ['copying','verifying'].includes(activity);
+      assert.equal(e.phase, staging ? 'staging' : activity);
+      for (const [key, value] of Object.entries(counts)) {
+        assert.ok(['filesChecked','bytesScanned','filesTotal','bytesTotal','filesDone','bytesDone'].includes(key));
+        assert.ok(Number.isSafeInteger(value) && value >= 0);
+      }
+      if (activity !== 'scanning') {
+        assert.equal(counts.filesChecked, 4);
+        assert.equal(counts.bytesScanned, 40);
+      }
+      if (staging) {
+        assert.equal(counts.filesTotal, files);
+        assert.equal(counts.bytesTotal, bytes);
+        assert.ok(counts.filesDone <= files && counts.bytesDone <= bytes);
+      }
+    }
+  }
   await t.test('InitialCreatesBrowseableLatest', async () => {
     const state = await h.run();
     authority = await h.confirm(state);
     originalTransaction = authority.pointer.transactionId;
     assert.equal(state.lastAttempt.copyBytes, 40);
+    checkProgress(4, 40);
     assert.equal(state.lastAttempt.scanCounts.files, 4);
     assert.deepEqual(h.latestBytes(), h.sourceBytes());
     assert.equal(state.catalog.repositories[0].capabilities.browse, true);
@@ -73,6 +101,7 @@ test('actual copied worker connects to the app service', { timeout: 1200000, ski
     authority = await h.confirm(state);
     const unchangedResult = state.lastAttempt;
     assert.equal(unchangedResult.copyBytes, 0);
+    checkProgress(0, 0);
     assert.equal(unchangedResult.freshScan, true);
     assert.equal(unchangedResult.failureCode, null);
     assert.equal(state.lastClean.transactionId, authority.pointer.transactionId);

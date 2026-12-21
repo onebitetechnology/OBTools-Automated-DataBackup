@@ -194,7 +194,20 @@ function Get-DataSafeManifestDestination($Job) {
   return ConvertTo-DataSafeManifestRelativePath ($segments -join '/')
 }
 
-function New-DataSafeSourceManifest([object[]]$Jobs, $PreviousManifest = $null, [scriptblock]$HashProvider = $null, [switch]$ApplyWorkerExclusions) {
+function Test-DataSafeWorkDue($Gate, [string]$Activity, [long]$ElapsedMs) {
+  if ($Gate['activity'] -eq $Activity -and ($ElapsedMs - $Gate['last']) -lt 1000) { return $false }
+  $Gate.activity = $Activity
+  $Gate.last = $ElapsedMs
+  return $true
+}
+
+function Send-DataSafeWork($Counters, [scriptblock]$Callback) {
+  # Telemetry must never change a scan, journal, or the caller's pipeline.
+  try { $null = & $Callback ($Counters.Clone()) } catch {}
+}
+
+function New-DataSafeSourceManifest([object[]]$Jobs, $PreviousManifest = $null, [scriptblock]$HashProvider = $null, [switch]$ApplyWorkerExclusions, [scriptblock]$OnProgress = $null) {
+  $scan = @{activity='scanning'; filesChecked=0; bytesScanned=0L}
   if ($null -ne $PreviousManifest) {
     $PreviousManifest = ConvertTo-DataSafeValidatedManifest $PreviousManifest
   }
@@ -270,6 +283,11 @@ function New-DataSafeSourceManifest([object[]]$Jobs, $PreviousManifest = $null, 
             if ($null -eq $HashProvider) { $hash = Get-DataSafeSha256 $path }
             else { $hash = & $HashProvider $path }
             if ($hash -isnot [string] -or $hash -notmatch '^[a-fA-F0-9]{64}$') { throw 'Hash provider returned an invalid SHA-256.' }
+            if ($OnProgress) {
+              $scan.filesChecked++
+              $scan.bytesScanned += $length
+              Send-DataSafeWork $scan $OnProgress
+            }
           }
           $sourceEntries.Add([PSCustomObject][ordered]@{
             sourceId = $source.sourceId; relativePath = $relative; entryType = $(if ($isDirectory) { 'directory' } else { 'file' })
