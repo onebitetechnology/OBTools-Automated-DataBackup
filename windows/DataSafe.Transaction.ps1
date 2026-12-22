@@ -611,7 +611,10 @@ function Invoke-DataSafeUnchangedVerification($Repository,$Plan,$Baseline,[scrip
   Assert-DataSafeNoReparsePath $path
   if (Test-DataSafeFile $path) { throw 'Repository requires review before verification.' }
   $lock=ConvertTo-DataSafeExtendedPath $path
-  $handle=Acquire-DataSafeOperationLock $lock
+  # Never reclaim or unlink a lock by name: the drive letter could have
+  # been reassigned. Windows removes only the file this handle created.
+  $handle=[IO.FileStream]::new($lock,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,
+                              [IO.FileShare]::None,4096,[IO.FileOptions]::DeleteOnClose)
   try {
     foreach ($phase in @('before','after')) {
       & $CheckAuthority
@@ -631,7 +634,7 @@ function Invoke-DataSafeUnchangedVerification($Repository,$Plan,$Baseline,[scrip
         Assert-DataSafeTransactionTree $repo $Plan.PreviousManifest -Metadata -TimestampToleranceTicks $tx.timestampToleranceTicks
       }
     }
-  } finally { Release-DataSafeOperationLock $handle $lock }
+  } finally { $handle.Dispose() }
 }
 
 function New-DataSafeTransaction($Repository, $Plan) {

@@ -57,7 +57,7 @@ function Invoke-AppVerificationWorker($Fixture,$Baseline=$null,[switch]$ExpectFa
   return $result
 }
 
-function Test-AppUnchangedVerification($WorkerRoot) {
+function Test-AppUnchangedVerification($WorkerRoot,[switch]$LockSwapOnly) {
   $f=New-AppFixture $WorkerRoot
   try {
     Write-DataSafeJson $f.StatusPath ([PSCustomObject]@{lastBackupAt=$null;lastBackupAttemptAt=$null;lastBackupResult=$null;lastBackupMessage='';destinationStatus='Unknown';recentSnapshots=@()})
@@ -78,6 +78,15 @@ $script:fixtureHash=(Get-Command Get-DataSafeSha256).ScriptBlock
 function Get-DataSafeSha256($Path) {
   if ($Path -like '*\Latest Backup\*') {
     [IO.File]::AppendAllText((Join-Path $PSScriptRoot reads.txt),'x')
+    $swap=Join-Path $PSScriptRoot swap
+    if ([IO.File]::Exists($swap)) {
+      # Simulate the original volume losing its open handle and another
+      # volume mounting with a different lock at the same path mid-read.
+      $handle.Dispose()
+      [IO.File]::WriteAllText([IO.File]::ReadAllText($swap),'replacement-owner')
+      [IO.File]::WriteAllText((Join-Path $PSScriptRoot '../volume.txt'),'replacement-volume')
+      [IO.File]::Delete($swap)
+    }
     if (Test-Path (Join-Path $PSScriptRoot interrupt)) { throw 'Interrupted verification.' }
   }
   & $script:fixtureHash $Path
@@ -97,6 +106,16 @@ function Get-DataSafeSha256($Path) {
     $interrupt=Join-Path $f.Bin interrupt
     $volume=Join-Path $f.Root volume.txt
     $identity=Join-Path $f.Root incremental-computer-id.json
+    $swap=Join-Path $f.Bin swap
+    $lockPath=Join-Path $repo.MetadataRoot operation.lock
+    [IO.File]::WriteAllText($swap,$lockPath)
+    $failed=Invoke-AppVerificationWorker $f $baseline -ExpectFailure
+    if ($failed.message -notmatch 'volume identity' -or ![IO.File]::Exists($lockPath) -or
+        [IO.File]::ReadAllText($lockPath) -cne 'replacement-owner') { throw "Lost replacement lock during volume swap: $failed" }
+    [IO.File]::Delete($lockPath)
+    [IO.File]::WriteAllText($volume,'fixture-volume')
+    Write-Host 'Mid-verification swap rejected without deleting the replacement lock.'
+    if ($LockSwapOnly) { return }
     foreach ($damage in @('lost-identity','corrupt','missing','extra','redirected','wrong-volume','interrupted','stale')) {
       switch ($damage) {
         'lost-identity' { [IO.File]::Move($identity,$moved) }
