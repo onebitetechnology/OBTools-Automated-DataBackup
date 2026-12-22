@@ -26,6 +26,16 @@ function launch({ owner=true, background=true, run }={}) {
   return {app, powerMonitor, events, runtime, idle:()=>idle?.(), timer:()=>timer?.()};
 }
 
+test('an unresolved interruption cannot report a successful background check even without a due slot',async()=>{
+  const app=Object.assign(new EventEmitter(),{requestSingleInstanceLock:()=>true,whenReady:async()=>{},
+    exit:code=>events.push(code),quit:()=>events.push(0)});
+  const events=[];
+  startHealthRuntime({app,argv:['--health-check'],powerMonitor:new EventEmitter(),
+    tick:async()=>({enabled:true,issues:['interrupted'],missed:false}),deferExit:fn=>fn(),onError:assert.fail});
+  await flush();
+  assert.deepEqual(events,[1]);
+});
+
 test('a missed background backup exits nonzero; an ordinary check quits normally',async()=>{
   for(const missed of [true,false]){
     const events=[];

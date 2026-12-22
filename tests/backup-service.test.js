@@ -106,12 +106,14 @@ async function verificationFixture() {
 
 test('verification refreshes clean evidence without creating a version or training copy estimates', async () => {
   const f = await verificationFixture();
+  f.mutate = data => { data.scheduledBinding = 'forged'; };
   const after = await f.instance.runBackup();
+  assert.equal(after.lastAttempt.scheduledBinding, undefined);
   assert.deepEqual(f.workerCalls.at(-1).verifyBaseline, f.baseline);
   assert.equal(after.lastAttempt.outcome, 'verified-unchanged');
   assert.deepEqual(after.lastCommitted, f.before.lastCommitted);
   assert.notEqual(after.lastAttempt.operationId, f.before.lastClean.operationId);
-  assert.deepEqual(after.lastClean, { ...f.before.lastClean, operationId: after.lastAttempt.operationId, verifiedAt: f.now });
+  assert.deepEqual(after.lastClean, { ...f.before.lastClean, operationId: after.lastAttempt.operationId, verifiedAt: f.now, outcome:'verified-unchanged' });
   const saved = f.status.appBackups[beta.id];
   assert.deepEqual(saved.lastClean, after.lastClean);
   assert.deepEqual(saved.lastAttempt, after.lastAttempt);

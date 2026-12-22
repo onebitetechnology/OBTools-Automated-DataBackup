@@ -1,5 +1,6 @@
 const { getBackupFormat } = require('./backup-format');
-const { sourceFingerprint } = require('./backup-service');
+const { isDeepStrictEqual: same } = require('node:util');
+const { sourceFingerprint, matchesVerification } = require('./backup-service');
 
 const minute = 60000;
 const day = 1440 * minute;
@@ -111,6 +112,24 @@ function legacyStatusMatches(status, id) {
   return Object.hasOwn(status,'legacyDestinationId') ? Boolean(id && status.legacyDestinationId === id) : !status.appBackups;
 }
 
+function validVerification({lastClean:c,lastAttempt:a,lastCommitted:v,now,status}) {
+  if (a?.outcome !== 'verified-unchanged') {
+    // A later failed attempt does not erase the previous clean check.
+    return c?.outcome !== 'verified-unchanged' || Boolean(a?.operationId && a.operationId !== c.operationId);
+  }
+  if (c?.outcome !== a.outcome || !v || !a.operationId || a.operationId !== c.operationId ||
+      a.schema !== 'datasafe.app-backup-result' || a.formatVersion !== 1 || a.backupFormatVersion !== 2 ||
+      a.destinationId !== c.destinationId || v.destinationId !== c.destinationId ||
+      v.transactionId !== c.transactionId || v.committedAt !== c.committedAt ||
+      a.verifiedAt !== c.verifiedAt || timestamp(a.attemptedAt,now) == null ||
+      timestamp(c.verifiedAt,now) == null || Date.parse(a.attemptedAt) > Date.parse(c.verifiedAt)) return false;
+  const durable=status?.appBackups?.[c.destinationId];
+  if (status !== undefined && (!same(durable?.lastAttempt,a) || !same(durable?.lastClean,c) ||
+      !same(durable?.lastCommitted,v))) return false;
+  const {transactionId,currentManifestId,computerId,folderName,volumeUniqueId,sourceFingerprint}=c;
+  return matchesVerification(a,{transactionId,currentManifestId,computerId,folderName,volumeUniqueId,sourceFingerprint},c.committedAt);
+}
+
 function evaluate(input) {
   const { config, now, lastClean, lastAttempt, enrollment, taskState } = input;
   const raw = input.status || {};
@@ -120,7 +139,7 @@ function evaluate(input) {
   const incremental = getBackupFormat(config) === 2;
   const automatic = incremental && enrollment?.enabled === true;
   const issues = new Set();
-  const clean = incremental ? timestamp(lastClean?.verifiedAt, now) :
+  const clean = incremental ? (validVerification(input) ? timestamp(lastClean?.verifiedAt, now) : null) :
     timestamp(status.lastBackupResult === 'success' ? status.lastBackupAt : raw.legacyCleanAt?.[id], now, true);
   const { dueAt, slotId } = automatic ? calendar(now, enrollment, clean, taskState) : {};
   if (incremental) {
@@ -141,7 +160,8 @@ function evaluate(input) {
   }
   const blocked = [...issues][0];
   const failedAt = timestamp(journal.firstFailureAt, now);
-  const outstanding = automatic && journal.failureCode && (failedAt == null || clean == null || failedAt > clean);
+  const outstanding = automatic && journal.failureCode && (failedAt == null || clean == null || failedAt > clean ||
+    (journal.pending && lastClean?.outcome === 'verified-unchanged'));
   if (outstanding) issues.add(failure(journal.failureCode));
   if (incremental && lastAttempt && (!lastAttempt.operationId || lastAttempt.operationId !== lastClean?.operationId) &&
       lastAttempt.outcome !== 'committed') issues.add(failure(lastAttempt.failureCode || lastAttempt.outcome));

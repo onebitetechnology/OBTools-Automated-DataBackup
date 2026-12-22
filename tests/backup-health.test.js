@@ -23,6 +23,17 @@ function fixture(now = due) {
         computerId: 'pc', folderName: 'repo', state: 'committed', currentTransactionId: 'tx', currentManifestId: 'm' }] } };
 }
 
+test('an incomplete verification cannot advance the schedule or hide the prior failure',()=>{
+  const input=fixture();
+  input.journal={failureCode:'source',firstFailureAt:new Date(due-minute).toISOString()};
+  input.lastAttempt={outcome:'verified-unchanged',operationId:'check'};
+  Object.assign(input.lastClean,{...input.lastAttempt,verifiedAt:new Date(due).toISOString()});
+  const result=assessHealth(input);
+  assert.equal(result.lastSuccessAt,null);
+  assert.ok(result.issues.includes('partial'));
+  assert.ok(result.notificationKey);
+});
+
 test('scheduled source failure advises reconnect or Change without retrying automatically', () => {
   const input = fixture();
   input.journal = {failureCode:'source', firstFailureAt:'2026-01-05T13:59:00Z'};

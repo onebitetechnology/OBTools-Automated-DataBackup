@@ -8,6 +8,22 @@ function sourceFingerprint(config) {
 
 const activities = ['scanning', 'copying', 'verifying', 'applying'];
 const count = value => Number.isSafeInteger(value) && value >= 0;
+
+function matchesVerification(data, baseline, committedAt) {
+  const counts = data.scanCounts;
+  if (!data.baseline || Object.keys(data.baseline).length !== Object.keys(baseline).length ||
+    !Object.entries(baseline).every(([k, v]) => data.baseline[k] === v) ||
+    data.transactionId !== baseline.transactionId || data.committedAt !== committedAt ||
+    data.freshScan !== true || data.fullTreeVerified !== true || data.failureCode !== null ||
+    data.recoveryAction !== 'none' || !Array.isArray(data.warnings) || data.warnings.length ||
+    data.copyBytes !== 0 || data.historyCounts?.previousVersions !== 0 || data.historyCounts?.deletedFiles !== 0 ||
+    Object.keys(data.historyCounts).length !== 2 ||
+    !count(data.bytesVerified) || !count(data.filesVerified) || !count(counts?.directories) ||
+    Object.keys(counts).length !== 8 || counts.files !== data.filesVerified || counts.unchanged !== counts.files ||
+    !['sourceErrors', 'added', 'contentChanged', 'metadataChanged', 'moved'].every(k => counts[k] === 0)) return false;
+  return true;
+}
+
 const maxDuration = 7 * 86400000;
 const metrics = ['filesChecked', 'bytesScanned', 'copyFiles', 'copyBytes', 'verifyFiles', 'verifyBytes'];
 
@@ -231,22 +247,12 @@ function createBackupService(ports) {
 
   function validateUnchangedEvidence(data, baseline, before, fresh, config, operation) {
     const verified = Date.parse(data.verifiedAt);
-    const counts = data.scanCounts;
     if (!baseline || !Number.isFinite(verified) || new Date(verified).toISOString() !== data.verifiedAt ||
         verified < Date.parse(operation.startedAt) || verified > ports.now().getTime() ||
         !verificationBaseline(fresh, before, config, operation, verified) ||
-        !data.baseline || Object.keys(data.baseline).length !== Object.keys(baseline).length ||
-        !Object.entries(baseline).every(([k, v]) => data.baseline[k] === v) ||
-        data.transactionId !== baseline.transactionId || data.committedAt !== before.lastClean.committedAt ||
-        data.freshScan !== true || data.fullTreeVerified !== true || data.failureCode !== null ||
-        data.recoveryAction !== 'none' || !Array.isArray(data.warnings) || data.warnings.length ||
-        data.copyBytes !== 0 || data.historyCounts?.previousVersions !== 0 || data.historyCounts?.deletedFiles !== 0 ||
-        Object.keys(data.historyCounts).length !== 2 ||
-        !count(data.bytesVerified) || !count(data.filesVerified) || !count(counts?.directories) ||
-        Object.keys(counts).length !== 8 || counts.files !== data.filesVerified || counts.unchanged !== counts.files ||
-        !['sourceErrors', 'added', 'contentChanged', 'metadataChanged', 'moved'].every(k => counts[k] === 0)) return null;
+        !matchesVerification(data, baseline, before.lastClean.committedAt)) return null;
     return { ...baseline, destinationId: operation.destinationId, operationId: operation.operationId,
-      committedAt: before.lastClean.committedAt, verifiedAt: data.verifiedAt };
+      committedAt: before.lastClean.committedAt, verifiedAt: data.verifiedAt, outcome:'verified-unchanged' };
   }
   function canRun(value) {
     if (!connected(value)) return false;
@@ -511,6 +517,8 @@ function createBackupService(ports) {
         const fresh = await refreshCatalog(config, true);
         if (!await selected(config)) return getState();
         if (result.outcome === 'verified-unchanged') {
+          delete result.scheduledBinding;
+          if (scheduled) result.scheduledBinding = scheduled.enrollment.scheduledBinding;
           history = undefined;
           const evidence = response.ok === true && validateUnchangedEvidence(data, baseline, before, fresh, config, operation);
           if (!evidence) throw new Error('Unchanged backup verification was not confirmed.');
@@ -578,4 +586,4 @@ function createBackupService(ports) {
   return { getState, enrollIncrementalTest, runBackup, runScheduled, openLocation, saveConfig };
 }
 
-module.exports = { createBackupService, sourceFingerprint };
+module.exports = { createBackupService, sourceFingerprint, matchesVerification };

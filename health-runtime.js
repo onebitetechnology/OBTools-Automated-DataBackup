@@ -95,7 +95,8 @@ function startHealthRuntime({ app, powerMonitor, argv = [], open, tick, onError,
       pending = null;
       try {
         const result = await tick(current);
-        failed = Boolean(result?.missed || result?.checkFailed);
+        failed = Boolean(result?.missed || result?.checkFailed ||
+          (result?.enabled && result.issues?.includes('interrupted')));
       } catch (error) { failed = true; onError(error); }
     }
     active = false;

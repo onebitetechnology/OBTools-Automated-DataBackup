@@ -3,6 +3,8 @@ const { isDeepStrictEqual: same } = require('node:util');
 const { assessHealth, nextAction } = require('./backup-health');
 
 const hash = config => createHash('sha256').update(JSON.stringify(config)).digest('hex');
+// Notification receipts may change while an interrupted check awaits reconciliation.
+const scheduledBinding = (enrollment, journal) => hash([enrollment,journal.slotId,journal.attempts,journal.pending]);
 const text = value => typeof value === 'string' && Boolean(value.trim());
 const utc = value => text(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 const fields = ['destinationId','computerId','volumeUniqueId','folderName','sourceFingerprint'];
@@ -110,7 +112,8 @@ function createBackupController(ports) {
   }
   function evidence(input) {
     if (input.activeOperation || input.journal.pending || !ready(input) ||
-        input.lastAttempt?.operationId !== input.lastClean.operationId || input.lastAttempt.outcome !== 'committed') {
+        input.lastAttempt?.operationId !== input.lastClean.operationId ||
+        !['committed','verified-unchanged'].includes(input.lastAttempt.outcome)) {
       throw Error('Run a verified manual backup before enabling automatic backups.');
     }
     return hash([input.config,input.lastClean]);
@@ -181,7 +184,16 @@ function createBackupController(ports) {
     const { journal, enrollment, lastClean, lastAttempt } = input;
     const { pending,...done } = journal;
     if (!pending || input.activeOperation || !enrollment) return input;
-    if (ready(input) && lastClean.transactionId!==pending.priorTransactionId &&
+    if (lastAttempt?.outcome === 'verified-unchanged') {
+      if (!input.status || !ready(input) || input.taskState?.verified !== true ||
+          lastAttempt.scheduledBinding !== scheduledBinding(enrollment,journal) ||
+          hash(input.config) !== pending.configHash || lastClean.operationId !== pending.operationId ||
+          !utc(lastAttempt.attemptedAt) || lastAttempt.attemptedAt < pending.startedAt ||
+          lastClean.transactionId !== pending.priorTransactionId || lastClean.currentManifestId !== pending.priorManifestId ||
+          !fields.every(k=>lastClean[k]===enrollment[k])) return input;
+      delete done.failureCode;
+      delete done.firstFailureAt;
+    } else if (ready(input) && lastClean.transactionId!==pending.priorTransactionId &&
         lastClean.verifiedAt >= pending.startedAt &&
         (lastClean.operationId === pending.operationId ||
           (utc(lastAttempt?.attemptedAt) && lastAttempt.attemptedAt > pending.startedAt && lastAttempt.freshScan === true)) &&
@@ -207,7 +219,8 @@ function createBackupController(ports) {
       const prior = journal.slotId===slotId ? journal : {receipts:journal.receipts,attempts:0};
       const started = {...prior,slotId,attempts:prior.attempts+1,pending};
       const saved = await save(enrollment,started);
-      const request = {...enrollment,operationId:pending.operationId,scheduledIntentHash:hash(saved)};
+      const request = {...enrollment,operationId:pending.operationId,scheduledIntentHash:hash(saved),
+        scheduledBinding:scheduledBinding(enrollment,started)};
       dispatching = {saved,request,journal:started,clean:lastClean,input};
       let result;
       try { result = await service.runScheduled(request,slotId); }
@@ -230,7 +243,7 @@ function createBackupController(ports) {
     const summary = health(input);
     // A wake is not proof of protection. Reassess after any dispatch so a
     // successful catch-up never reports the old slot as missed.
-    summary.missed = Boolean(summary.enabled && summary.slotId && !input.activeOperation);
+    summary.missed = Boolean(summary.enabled && (summary.slotId || input.journal.pending) && !input.activeOperation);
     summary.checkFailed = input.invalid || (summary.enabled && !summary.dueAt);
     return summary;
   }

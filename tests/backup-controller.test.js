@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, createHash } = require('node:crypto');
 const { createBackupService, sourceFingerprint } = require('../backup-service');
 const { createBackupController } = require('../backup-controller');
 
@@ -48,6 +48,95 @@ function fixture() {
   };
   return f;
 }
+
+async function unchanged() {
+  const f=fixture();
+  const saved=f.status.appBackups[f.config.destination.id];
+  const committedAt=saved.lastClean.committedAt=f.repo.committedAt=new Date(f.now).toISOString();
+  saved.lastCommitted={destinationId:f.config.destination.id,transactionId:'old',committedAt};
+  f.ports.verifyUnchanged=true;
+  f.catalog.backupFormatVersion=2;
+  f.ports.catalogReader.refresh=()=>({...structuredClone(f.catalog),checkedAtUtc:new Date(f.now).toISOString()});
+  f.ports.runWorker=r=>{
+    f.calls.push(r);
+    return {ok:true,data:{schema:'datasafe.app-backup-result',formatVersion:1,backupFormatVersion:2,
+      operationId:r.operationId,destinationId:f.config.destination.id,outcome:'verified-unchanged',
+      baseline:r.verifyBaseline,transactionId:'old',committedAt,verifiedAt:new Date(f.now).toISOString(),
+      freshScan:true,fullTreeVerified:true,warnings:[],failureCode:null,recoveryAction:'none',copyBytes:0,
+      scanCounts:{files:1,directories:1,unchanged:1,sourceErrors:0,added:0,moved:0,contentChanged:0,metadataChanged:0},
+      bytesVerified:12,filesVerified:1,historyCounts:{previousVersions:0,deletedFiles:0}}};
+  };
+  f.restart();
+  await f.due();
+  return f;
+}
+
+async function interruptedSettlement() {
+  const f=await unchanged();
+  const write=f.ports.store.write;
+  f.ports.store.write=s=>{if (!s.journal.pending) throw Error('disk'); write(s);};
+  await assert.rejects(f.c.tick(),/disk/);
+  f.ports.store.write=write;
+  assert.equal(f.status.appBackups[f.config.destination.id].lastAttempt.outcome,'verified-unchanged');
+  return f;
+}
+
+test('durable scheduled verification settles once after restart and retains the original version',async()=>{
+  const f=await interruptedSettlement();
+  f.restart();
+  const result=await f.c.tick();
+  assert.equal(f.state.journal.pending,undefined);
+  assert.equal(result.missed,false);
+  assert.equal(result.lastSuccessAt,new Date(f.now).toISOString());
+  assert.equal((await f.ports.service.getState()).lastCommitted.committedAt,new Date(f.now-3600000).toISOString());
+  assert.equal((await f.c.review()).verifiedAt,result.lastSuccessAt);
+  await f.c.tick();
+  assert.equal(f.calls.length,1);
+  assert.deepEqual(f.alerts,[]);
+});
+
+test('missing, stale, manual or differently approved evidence leaves scheduled work missed',async()=>{
+  for(const change of ['missing','operation','manifest','approval','config','manual','scan','attemptedAt','task']){
+    const f=await interruptedSettlement();
+    const saved=f.status.appBackups[f.config.destination.id];
+    const {journal,enrollment}=f.state;
+    if(change==='missing') delete saved.lastAttempt;
+    if(change==='operation') saved.lastAttempt.operationId=saved.lastClean.operationId=randomUUID();
+    if(change==='manifest') journal.pending.priorManifestId='other';
+    if(change==='approval') enrollment.reminders=false;
+    if(change==='config') f.config.reminders.enabled=false;
+    if(change==='scan') saved.lastAttempt.fullTreeVerified=false;
+    if(change==='attemptedAt') saved.lastAttempt.attemptedAt=new Date(f.now-1000).toISOString();
+    if(change==='task') f.verified=false;
+    if(change==='manual') {
+      await f.ports.service.runBackup();
+      journal.pending.operationId=f.status.appBackups[f.config.destination.id].lastAttempt.operationId;
+    }
+    f.state.checksum=createHash('sha256').update(JSON.stringify([enrollment,journal])).digest('hex');
+    f.restart();
+    const summary=await f.c.tick();
+    assert.ok(f.state.journal.pending,change);
+    assert.equal(summary.missed,true,change);
+    assert.ok(summary.issues.includes('interrupted'),change);
+  }
+});
+
+test('cached verification cannot authorize review after durable evidence disappears',async()=>{
+  const f=await unchanged();
+  assert.equal((await f.c.tick()).missed,false);
+  delete f.status.appBackups[f.config.destination.id].lastAttempt;
+  await assert.rejects(f.c.review(),/verified manual/);
+  assert.equal((await f.c.getHealth()).lastSuccessAt,null);
+});
+
+test('failed verification persistence never settles the scheduled intent',async()=>{
+  const f=await unchanged();
+  f.ports.writeStatus=()=>{throw Error('disk');};
+  await assert.rejects(f.c.tick(),/disk/);
+  f.restart();
+  assert.equal((await f.c.tick()).missed,true);
+  assert.ok(f.state.journal.pending);
+});
 
 test('Windows 09:20 is due at 15:20Z even when Electron disagrees; a missed run catches up once', async()=>{
   const f=fixture();
