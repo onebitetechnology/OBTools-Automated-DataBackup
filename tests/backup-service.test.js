@@ -180,6 +180,26 @@ test('verification cannot overwrite a changed durable baseline or changed source
   }
 });
 
+test('verification never rolls back a newer durable warning commit with the same lastClean', async () => {
+  const f = await verificationFixture();
+  const newer = { ...f.before.lastCommitted, transactionId: 'warning-commit' };
+  f.mutate = () => { f.status.appBackups[beta.id].lastCommitted = copy(newer); };
+  await assert.rejects(f.instance.runBackup(), /changed/i);
+  const saved = f.status.appBackups[beta.id];
+  assert.deepEqual(saved.lastCommitted, newer);
+  assert.deepEqual(saved.lastClean, f.before.lastClean);
+  assert.deepEqual(saved.lastAttempt, f.before.lastAttempt);
+});
+
+test('verification retains timing history updated on disk during the run', async () => {
+  const f = await verificationFixture();
+  const latest = [{ ...f.history[0], applying: 3141 }];
+  f.mutate = () => { f.status.appBackups[beta.id].timingHistory = copy(latest); };
+  const after = await f.instance.runBackup();
+  assert.equal(after.lastAttempt.outcome, 'verified-unchanged');
+  assert.deepEqual(f.status.appBackups[beta.id].timingHistory, latest);
+});
+
 test('failed verification save leaves prior in-memory evidence intact', async () => {
   const f = await verificationFixture();
   f.ports.writeStatus = async status => {

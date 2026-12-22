@@ -414,16 +414,22 @@ function createBackupService(ports) {
   async function persistAttempt(config, result, committed, clean, history) {
     const record = clone(await recordFor(config));
     const status = await ports.readStatus();
-    if (result.outcome === 'verified-unchanged' &&
-        (!same(status.appBackups?.[config.destination.id]?.lastClean, record.lastClean) ||
-         !same(await ports.readConfig(), config))) {
-      throw new Error('Clean baseline or configuration changed before verification could be saved.');
+    const durable = status.appBackups?.[config.destination.id];
+    const verifying = result.outcome === 'verified-unchanged';
+    if (verifying) {
+      if (!same(durable?.lastClean, record.lastClean) || !same(durable?.lastCommitted, record.lastCommitted) ||
+          !same(await ports.readConfig(), config)) {
+        throw new Error('Backup baseline or configuration changed before verification could be saved.');
+      }
+      const saved = durable.timingHistory;
+      record.timingHistory = Array.isArray(saved) ? saved.slice(-5).filter(validRun) : [];
     }
     if (clean && history) record.timingHistory = history;
     if (committed) record.lastCommitted = committed;
     if (clean) record.lastClean = clean;
     record.lastAttempt = { ...clone(result), attemptedAt: activeOperation.startedAt };
-    await ports.writeStatus({ ...status, appBackups: { ...status.appBackups, [config.destination.id]: clone(record) } });
+    const next = verifying ? { ...durable, lastClean: record.lastClean, lastAttempt: record.lastAttempt } : record;
+    await ports.writeStatus({ ...status, appBackups: { ...status.appBackups, [config.destination.id]: clone(next) } });
     records.set(config.destination.id, record);
   }
   function runBackup({ allowNewDestination = false } = {}) {
