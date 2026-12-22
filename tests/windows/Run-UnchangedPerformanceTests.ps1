@@ -121,7 +121,7 @@ function Measure-Sample($F,$Seed,$Verify) {
     if ((Get-DataSafeSha256 $file) -cne (Get-DataSafeSha256 $latest)) { $sample.restoreParity=$false }
   }
   Assert-Sample $sample $Verify $files.Length $bytes
-  return $times
+  return @{startingJournals=$sample.beforeJournals;times=$times}
 }
 
 $cases=if ($Smoke) { 'Smoke' } else { 'GB','Small','History' }
@@ -135,11 +135,19 @@ foreach ($caseName in $cases) {
         Write-Host "Measuring $caseName verify=$verify run=$iteration"
         Measure-Sample $f $seed $verify
       })
-      $median=[ordered]@{case=$caseName;verify=$verify}
-      foreach ($key in $runs[0].Keys) {
-        $median[$key]=@($runs | ForEach-Object { $_[$key] } | Sort-Object)[1]
+      # Only the first run starts with matched histories. Each ordinary
+      # commit grows its journal, so three-run medians describe repeated use.
+      $median=[ordered]@{}
+      foreach ($key in $runs[0].times.Keys) {
+        $median[$key]=@($runs | ForEach-Object { $_.times[$key] } | Sort-Object)[1]
       }
-      Write-Host (ConvertTo-Json $median -Compress)
+      $report=[ordered]@{
+        case=$caseName;verify=$verify
+        startingJournalCounts=@($runs | ForEach-Object { $_.startingJournals })
+        matchedFirstRun=$runs[0].times
+        repeatedUseMedian=$median
+      }
+      Write-Host (ConvertTo-Json $report -Compress)
     } catch {
       Write-Warning "Preserved failed fixture: $($f.Root)"
       throw
