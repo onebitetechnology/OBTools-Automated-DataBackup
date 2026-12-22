@@ -95,6 +95,13 @@ function measureBackup(config, saved, started, hasPreviousTree) {
 
   function observe(phase, work, now) {
     const { activity, filesChecked, bytesScanned } = work;
+    if (phase === 'checking' && activity === phase && count(filesChecked) && count(bytesScanned) &&
+        (!previous || previous.activity === 'scanning') && !(filesChecked < previous?.filesChecked)) {
+      reliable = false;
+      previous = work;
+      return { activity, filesChecked, sampledAt: new Date(now).toISOString(), etaSeconds: null };
+    }
+    if (previous?.activity === 'checking') return;
     const index = activities.indexOf(activity);
     const staging = index === 1 || index === 2;
     const changed = previous?.activity !== activity;
@@ -248,7 +255,8 @@ function createBackupService(ports) {
   function validateUnchangedEvidence(data, baseline, before, fresh, config, operation) {
     const verified = Date.parse(data.verifiedAt);
     if (!baseline || !Number.isFinite(verified) || new Date(verified).toISOString() !== data.verifiedAt ||
-        verified < Date.parse(operation.startedAt) || verified > ports.now().getTime() ||
+        verified < Date.parse(operation.startedAt) || verified < Date.parse(before.catalog.checkedAtUtc) ||
+        verified > ports.now().getTime() ||
         !verificationBaseline(fresh, before, config, operation, verified) ||
         !matchesVerification(data, baseline, before.lastClean.committedAt)) return null;
     return { ...baseline, destinationId: operation.destinationId, operationId: operation.operationId,
@@ -289,12 +297,23 @@ function createBackupService(ports) {
     }
     return value;
   }
+  let initialInspection;
   async function getState({ refresh = false, strictFresh = false } = {}) {
     const config = await ports.readConfig();
     const changed = selectedKey !== key(config);
     if (changed) { catalog = null; selectedKey = key(config); }
     let fresh;
-    if (refresh || changed || strictFresh) fresh = await refreshCatalog(config, true);
+    if (refresh || strictFresh) fresh = await refreshCatalog(config, true);
+    else if (changed || !catalog) {
+      // Share only outstanding passive reads. Forced reads (including
+      // authorization and confirmation) always launch their own inspection.
+      if (changed || !initialInspection || !same(initialInspection.config, config)) {
+        initialInspection = { config, pending: refreshCatalog(config, true) };
+      }
+      const read = initialInspection;
+      try { await read.pending; }
+      finally { if (initialInspection === read) initialInspection = null; }
+    }
     else if (!catalog?.inspectionFailed) catalog = ports.catalogReader.peek(config.destination.id) || catalog;
     // A slower request must not assemble the old selection's records with a
     // new selection's catalog. Null refresh is cancellation, not empty history.
@@ -454,6 +473,7 @@ function createBackupService(ports) {
       let result = { schema: 'datasafe.app-backup-result', formatVersion: 1, operationId, destinationId, backupFormatVersion: 2, outcome: 'blocked', transactionId: null, committedAt: null, recoveryAction: 'none', scanCounts: null, copyBytes: null, historyCounts: null, warnings: [], message: '' };
       let workerStarted = false, previousRepository = null, committed = null, clean = null;
       let history, accepting = false;
+      let confirmationStart;
       try {
         compatibleSources(config);
         const verify = ports.verifyUnchanged === true;
@@ -503,7 +523,10 @@ function createBackupService(ports) {
           scheduledAppRun: Boolean(scheduled), scheduledIntentHash: scheduled?.enrollment.scheduledIntentHash,
           allowNewDestination: Boolean(allowNewDestination), onProgress });
         accepting = false;
-        try { history = timer.finish(ports.now().getTime()); }
+        try {
+          confirmationStart = ports.now().getTime();
+          history = timer.finish(confirmationStart);
+        }
         catch { /* Failure to record timing is not a worker failure. */ }
         if (!await selected(config)) return getState({ refresh: true });
         const data = response?.data;
@@ -562,6 +585,13 @@ function createBackupService(ports) {
                 ? result.failureCode : result.outcome;
           }
           await persistAttempt(config, result, committed, clean, history);
+          if (confirmationStart !== undefined) {
+            try {
+              const end = ports.now().getTime();
+              ports.recordMetrics?.({ confirmationMs: end - confirmationStart,
+                operationMs: end - Date.parse(activeOperation.startedAt) });
+            } catch { /* Diagnostics do not affect completion. */ }
+          }
           if (await selected(config)) ports.publish({ operationId, destinationId, backupFormatVersion: 2, phase: success ? 'complete' : 'finished-with-issue', outcome: result.outcome, detail: result.message });
         }
       } finally { activeOperation = null; }

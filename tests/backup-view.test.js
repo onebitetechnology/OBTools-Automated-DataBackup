@@ -14,6 +14,42 @@ function fixture() {
   return { config: { destination, knownDestinations: [destination], jobs: [], schedule: { enabled: false }, reminders: { enabled: false }, cloudCheck: { enabled: false }, terms: { version: '2026-03-16', acceptedVersion: '2026-03-16', acceptedAt: '2026-10-19T00:00:00Z' } }, status: { recentSnapshots: [], snapshotCatalog: [] }, catalog: { schema: 'datasafe.app-catalog', formatVersion: 1, destinationId, backupFormatVersion: 2, connection: 'connected', volumeMatch: true, state: 'committed', checkedAtUtc: '2026-10-19T00:00:00Z', lastKnown: false, currentComputerId: 'pc', latestCommittedAt: null, repositories: [repository], legacySnapshots: [], warnings: [] }, lastAttempt: null, activeOperation: null, meta: { version: 'test', isPackaged: false } };
 }
 
+test('verified check distinguishes the original version and requires current health and pointer', () => {
+  const f = fixture();
+  const verifiedAt = '2026-10-19T00:00:00.000Z';
+  f.now = Date.parse(verifiedAt);
+  f.lastAttempt = { outcome:'verified-unchanged', destinationId, backupFormatVersion:2, verifiedAt,
+    transactionId:'tx-A', currentManifestId:'manifest-A', computerId:'pc', message:'No changes found' };
+  f.health = { issues:['manual'], level:'info', lastSuccessAt:verifiedAt };
+  const result = view.projectBackupView(f);
+  assert.match(result.message, /checked just now.*no changes found/i);
+  assert.match(result.backupTimeLabel, /last version saved.*2026/i);
+  assert.match(view.projectBackupView({...f, now:f.now+120000}).message, /checked .*2026.*no changes found/i);
+  for (const change of [
+    g => g.health.issues.push('interrupted'), g => g.catalog.lastKnown=true,
+    g => g.catalog.repositories[0].currentManifestId='different',
+    g => g.catalog.repositories[0].ownedByCurrentComputer=false,
+    g => g.health.lastSuccessAt=null, g => g.catalog.checkedAtUtc='2025-03-21',
+    g => g.catalog.volumeMatch=false
+  ]) {
+    const changed = structuredClone(f);
+    change(changed);
+    const invalid = view.projectBackupView(changed);
+    assert.notEqual(invalid.tone, 'good');
+    assert.doesNotMatch(invalid.message,/no changes found/i);
+  }
+});
+
+test('checking a tree has no copying or saving ETA', () => {
+  const operation = { operationId:'run', destinationId, backupFormatVersion:2, phase:'checking',
+    startedAt:'2026-10-19T00:00:00Z', timing:{ activity:'checking', filesChecked:4,
+      sampledAt:'2026-10-19T00:00:00Z', etaSeconds:50 } };
+  const result = view.projectBackupProgress({ operation, now:operation.startedAt });
+  assert.match(result.label,/checking.*4 files/i);
+  assert.doesNotMatch(result.label,/copy|sav/i);
+  assert.equal(result.etaSeconds,null);
+});
+
 // Break caught: extrapolating phase percent into byte progress or a guessed ETA.
 test('v2 phases have elapsed time but no guessed ETA', () => {
   for (const phase of ['starting', 'scanning', 'staging', 'applying', 'finished-with-issue']) {
@@ -527,6 +563,30 @@ test('a current same-destination refresh and matching progress still apply after
   assert.equal(h.run('state.backupProgress.phase'), 'scanning');
   assert.equal(h.run('getBackupProgressView().indeterminate'), true);
 });
+test('dashboard shows a checked date and original version, not stale success after drive replacement',async()=>{
+  const f = fixture();
+  const verifiedAt = new Date(Date.now()-3000).toISOString();
+  f.catalog.checkedAtUtc = verifiedAt;
+  f.health = {issues:['manual'], level:'info', lastSuccessAt:verifiedAt, title:'Manual backups',action:'Run a manual backup.'};
+  f.lastAttempt = {outcome:'verified-unchanged',destinationId,backupFormatVersion:2,verifiedAt,
+    transactionId:'tx-A',currentManifestId:'manifest-A',computerId:'pc'};
+  const h = renderer(f);
+  await settle();
+  assert.match(h.node('latest-attempt').textContent,/checked just now.*no changes found/i);
+  assert.match(h.node('last-backup').textContent,/last version saved/i);
+  h.context.stale = structuredClone(f);
+  h.run("state.config.jobs=[{id:'other',enabled:true}]; applyBackupProjection(stale); renderStatus()");
+  assert.doesNotMatch(h.node('health-detail-copy').textContent,/no changes found/i);
+  h.run("state.config.jobs=[]; applyBackupProjection(stale); renderStatus()");
+  h.run("state.config.destination.volumeUniqueId='replacement'; applyBackupProjection(stale); renderStatus()");
+  assert.doesNotMatch(h.node('health-detail-copy').textContent,/no changes found/i);
+  f.config.destination.volumeUniqueId = 'different';
+  f.catalog.volumeMatch = false;
+  const swapped = renderer(f);
+  await settle();
+  assert.doesNotMatch(swapped.node('latest-attempt').textContent,/no changes found/i);
+});
+
 test('dashboard shows a local creation time and never invents a completion', async () => {
   const f = fixture(), repo = f.catalog.repositories[0];
   repo.backupCreatedAt = '2026-12-18T00:30:07.6502626Z';

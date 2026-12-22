@@ -104,6 +104,31 @@ async function verificationFixture() {
   return Object.assign(f, { before, baseline, history, now, instance: run.service });
 }
 
+test('checking progress publishes counts without training ETA; confirmation has local metrics', async () => {
+  const f = await verificationFixture(), run = f.ports.runWorker;
+  const records = [];
+  f.ports.recordMetrics = value => records.push(value);
+  f.ports.runWorker = async args => {
+    await args.onProgress({operationId:args.operationId,destinationId:beta.id,backupFormatVersion:2,
+      phase:'checking',work:{activity:'checking',filesChecked:100,bytesScanned:1000}});
+    return run(args);
+  };
+  await f.instance.runBackup();
+  assert.deepEqual(f.events.at(-2).timing,{activity:'checking',filesChecked:100,sampledAt:f.now,etaSeconds:null});
+  assert.deepEqual(f.status.appBackups[beta.id].timingHistory,f.history);
+  assert.deepEqual(records,[{confirmationMs:0,operationMs:0}]);
+});
+
+test('verification must follow preflight inspection, not merely operation start', async () => {
+  const f = await verificationFixture();
+  let time = Date.parse(f.now)-100;
+  f.ports.now = () => new Date(time);
+  const read = f.ports.catalogReader.refresh;
+  f.ports.catalogReader.refresh = async config => { time = Date.parse(f.now); return read(config); };
+  f.mutate = data => data.verifiedAt = new Date(time-1).toISOString();
+  assert.equal((await f.instance.runBackup()).lastAttempt.outcome,'failed');
+});
+
 test('verification refreshes clean evidence without creating a version or training copy estimates', async () => {
   const f = await verificationFixture();
   f.mutate = data => { data.scheduledBinding = 'forged'; };
@@ -570,6 +595,18 @@ test('stage 100 and worker complete wait for authoritative completion; external 
   f.config = { ...f.config, destination: copy(legacy) }; const changed = await s.getState({ refresh: true }); assert.equal(changed.catalog.destinationId, legacy.id);
   finish(); const after = await running; assert.equal(after.catalog.destinationId, legacy.id); assert.equal(after.lastAttempt, null); assert.equal(after.activeOperation, null);
 });
+test('simultaneous dashboard initial reads share one inspection, strict decisions remain independent',async()=>{
+  const f = fixture(true), s = f.service();
+  const read = f.ports.catalogReader.refresh;
+  f.ports.catalogReader.refresh = async (...args) => {
+    await new Promise(resolve => setImmediate(resolve));
+    return read(...args);
+  };
+  const states = await Promise.all([s.getState(),s.getState(),s.getState({strictFresh:true})]);
+  assert.ok(states.every(state=>state.catalog?.state==='committed'));
+  assert.equal(f.refreshes.length,2);
+});
+
 test('superseded null refresh never clears the selected catalog and timer reads do not refresh', async () => {
   const f = fixture(true), s = f.service(); const before = await s.getState({ refresh: true }); const count = f.refreshes.length;
   await s.getState(); assert.equal(f.refreshes.length, count); f.ports.catalogReader.refresh = async () => null;

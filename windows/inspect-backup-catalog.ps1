@@ -3,8 +3,10 @@ param(
   [Parameter(Mandatory=$true)][string]$StatusPath,
   [ValidateSet('Inspect','InspectVolume','ResolveLocation')][string]$Action='Inspect',
   [string]$ComputerId,
-  [string]$LocationId
+  [string]$LocationId,
+  [switch]$MeasureBackup
 )
+if ($MeasureBackup) { [Console]::WriteLine('__OB_METRICS__:{"ready":true}') }
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'DataSafe.Transaction.ps1')
@@ -24,7 +26,11 @@ try {
     $connected=Test-DataSafeDirectory $root
     $result=[PSCustomObject]@{connected=$connected;volumeUniqueId=$(if ($connected) {Get-DataSafeAppVolumeUniqueId $root} else {$null})}
   } else {
+    if ($MeasureBackup) { $catalogClock = [Diagnostics.Stopwatch]::StartNew() }
     $projection=Get-DataSafeAppCatalog $config $ConfigPath
+    if ($MeasureBackup) {
+      [Console]::WriteLine('__OB_METRICS__:' + (ConvertTo-Json @{catalogMs=$catalogClock.ElapsedMilliseconds} -Compress))
+    }
     $result=$projection.Catalog
     if ($Action -ceq 'ResolveLocation') {
       if ($result.backupFormatVersion -ne 2 -or $result.connection -cne 'connected' -or $result.volumeMatch -ne $true -or $result.state -ceq 'invalid') { throw 'Destination cannot authorize browsing.' }

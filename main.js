@@ -509,7 +509,7 @@ function statusSignature(status) {
   }
 }
 
-function publicStatus({appBackups, legacyCleanAt, legacyDestinationId, ...status}) {
+function publicStatus({appBackups, baseline, legacyCleanAt, legacyDestinationId, ...status}) {
   return status;
 }
 
@@ -610,11 +610,22 @@ function automationSettingsChanged(previousConfig, nextConfig) {
 }
 
 let trayHealth;
+function traySelection(config) {
+  return JSON.stringify([config.destination.id, config.destination.volumeUniqueId, config.jobs]);
+}
 function summarizeProtectionForTray(config, status) {
   if (getBackupFormat(config) === 2) {
-    if (trayHealth?.id === config.destination.id) return trayHealth.summary;
     const attempt = status.appBackups?.[config.destination.id]?.lastAttempt;
-    if (attempt && attempt.outcome !== 'committed') {
+    if (trayHealth?.selection === traySelection(config)) {
+      const { summary, checked } = trayHealth;
+      if (!checked) return summary;
+      if (attempt?.operationId && attempt.operationId === checked.lastAttempt.operationId && attempt.outcome === 'verified-unchanged') {
+        const view = require('./backup-view').projectBackupView({...checked, config, health:summary});
+        if (view.unchanged) return {...summary, message:view.message + ' ' + view.backupTimeLabel};
+        return summary;
+      }
+    }
+    if (attempt && !['committed','verified-unchanged'].includes(attempt.outcome)) {
       return { level: 'warning', title: 'Backup needs attention', message: 'Cleanup or backup may be incomplete. Check incremental history in DataSafe.' };
     }
     return { level: 'info', title: 'Checking backup health', message: 'Refresh the incremental catalog in DataSafe.' };
@@ -1031,7 +1042,7 @@ function reconcileStatusWithDisk(config, status) {
     return { ...defaultStatus(), ...status, recentSnapshots: [], snapshotCatalog: [],
       legacyDestinationId: null,
       lastBackupAt: saved?.lastClean?.verifiedAt ?? null,
-      lastBackupResult: saved?.lastAttempt?.outcome === 'committed'
+      lastBackupResult: ['committed','verified-unchanged'].includes(saved?.lastAttempt?.outcome)
         ? (saved.lastClean?.operationId && saved.lastClean.operationId === saved.lastAttempt.operationId ? 'success' : 'warning')
         : saved?.lastAttempt?.outcome === 'committed-with-warning' ? 'warning'
         : saved?.lastAttempt ? 'error' : null,
@@ -1547,6 +1558,14 @@ function simulateAction(scriptName, extraScriptArgs = []) {
   return { ok: true, message: `Preview mode: simulated ${scriptName}.` };
 }
 
+function recordBackupMetrics(values) {
+  const fields = ['launchMs','inspectionMs','catalogMs','sourceScanMs','planningMs','verificationMs',
+    'filesChecked','bytesScanned','confirmationMs','operationMs','uiCompletionMs'];
+  const metrics = Object.fromEntries(fields.filter(k => Number.isSafeInteger(values?.[k]) && values[k] >= 0)
+    .map(k => [k,values[k]]));
+  if (Object.keys(metrics).length) writeLauncherLog('Backup metrics: ' + JSON.stringify(metrics));
+}
+
 function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
   if (['restore-snapshot.ps1', 'verify-backup-integrity.ps1', 'install-scheduled-backup.ps1'].includes(scriptName)) assertLegacyAction();
   return new Promise((resolve) => {
@@ -1601,6 +1620,8 @@ function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
 
     const progressPrefix = "__OB_PROGRESS__:";
     const resultPrefix = "__OB_RESULT__:";
+    const metricsPrefix = "__OB_METRICS__:";
+    let launched;
 
     const handleOutputChunk = (chunk, state, scriptForLog) => {
       state.buffer += chunk.toString();
@@ -1613,6 +1634,13 @@ function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
           continue;
         }
 
+        if (line.startsWith(metricsPrefix)) {
+          try {
+            const metrics = JSON.parse(line.slice(metricsPrefix.length));
+            recordBackupMetrics(metrics.ready === true ? { launchMs: Date.now() - launched } : metrics);
+          } catch { /* Optional diagnostics never enter worker messages. */ }
+          continue;
+        }
         if (line.startsWith(progressPrefix)) {
           const rawPayload = line.slice(progressPrefix.length);
           try {
@@ -1641,6 +1669,7 @@ function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
 
     const flushOutputBuffer = (state) => {
       const line = state.buffer.trim();
+      if (line.startsWith(metricsPrefix)) return;
       if (!line) {
         return;
       }
@@ -1680,6 +1709,7 @@ function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
         const cmdPath = cmdCandidates.find((candidate) => fs.existsSync(candidate)) || "cmd.exe";
         writeLauncherLog(`No direct PowerShell candidate succeeded for ${scriptName}. Falling back to ${cmdPath}.`);
         const commandLine = `"powershell.exe" ${args.map((value) => `"${value}"`).join(" ")}`;
+        launched = Date.now();
         const child = spawn(cmdPath, ["/d", "/s", "/c", commandLine], {
           cwd: SHELL_WORK_DIR,
           windowsHide: true
@@ -1735,6 +1765,7 @@ function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
 
       const shellPath = resolvedShellCandidates[index];
       writeLauncherLog(`Trying shell ${shellPath} for ${scriptName}`);
+      launched = Date.now();
       const child = spawn(shellPath, args, {
         cwd: SHELL_WORK_DIR,
         windowsHide: true
@@ -1810,10 +1841,12 @@ async function withConfigSnapshot(config, action) {
 
 async function inspectAppCatalog(action, config, identifiers = {}) {
   return withConfigSnapshot(config, async configPath => {
-    const args = ['-Action', action];
+    const args = ['-Action', action, '-MeasureBackup'];
     if (identifiers.computerId) args.push('-ComputerId', identifiers.computerId);
     if (identifiers.locationId) args.push('-LocationId', identifiers.locationId);
+    const start = Date.now();
     const result = await runPowerShell('inspect-backup-catalog.ps1', args, { configPath, onProgress: () => {} });
+    recordBackupMetrics({ inspectionMs: Date.now() - start });
     if (!result.ok || !result.data || result.data.error) throw new Error('Read-only catalog request could not be validated.');
     return result.data;
   });
@@ -1835,6 +1868,8 @@ const backupCatalogReader = createBackupCatalogReader({
 });
 
 const backupService = createBackupService({
+  verifyUnchanged: true,
+  recordMetrics: recordBackupMetrics,
   readConfig: async () => readJson(dataPaths().configPath),
   writeConfig: async config => writeJson(dataPaths().configPath, config),
   readStatus: async () => readJson(dataPaths().statusPath),
@@ -1850,7 +1885,7 @@ const backupService = createBackupService({
     return result.data;
   },
   runWorker: ({ config, operationId, manualBetaRun, allowNewDestination, scheduledAppRun, scheduledIntentHash, verifyBaseline, onProgress }) => withConfigSnapshot(config, configPath => {
-    const args = ['-AppOperationId', operationId];
+    const args = ['-MeasureBackup', '-AppOperationId', operationId];
     if (verifyBaseline) args.push('-VerifyBaseline', Buffer.from(JSON.stringify(verifyBaseline), 'utf8').toString('base64'));
     if (scheduledAppRun) {
       args.push('-ScheduledAppRun', '-ScheduledIntentHash', scheduledIntentHash);
@@ -2006,9 +2041,10 @@ for (const method of ['choose','list','review','run','cancel','open']) {
 }
 
 let healthRevision = 0;
-function displayHealth(config, summary) {
+function displayHealth(config, summary, projection) {
   healthRevision++;
-  trayHealth = {id:config.destination.id, summary};
+  const checked = projection?.lastAttempt?.outcome === 'verified-unchanged' ? publicProjection(projection) : null;
+  trayHealth = {selection:traySelection(config), summary, checked};
   updateTrayStatus();
   return summary;
 }
@@ -2017,12 +2053,18 @@ async function dashboardHealth(config, status, projection) {
   if (getBackupFormat(config) !== 2) return summarizeProtectionForTray(config, status);
   const revision = ++healthRevision;
   const summary = await backupController.getHealth(projection);
-  if (revision === healthRevision) displayHealth(config, summary);
+  if (revision === healthRevision) displayHealth(config, summary, projection);
   return summary;
 }
 
-function publicProjection({lastClean, ...projection}) {
-  return projection;
+function publicProjection({lastClean, lastAttempt, ...projection}) {
+  if (!lastAttempt) return { ...projection, lastAttempt };
+  const { baseline, scheduledBinding, ...attempt } = lastAttempt;
+  if (attempt.outcome === 'verified-unchanged') {
+    attempt.currentManifestId = baseline?.currentManifestId;
+    attempt.computerId = baseline?.computerId;
+  }
+  return { ...projection, lastAttempt:attempt };
 }
 
 async function appStateWithBackup(projection) {
@@ -2713,7 +2755,11 @@ ipcMain.handle("restore:run", (_event, payload = {}) => withMainBackupOperation(
 
 ipcMain.handle("backup:run", (_event, options = {}) => withMainBackupOperation(async () => {
   if (getBackupFormat(readJson(dataPaths().configPath)) === 2) {
-    return appStateWithBackup(await backupService.runBackup({ allowNewDestination: options?.allowNewDestination === true || options?.forceNewDestination === true }));
+    const projection = await backupService.runBackup({ allowNewDestination: options?.allowNewDestination === true || options?.forceNewDestination === true });
+    const start = Date.now();
+    const response = await appStateWithBackup(projection);
+    recordBackupMetrics({ uiCompletionMs:Date.now() - start });
+    return response;
   }
   writeLauncherLog("IPC backup:run received.");
   writeRuntimeLog("Backup run requested.");

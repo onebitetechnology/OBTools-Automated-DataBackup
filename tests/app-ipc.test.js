@@ -74,10 +74,16 @@ function harness(t, v2 = true) {
       else if (action === 'ResolveLocation') { data = resolveError ? { error: resolveError } : { destinationId: c.destination.id, computerId: 'pc', locationId: 'latest', path: path.join(root, 'resolved-private') }; code = resolveError ? 1 : 0; }
       else if (script === 'inspect-backup-catalog.ps1') data = { schema: 'datasafe.app-catalog', formatVersion: 1, destinationId: c.destination.id, backupFormatVersion: 2, connection: 'connected', volumeMatch: true, state: 'committed', currentComputerId: 'pc', lastKnown: false, checkedAtUtc: '2026-10-19T00:00:00Z', repositories: [{ computerId: 'pc', ownedByCurrentComputer: true, state: 'committed', currentManifestId: 'sha256:old', currentTransactionId: 'old', committedAt: null, backupCreatedAt: '2026-10-18T00:00:00Z', locations: [{ locationId: 'latest', kind: 'latest', partial: false }], capabilities: { browse: true, manualBackup: true, legacyRestore: false, manualVerify: false, automaticRetention: false } }], legacySnapshots: [], warnings: [], latestCommittedAt: null };
       else if (script === 'backup-engine.ps1') {
+        child.stdout.emit('data',Buffer.from('__OB_METRICS__:{"ready":true}\n__OB_METRICS__:{"sourceScanMs":11,"planningMs":3,"verificationMs":9,"filesChecked":4,"bytesScanned":40,"path":"PRIVATE","copyBytes":"SECRET"}\n'));
         const operationId = args[args.indexOf('-AppOperationId') + 1];
         child.stdout.emit('data', Buffer.from('__OB_PROGRESS__:' + JSON.stringify({ operationId, destinationId: c.destination.id, backupFormatVersion: 2, phase: 'complete', percent: 100 }) + '\n'));
         data = { schema: 'datasafe.app-backup-result', formatVersion: 1, operationId, destinationId: c.destination.id, backupFormatVersion: 2, outcome: 'busy', transactionId: null, committedAt: null, warnings: [], message: 'busy' };
       } else data = { message: 'unexpected script' };
+      if (action === 'Inspect' && context.fresh) {
+        data.checkedAtUtc = new Date().toISOString();
+        data.repositories[0].folderName='repo';
+        child.stdout.emit('data', Buffer.from('__OB_METRICS__:{"catalogMs":14}\n'));
+      }
       child.stdout.emit('data', Buffer.from('__OB_RESULT__:' + JSON.stringify(data) + '\n')); child.emit('close', code);
     }); return child;
   };
@@ -111,6 +117,54 @@ function harness(t, v2 = true) {
     hold(script) { let started, release; const start = new Promise(r => { started = r; }); held = { script, started, gate: new Promise(r => { release = r; }) }; return { started: start, release }; },
     set resolveError(v) { resolveError = v; }, invoke: (name, payload) => { assert.ok(handlers.has(name), `Missing ${name}`); context.ipcPayload = payload; const localPayload = payload === undefined ? undefined : vm.runInContext('JSON.parse(JSON.stringify(ipcPayload))', context); return handlers.get(name)({}, localPayload); }, readConfig: () => JSON.parse(fs.readFileSync(configPath, 'utf8')) };
 }
+test('live adapter logs only aggregate timing fields and hides private verification evidence',async t=>{
+  const h = harness(t);
+  const projected = vm.runInContext(`publicProjection({lastAttempt:{outcome:'verified-unchanged',scheduledBinding:'SECRET',
+    baseline:{sourceFingerprint:'SECRET',currentManifestId:'hash',computerId:'pc'}}})`, h.context);
+  assert.doesNotMatch(JSON.stringify(projected),/SECRET/);
+  assert.equal(projected.lastAttempt.currentManifestId,'hash');
+  await h.invoke('backup:run');
+  const metrics = fs.readFileSync(path.join(h.root,'obtools-launcher.log'),'utf8').split('\n').filter(line=>line.includes('Backup metrics:'));
+  const data = Object.assign({},...metrics.map(line=>JSON.parse(line.split('Backup metrics: ')[1])));
+  for(const field of ['launchMs','inspectionMs','confirmationMs','operationMs','uiCompletionMs']) assert.ok(data[field]>=0,field);
+  assert.equal(data.sourceScanMs,11);
+  assert.equal(data.planningMs,3);
+  assert.equal(data.verificationMs,9);
+  assert.equal(data.bytesScanned,40);
+  assert.equal(data.filesChecked,4);
+  assert.doesNotMatch(metrics.join(''),/PRIVATE|SECRET|Documents/);
+});
+
+test('desktop activates verification for a fresh bound clean version', async t=>{
+  const h = harness(t);
+  h.context.fresh = true;
+  const lastCommitted = { destinationId:id, transactionId:'old', committedAt:null };
+  const lastClean = {...lastCommitted, operationId:'prior', computerId:'pc', folderName:'repo',
+    currentManifestId:'sha256:old', volumeUniqueId:'volume-A', verifiedAt:'2025-01-01T00:00:00.000Z',
+    sourceFingerprint:require('../backup-service').sourceFingerprint(h.config)};
+  fs.writeFileSync(path.join(h.root,'status.json'), JSON.stringify({appBackups:{[id]:{lastCommitted,lastClean}}}));
+  await h.invoke('backup:run');
+  assert.ok(h.calls.find(c=>c.script==='backup-engine.ps1').args.includes('-VerifyBaseline'));
+  assert.match(fs.readFileSync(path.join(h.root,'obtools-launcher.log'),'utf8'),/"catalogMs":14/);
+});
+
+test('tray separates a verified check from the saved version and never reuses it on replacement media', async t=>{
+  const h = harness(t);
+  const state = await h.invoke('state:get');
+  const verifiedAt = new Date(Date.now()-120000).toISOString();
+  state.catalog.checkedAtUtc = verifiedAt;
+  h.context.live = {...state, lastAttempt:{operationId:'current', outcome:'verified-unchanged', verifiedAt,
+    destinationId:id, backupFormatVersion:2, transactionId:'old',baseline:{currentManifestId:'sha256:old',computerId:'pc'}}};
+  const tray = vm.runInContext(`
+    const sampleHealth={level:'info',issues:['manual'],lastSuccessAt:live.lastAttempt.verifiedAt,title:'Manual backups',message:'Keep drive connected.'};
+    displayHealth(live.config,sampleHealth,live);
+    const sampleStatus={appBackups:{[live.config.destination.id]:{lastAttempt:live.lastAttempt}}};
+    summarizeProtectionForTray(live.config,sampleStatus)`,h.context);
+  assert.match(tray.message,/checked .*no changes found.*last version saved/i);
+  state.config.destination.volumeUniqueId = 'replacement';
+  assert.doesNotMatch(vm.runInContext('summarizeProtectionForTray(live.config,sampleStatus)',h.context).message,/no changes found/i);
+});
+
 test('desktop adapter sends optional UTF-8 verification baseline only when requested', async t => {
   const h = harness(t);
   const baseline = { folderName: 'Büro', computerId: 'pc', transactionId: 'old', currentManifestId: 'hash',
@@ -197,7 +251,7 @@ test('generic saves cannot authorize scheduling and health IPC omits private evi
 
 test('controller evidence stays private in state, watcher and action responses', async t => {
   const h=harness(t);
-  fs.writeFileSync(path.join(h.root,'status.json'), JSON.stringify({appBackups:{[id]:{lastClean:{sourceFingerprint:'SECRET'}}}}));
+  fs.writeFileSync(path.join(h.root,'status.json'), JSON.stringify({baseline:{sourceFingerprint:'SECRET'},appBackups:{[id]:{lastClean:{sourceFingerprint:'SECRET'}}}}));
   for(const response of [await h.invoke('state:get'),await h.invoke('config:save',h.config),await h.invoke('cloud:check')]){
     assert.doesNotMatch(JSON.stringify(response),/SECRET/);
   }

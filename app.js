@@ -1892,6 +1892,8 @@ function backupView() {
 
 function clearBackupSelection() {
   state.health = null;
+  document.getElementById("health-detail-copy").textContent = "";
+  document.getElementById("latest-attempt").textContent = "";
   state.catalogRequest++;
   state.catalog = null;
   state.lastAttempt = null;
@@ -1909,6 +1911,12 @@ function applyBackupProjection(payload) {
   const destinationId = state.config?.destination?.id;
   const format = state.config?.destination?.backupFormatVersion ?? state.config?.incrementalFormatVersion ?? 1;
   const catalog = payload?.catalog;
+  if (format === 2 && payload?.lastAttempt?.outcome === "verified-unchanged" &&
+      (payload.config?.destination?.volumeUniqueId !== state.config.destination.volumeUniqueId ||
+       JSON.stringify(payload.config?.jobs) !== JSON.stringify(state.config.jobs))) {
+    clearBackupSelection();
+    return false;
+  }
   if (!catalog || catalog.schema !== "datasafe.app-catalog" || catalog.formatVersion !== 1 || catalog.destinationId !== destinationId || catalog.backupFormatVersion !== format) {
     clearBackupSelection();
     return false;
@@ -2196,6 +2204,9 @@ function renderBetaControls() {
         const button = document.createElement("button"); button.type = "button"; button.className = "secondary"; button.textContent = location.label; button.disabled = busy || !desktop || !location.canOpen;
         button.addEventListener("click", () => openBackupLocation(repository.computerId, location.locationId).catch(error => showResultModal({ title: "Browse Needs Attention", message: error.message })));
         const explanation = document.createElement("p"); explanation.className = "hint"; explanation.textContent = location.explanation;
+        if (view.unchanged && !repository.readOnly && !location.partial) {
+          explanation.textContent += " " + view.message + " " + view.backupTimeLabel;
+        }
         row.appendChild(button); row.appendChild(explanation); el.backupLocations.appendChild(row);
       });
     });
@@ -2242,6 +2253,16 @@ function renderStatus() {
   const health = state.health;
   const attempt = projected ? state.lastAttempt : {outcome:state.status.lastBackupResult, attemptedAt:state.status.lastBackupAttemptAt};
   const summary = health ? window.DataSafeBackupView.projectHealth(health, attempt) : projected || protectionSummary(state.status);
+  if (projected && health && attempt?.outcome === "verified-unchanged") {
+    if (projected.unchanged) {
+      summary.message = projected.message + " " + summary.message;
+      summary.last = projected.backupTimeLabel;
+      summary.attempt = projected.message;
+    } else {
+      summary.attempt = projected.message;
+      if (summary.tone === "good") Object.assign(summary, { tone:projected.tone, title:projected.title, message:projected.message });
+    }
+  }
   el.backupStatusCard.dataset.level = health?.level || "";
   document.getElementById("latest-attempt").hidden = !health;
   document.getElementById("health-details").hidden = !health;
@@ -3162,7 +3183,7 @@ async function invokeAction(path, options = {}) {
       state.backupTiming = null;
       if (isIncremental()) {
         const view = backupView();
-        showResultModal({ title: view.title, message: view.message });
+        showResultModal({ title: view.title, message: view.unchanged ? view.message + " " + view.backupTimeLabel : view.message });
         return;
       }
       const success = state.status.lastBackupResult === "success";

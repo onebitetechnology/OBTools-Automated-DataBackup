@@ -22,8 +22,9 @@
     const timing = active && sample.timing;
     const activity = timing?.activity;
     const measured = (phase === "staging" && ["copying", "verifying"].includes(activity)) ||
-      (["scanning", "applying"].includes(phase) && phase === activity);
+      (["scanning", "applying", "checking"].includes(phase) && phase === activity);
     const labels = { starting: "Preparing your backup…", scanning: "Checking files…", staging: "Copying and checking changes…",
+      checking: "Checking the existing backup…",
       copying: timing?.noFilesToCopy ? "No files to copy." : "Copying files…",
       verifying: "Verifying files…", applying: "Saving changes…", complete: "Confirming your backup…",
       "finished-with-issue": "Backup needs attention" };
@@ -37,7 +38,7 @@
     let etaSeconds = null;
     let etaText = ["applying", "complete"].includes(phase) ? "Finishing up…" :
       phase === "finished-with-issue" ? "Check the backup result." : "Calculating backup time…";
-    if (measured && sampled >= started && age >= 0 && age < 30 &&
+    if (measured && phase !== "checking" && sampled >= started && age >= 0 && age < 30 &&
         Number.isSafeInteger(timing.etaSeconds) && timing.etaSeconds > age) {
       etaSeconds = timing.etaSeconds - Math.floor(age);
       const minutes = Math.round(etaSeconds / 60);
@@ -85,7 +86,7 @@
     return current?.connection === "connected" && (!v2 || current.volumeMatch === true) && !current.lastKnown && current.state !== "invalid";
   }
 
-  function projectBackupView({ config, catalog, lastAttempt, activeOperation, meta, health } = {}) {
+  function projectBackupView({ config, catalog, lastAttempt, activeOperation, meta, health, now = Date.now() } = {}) {
     const backupFormatVersion = format(config);
     const destinationId = config?.destination?.id;
     const valid = catalog?.schema === "datasafe.app-catalog" && catalog.formatVersion === 1 && catalog.destinationId === destinationId && catalog.backupFormatVersion === backupFormatVersion;
@@ -120,7 +121,21 @@
     const matches = v2 && connected && saved && own.currentTransactionId === attempt?.transactionId;
     const confirmed = matches && own.state === "committed" && current.state === "committed";
     const summary = confirmed ? scanSummary(attempt) : "";
-    if (attempt?.outcome === "committed") {
+    const verified = Date.parse(attempt?.verifiedAt);
+    const checked = Date.parse(current?.checkedAtUtc);
+    const unchanged = attempt?.outcome === "verified-unchanged" && confirmed && !operation &&
+      own.currentManifestId === attempt.currentManifestId && own.computerId === attempt.computerId &&
+      current.lastKnown === false && verified <= checked && checked <= now &&
+      health?.level === "info" && health.issues.every(issue => issue === "manual") &&
+      Date.parse(health.lastSuccessAt) === verified;
+    if (unchanged) {
+      title = "Backup checked";
+      message = `Checked ${now - verified < 60000 ? "just now" : localTime(attempt.verifiedAt,health.verifiedOffset)} — no changes found.`;
+    } else if (lastAttempt?.outcome === "verified-unchanged") {
+      title = "Backup check needs confirmation";
+      tone = "warning";
+      message = "Refresh backup history to confirm the last check for this drive.";
+    } else if (attempt?.outcome === "committed") {
       if (confirmed && (summary || !attempt.recoveryAction || attempt.recoveryAction === "none")) {
         title = "Your backup is up to date";
         message = summary ? summary.trim() : message;
@@ -168,13 +183,14 @@
     const known = connected || offline ? own : null;
     const completed = localTime(known?.committedAt);
     const created = localTime(known?.backupCreatedAt, known?.createdOffsetMinutes);
-    const backupTimeLabel = completed ? `Completed: ${completed}` : created ? `Backup created: ${created}` : "Time unavailable";
+    const backupTimeLabel = unchanged ? `Last version saved: ${completed || created || "Time unavailable"}` :
+      completed ? `Completed: ${completed}` : created ? `Backup created: ${created}` : "Time unavailable";
     const folder = known?.folderName || known?.computerName || config?.computerName || meta?.computerName;
     const base = (config?.destination?.driveLetter || "?").replace(/:$/, "") + ":\\DataSafe Backups";
     const layout = folder && !/[<>:"/\\|?*\x00-\x1f]/.test(folder) && !/^\.+$/.test(folder)
       ? base + "\\" + folder + "\\Latest Backup" : base;
     return {
-      backupFormatVersion, title, message, tone, backupTimeLabel, repositories,
+      backupFormatVersion, title, message, tone, backupTimeLabel, repositories, unchanged,
       layout,
       countStatus: offline ? "Drive disconnected" : current && !connected ? "Unavailable" : "",
       snapshotCount: v2 ? (saved ? 1 : 0) : (current?.legacySnapshots || []).length,

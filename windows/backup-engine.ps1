@@ -8,9 +8,11 @@ param(
   [switch]$ScheduledAppRun,
   [string]$ScheduledIntentHash,
   [string]$AppOperationId,
-  [string]$VerifyBaseline
+  [string]$VerifyBaseline,
+  [switch]$MeasureBackup
 )
 
+if ($MeasureBackup) { [Console]::WriteLine('__OB_METRICS__:{"ready":true}') }
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
@@ -676,6 +678,7 @@ function Invoke-IncrementalBackup($Config, $Status) {
     }
   }
   Send-DataSafeWork (@{activity='scanning'} + $scanTotals) $reportWork
+  if ($MeasureBackup) { $stageClock = [Diagnostics.Stopwatch]::StartNew() }
   $beforeScan = @(Get-DataSafeSourceEvidence $resolvedJobs)
   $current = New-DataSafeSourceManifest $resolvedJobs $previous -ApplyWorkerExclusions -OnProgress $reportWork
   $afterScan = @(Get-DataSafeSourceEvidence $resolvedJobs)
@@ -683,7 +686,15 @@ function Invoke-IncrementalBackup($Config, $Status) {
     $Status.scanCounts.sourceErrors = 1
     throw 'A protected location changed during the scan. Reconnect the original drive or use Change on the protected item and try again.'
   }
+  if ($MeasureBackup) {
+    $sourceScanMs = $stageClock.ElapsedMilliseconds
+    $stageClock.Restart()
+  }
   $plan = New-DataSafeIncrementalPlan $repo $previous $current $capabilities (Get-DataSafeFreeBytes $repo.Root) -SourceEvidence $afterScan
+  if ($MeasureBackup) {
+    $metrics = @{sourceScanMs=$sourceScanMs;planningMs=$stageClock.ElapsedMilliseconds} + $scanTotals
+    [Console]::WriteLine('__OB_METRICS__:' + (ConvertTo-Json $metrics -Compress))
+  }
   if ($null -ne $plan.ScanCounts) { $Status.scanCounts = $plan.ScanCounts }
   else {
     # A failed comparison can still provide useful scan diagnostics.
@@ -731,8 +742,12 @@ function Invoke-IncrementalBackup($Config, $Status) {
       if ($files -ne $plan.ScanCounts.files -or $files -ne $scanTotals.filesChecked -or $bytes -ne $scanTotals.bytesScanned) {
         throw 'Scan totals do not match the verification baseline.'
       }
+      if ($MeasureBackup) { $stageClock.Restart() }
       Invoke-DataSafeUnchangedVerification $repo $plan $baseline $checkAuthority {
         Write-ProgressMarker checking '' 3 4 'Checking the existing backup.' (@{activity='checking'} + $scanTotals)
+      }
+      if ($MeasureBackup) {
+        [Console]::WriteLine('__OB_METRICS__:' + (ConvertTo-Json @{verificationMs=$stageClock.ElapsedMilliseconds} -Compress))
       }
       # Scheduled catalog inspection treats an active repository lock as recovery.
       if ($ScheduledAppRun) {
