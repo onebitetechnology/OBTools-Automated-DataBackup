@@ -41,13 +41,33 @@ function Get-AppFixtureInventory($Fixture) {
   }
   return (@($rows | Sort-Object) -join "`n")
 }
-function Invoke-AppVerificationWorker($Fixture,$Baseline=$null,[switch]$ExpectFailure) {
+function Invoke-AppVerificationWorker($Fixture,$Baseline=$null,[switch]$ExpectFailure,[hashtable]$Times) {
   $id=[guid]::NewGuid().ToString()
   $options=@('-ManualBetaRun','-AppOperationId',$id)
   if ($Baseline) {
     $options+=@('-VerifyBaseline',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $Baseline -Compress))))
   }
-  $output=& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $Fixture.Bin backup-engine.ps1) -ConfigPath $Fixture.ConfigPath -StatusPath $Fixture.StatusPath @options
+  if ($null -ne $Times) { $options+='-MeasureBackup' }
+  $timer=[Diagnostics.Stopwatch]::StartNew()
+  $output=& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $Fixture.Bin backup-engine.ps1) -ConfigPath $Fixture.ConfigPath -StatusPath $Fixture.StatusPath @options |
+    ForEach-Object {
+      if ($null -ne $Times -and $_.StartsWith('__OB_METRICS__:')) {
+        $elapsed=$timer.ElapsedMilliseconds
+        $metrics=ConvertFrom-Json $_.Substring('__OB_METRICS__:'.Length)
+        foreach ($field in $metrics.PSObject.Properties) {
+          if ($field.Name -eq 'ready') { $Times.workerStartupMs=$elapsed }
+          elseif ($field.Name -in @('filesChecked','bytesScanned','sourceScanMs','planningMs','verificationMs')) {
+            $Times[$field.Name]=$field.Value
+          }
+        }
+      }
+      $_
+    }
+  if ($null -ne $Times) {
+    $Times.workerMs=$timer.ElapsedMilliseconds
+    $Times.latestHashes=@($output -ceq '__READ_LATEST__').Count
+    $Times.sourceHashes=@($output -ceq '__READ_SOURCE__').Count
+  }
   $markers=@($output | Where-Object { $_ -like '__OB_RESULT__:*' })
   if (($LASTEXITCODE -eq 0) -eq [bool]$ExpectFailure -or $markers.Count -ne 1) { throw "Unexpected worker result: $output" }
   $result=ConvertFrom-DataSafeTransactionJson $markers[0].Substring('__OB_RESULT__:'.Length)
@@ -178,13 +198,20 @@ function Get-DataSafeSha256($Path) {
   } finally { Remove-AppFixture $f }
 }
 
-function Invoke-AppCatalog($Fixture,[string]$Action='Inspect',[string]$ComputerId='',[string]$LocationId='',[int]$ExpectedExit=0) {
+function Invoke-AppCatalog($Fixture,[string]$Action='Inspect',[string]$ComputerId='',[string]$LocationId='',[int]$ExpectedExit=0,[hashtable]$Times,[string]$Stage) {
   $start=New-Object Diagnostics.ProcessStartInfo
   $start.FileName=(Get-Process -Id $PID).Path; $start.UseShellExecute=$false; $start.CreateNoWindow=$true
   $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true
   $start.Arguments='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -ConfigPath "{1}" -StatusPath "{2}" -Action {3}' -f (Join-Path $Fixture.Bin 'inspect-backup-catalog.ps1'),$Fixture.ConfigPath,$Fixture.StatusPath,$Action
   if ($ComputerId) { $start.Arguments+=' -ComputerId "'+$ComputerId+'"' }; if ($LocationId) { $start.Arguments+=' -LocationId "'+$LocationId+'"' }
+  if ($null -ne $Times) { $start.Arguments+=' -MeasureBackup' }
+  $timer=[Diagnostics.Stopwatch]::StartNew()
   $p=[Diagnostics.Process]::Start($start); $stdout=$p.StandardOutput.ReadToEnd(); $stderr=$p.StandardError.ReadToEnd(); $p.WaitForExit()
+  if ($null -ne $Times) {
+    $Times[$Stage+'Ms']=$timer.ElapsedMilliseconds
+    $metric=@($stdout -split '\r?\n' | Where-Object { $_ -like '__OB_METRICS__:*catalogMs*' })
+    $Times[$Stage+'CatalogMs']=(ConvertFrom-Json $metric[0].Substring('__OB_METRICS__:'.Length)).catalogMs
+  }
   if ($p.ExitCode -ne $ExpectedExit) { throw "Catalog exit $($p.ExitCode), expected $ExpectedExit : $stderr $stdout" }
   $markers=@($stdout -split '\r?\n' | Where-Object { $_.StartsWith('__OB_RESULT__:') })
   if ($markers.Count -ne 1) { throw "Expected exactly one result marker: $stdout $stderr" }

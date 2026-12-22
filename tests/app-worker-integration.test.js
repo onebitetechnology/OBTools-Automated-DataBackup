@@ -124,8 +124,9 @@ test('actual copied worker connects to the app service', { timeout: 1200000, ski
     now+=2*86400000;
     await controller.tick();
     const {operationId,scheduledIntentHash}=request;
-    const run=(selected,digest=scheduledIntentHash)=>h.script('backup-engine.ps1',selected,['-ScheduledAppRun','-AppOperationId',operationId,
-      ...(digest?['-ScheduledIntentHash',digest]:[])]);
+    const run=(selected,digest=scheduledIntentHash,baseline)=>h.script('backup-engine.ps1',selected,['-ScheduledAppRun','-AppOperationId',operationId,
+      ...(digest?['-ScheduledIntentHash',digest]:[]),
+      ...(baseline?['-VerifyBaseline',Buffer.from(JSON.stringify(baseline)).toString('base64')]:[])]);
     return { run, config, lastClean, state, persist };
   }
   await t.test('ScheduledOnlyExistingVerifiedRepository', async () => {
@@ -174,6 +175,19 @@ test('actual copied worker connects to the app service', { timeout: 1200000, ski
     await h.confirm(back);
     assert.equal(back.lastAttempt.scanCounts.moved,1);
     assert.deepEqual(h.latestBytes(),h.sourceBytes());
+  });
+  await t.test('ScheduledOptInChecksWithoutCreatingVersion', async () => {
+    const { run, config, lastClean } = await prepareScheduled();
+    const { transactionId, currentManifestId, computerId, folderName, volumeUniqueId, sourceFingerprint } = lastClean;
+    const baseline = { transactionId, currentManifestId, computerId, folderName, volumeUniqueId, sourceFingerprint };
+    const before = h.inventory(h.drive);
+    const result = (await run(config, undefined, baseline)).data;
+    assert.equal(result.outcome, 'verified-unchanged', result.message);
+    assert.equal(result.transactionId, transactionId);
+    assert.equal(result.fullTreeVerified, true);
+    assert.equal(result.filesVerified, 4);
+    assert.equal(result.copyBytes, 0);
+    assert.deepEqual(h.inventory(h.drive), before);
   });
   await t.test('ScheduledUnchangedCopiesNothing', async () => {
     const { run, config } = await prepareScheduled();
