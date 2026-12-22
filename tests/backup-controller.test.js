@@ -95,6 +95,29 @@ test('durable scheduled verification settles once after restart and retains the 
   assert.deepEqual(f.alerts,[]);
 });
 
+for(const change of ['stale','future','format','creation time','missing time']) {
+  test('restart retains pending verification on contradictory catalog: '+change,async()=>{
+    const f=await interruptedSettlement();
+    const refresh=f.ports.catalogReader.refresh;
+    f.ports.catalogReader.refresh=()=>{
+      const view=refresh();
+      if(change==='stale') view.checkedAtUtc=new Date(f.now-1).toISOString();
+      if(change==='future') view.checkedAtUtc=new Date(f.now+1).toISOString();
+      if(change==='format') view.backupFormatVersion=1;
+      if(change==='creation time') view.repositories[0].committedAt=new Date(f.now).toISOString();
+      if(change==='missing time') delete view.checkedAtUtc;
+      return view;
+    };
+    f.restart();
+    assert.equal((await f.c.tick()).missed,true);
+    assert.ok(f.state.journal.pending);
+    f.ports.catalogReader.refresh=()=>({...refresh(),checkedAtUtc:new Date(f.now).toISOString().replace('Z','1234Z')});
+    assert.equal((await f.c.tick()).missed,false);
+    assert.equal(f.state.journal.pending,undefined);
+    assert.equal(f.calls.length,1);
+  });
+}
+
 test('missing, stale, manual or differently approved evidence leaves scheduled work missed',async()=>{
   for(const change of ['missing','operation','manifest','approval','config','manual','scan','attemptedAt','task']){
     const f=await interruptedSettlement();

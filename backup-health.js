@@ -83,7 +83,7 @@ function failure(code) {
   return 'failed';
 }
 
-function checkRepository({ config, catalog, lastClean, enrollment }, automatic) {
+function checkRepository({ config, catalog, lastClean, enrollment, now }, automatic) {
   if (catalog?.connection === 'disconnected') return 'offline';
   if (catalog?.volumeMatch === false) return 'wrong-drive';
   if (catalog?.state === 'recovery-required') return 'interrupted';
@@ -104,6 +104,12 @@ function checkRepository({ config, catalog, lastClean, enrollment }, automatic) 
       !matches(lastClean) || (automatic && !matches(enrollment))) return 'setup';
   if (!repo.currentTransactionId || repo.currentTransactionId !== lastClean.transactionId ||
       !repo.currentManifestId || repo.currentManifestId !== lastClean.currentManifestId) return 'integrity';
+  if (lastClean.outcome === 'verified-unchanged') {
+    const checked = timestamp(catalog.checkedAtUtc, now);
+    if (catalog.backupFormatVersion !== 2 || catalog.lastKnown !== false || repo.ownedByCurrentComputer !== true ||
+        checked == null || checked < Date.parse(lastClean.verifiedAt) ||
+        (repo.committedAt ?? null) !== lastClean.committedAt) return 'integrity';
+  }
   return null;
 }
 
