@@ -574,12 +574,19 @@ test('dashboard shows a checked date and original version, not stale success aft
   await settle();
   assert.match(h.node('latest-attempt').textContent,/checked just now.*no changes found/i);
   assert.match(h.node('last-backup').textContent,/last version saved/i);
-  h.context.stale = structuredClone(f);
-  h.run("state.config.jobs=[{id:'other',enabled:true}]; applyBackupProjection(stale); renderStatus()");
-  assert.doesNotMatch(h.node('health-detail-copy').textContent,/no changes found/i);
-  h.run("state.config.jobs=[]; applyBackupProjection(stale); renderStatus()");
-  h.run("state.config.destination.volumeUniqueId='replacement'; applyBackupProjection(stale); renderStatus()");
-  assert.doesNotMatch(h.node('health-detail-copy').textContent,/no changes found/i);
+  for (const change of ["state.config.jobs=[{id:'other',enabled:true}]", "state.config.destination.volumeUniqueId='replacement'"]) {
+    assert.match(h.node('protection-message').textContent,/no changes found/i);
+    assert.ok(h.node('backup-locations').children.length);
+    h.run(change);
+    await h.run('refreshBackupCatalog()');
+    assert.doesNotMatch(h.node('health-detail-copy').textContent,/no changes found/i);
+    assert.doesNotMatch(h.node('protection-message').textContent,/no changes found/i);
+    assert.doesNotMatch(h.node('last-backup').textContent,/last version saved/i);
+    assert.notEqual(h.node('backup-status-card').dataset.level,'info');
+    assert.equal(h.node('backup-locations').children.length,0);
+    h.run("state.config.jobs=[]; state.config.destination.volumeUniqueId='volume-A'");
+    await h.run('refreshBackupCatalog()');
+  }
   f.config.destination.volumeUniqueId = 'different';
   f.catalog.volumeMatch = false;
   const swapped = renderer(f);

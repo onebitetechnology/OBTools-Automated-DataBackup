@@ -1958,8 +1958,11 @@ async function refreshBackupCatalog({ force = true } = {}) {
     if (state.catalog?.destinationId !== state.config?.destination?.id) clearBackupSelection();
     return;
   }
-  if (!applyBackupProjection(payload)) return;
-  state.status = normalizeStatus(payload.status || state.status);
+  if (applyBackupProjection(payload)) {
+    state.status = normalizeStatus(payload.status || state.status);
+  }
+  // A rejected projection clears the selection; repaint stale success and
+  // browse controls immediately even though we cannot use its status.
   renderStatus();
   renderStorageAnalysis();
 }

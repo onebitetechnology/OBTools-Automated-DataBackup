@@ -3,6 +3,7 @@ const { createBackupController } = require("./backup-controller");
 const { assessHealth, legacyStatusMatches } = require("./backup-health");
 const { automationStore, healthTasks, serializeReader, startHealthRuntime, createAlerts } = require("./health-runtime");
 const crypto = require("crypto");
+const { AsyncLocalStorage } = require("node:async_hooks");
 const fs = require("fs");
 const os = require("os");
 const {createCustomerCare, contactsFor} = require('./customer-care');
@@ -1558,12 +1559,22 @@ function simulateAction(scriptName, extraScriptArgs = []) {
   return { ok: true, message: `Preview mode: simulated ${scriptName}.` };
 }
 
-function recordBackupMetrics(values) {
+// Keep parallel dashboard reads out of the backup's ordered inspections.
+// Each record is a single operation, without any customer or device IDs.
+const backupMetrics = new AsyncLocalStorage();
+async function measureOperation(action) {
+  const record = { inspections: [] };
+  try { return await backupMetrics.run(record, action); }
+  finally { writeLauncherLog('Backup metrics: ' + JSON.stringify(record)); }
+}
+
+function recordBackupMetrics(values, target = backupMetrics.getStore()) {
+  if (!target) return;
   const fields = ['launchMs','inspectionMs','catalogMs','sourceScanMs','planningMs','verificationMs',
     'filesChecked','bytesScanned','confirmationMs','operationMs','uiCompletionMs'];
   const metrics = Object.fromEntries(fields.filter(k => Number.isSafeInteger(values?.[k]) && values[k] >= 0)
     .map(k => [k,values[k]]));
-  if (Object.keys(metrics).length) writeLauncherLog('Backup metrics: ' + JSON.stringify(metrics));
+  Object.assign(target, metrics);
 }
 
 function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
@@ -1621,6 +1632,7 @@ function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
     const progressPrefix = "__OB_PROGRESS__:";
     const resultPrefix = "__OB_RESULT__:";
     const metricsPrefix = "__OB_METRICS__:";
+    const measurement = options.measurement || backupMetrics.getStore();
     let launched;
 
     const handleOutputChunk = (chunk, state, scriptForLog) => {
@@ -1637,7 +1649,7 @@ function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
         if (line.startsWith(metricsPrefix)) {
           try {
             const metrics = JSON.parse(line.slice(metricsPrefix.length));
-            recordBackupMetrics(metrics.ready === true ? { launchMs: Date.now() - launched } : metrics);
+            recordBackupMetrics(metrics.ready === true ? { launchMs: Date.now() - launched } : metrics, measurement);
           } catch { /* Optional diagnostics never enter worker messages. */ }
           continue;
         }
@@ -1845,8 +1857,12 @@ async function inspectAppCatalog(action, config, identifiers = {}) {
     if (identifiers.computerId) args.push('-ComputerId', identifiers.computerId);
     if (identifiers.locationId) args.push('-LocationId', identifiers.locationId);
     const start = Date.now();
-    const result = await runPowerShell('inspect-backup-catalog.ps1', args, { configPath, onProgress: () => {} });
-    recordBackupMetrics({ inspectionMs: Date.now() - start });
+    const measurement = {};
+    const record = backupMetrics.getStore();
+    record?.inspections.push(measurement);
+    const result = await runPowerShell('inspect-backup-catalog.ps1', args, { configPath, measurement, onProgress: () => {} });
+    recordBackupMetrics({ inspectionMs: Date.now() - start }, measurement);
+    if (!record) writeLauncherLog('Backup metrics: ' + JSON.stringify({ inspections:[measurement] }));
     if (!result.ok || !result.data || result.data.error) throw new Error('Read-only catalog request could not be validated.');
     return result.data;
   });
@@ -1909,7 +1925,10 @@ function openGuidance(channel) {
 }
 const alerts = createAlerts(Notification, () => openGuidance('health:guide'));
 const backupController = createBackupController({
-  service: backupService,
+  service: {
+    ...backupService,
+    runScheduled: (...args) => measureOperation(() => backupService.runScheduled(...args))
+  },
   now: () => new Date(),
   readConfig: () => readJson(dataPaths().configPath),
   readStatus: () => readJson(dataPaths().statusPath),
@@ -2755,11 +2774,13 @@ ipcMain.handle("restore:run", (_event, payload = {}) => withMainBackupOperation(
 
 ipcMain.handle("backup:run", (_event, options = {}) => withMainBackupOperation(async () => {
   if (getBackupFormat(readJson(dataPaths().configPath)) === 2) {
-    const projection = await backupService.runBackup({ allowNewDestination: options?.allowNewDestination === true || options?.forceNewDestination === true });
-    const start = Date.now();
-    const response = await appStateWithBackup(projection);
-    recordBackupMetrics({ uiCompletionMs:Date.now() - start });
-    return response;
+    return measureOperation(async () => {
+      const projection = await backupService.runBackup({ allowNewDestination: options?.allowNewDestination === true || options?.forceNewDestination === true });
+      const start = Date.now();
+      const response = await appStateWithBackup(projection);
+      recordBackupMetrics({ uiCompletionMs:Date.now() - start });
+      return response;
+    });
   }
   writeLauncherLog("IPC backup:run received.");
   writeRuntimeLog("Backup run requested.");

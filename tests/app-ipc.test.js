@@ -82,7 +82,7 @@ function harness(t, v2 = true) {
       if (action === 'Inspect' && context.fresh) {
         data.checkedAtUtc = new Date().toISOString();
         data.repositories[0].folderName='repo';
-        child.stdout.emit('data', Buffer.from('__OB_METRICS__:{"catalogMs":14}\n'));
+        child.stdout.emit('data', Buffer.from('__OB_METRICS__:{"catalogMs":'+(context.catalogMs || 14)+'}\n'));
       }
       child.stdout.emit('data', Buffer.from('__OB_RESULT__:' + JSON.stringify(data) + '\n')); child.emit('close', code);
     }); return child;
@@ -123,10 +123,22 @@ test('live adapter logs only aggregate timing fields and hides private verificat
     baseline:{sourceFingerprint:'SECRET',currentManifestId:'hash',computerId:'pc'}}})`, h.context);
   assert.doesNotMatch(JSON.stringify(projected),/SECRET/);
   assert.equal(projected.lastAttempt.currentManifestId,'hash');
-  await h.invoke('backup:run');
+  h.context.fresh = true;
+  const worker = h.hold('backup-engine.ps1');
+  const pending = h.invoke('backup:run');
+  await worker.started;
+  h.context.catalogMs = 777;
+  await h.invoke('backups:refresh');
+  h.context.catalogMs = 17;
+  worker.release();
+  await pending;
   const metrics = fs.readFileSync(path.join(h.root,'obtools-launcher.log'),'utf8').split('\n').filter(line=>line.includes('Backup metrics:'));
-  const data = Object.assign({},...metrics.map(line=>JSON.parse(line.split('Backup metrics: ')[1])));
-  for(const field of ['launchMs','inspectionMs','confirmationMs','operationMs','uiCompletionMs']) assert.ok(data[field]>=0,field);
+  const records = metrics.map(line=>JSON.parse(line.split('Backup metrics: ')[1]));
+  const data = records.find(record=>record.operationMs !== undefined);
+  assert.deepEqual(data.inspections.map(read=>read.catalogMs),[14,undefined,17]);
+  assert.ok(data.inspections.every(read=>read.inspectionMs>=0));
+  assert.ok(records.some(record=>record !== data && record.inspections?.[0]?.catalogMs===777));
+  for(const field of ['launchMs','confirmationMs','operationMs','uiCompletionMs']) assert.ok(data[field]>=0,field);
   assert.equal(data.sourceScanMs,11);
   assert.equal(data.planningMs,3);
   assert.equal(data.verificationMs,9);
