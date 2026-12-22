@@ -115,7 +115,8 @@ test('500 MB bursty USB copy settles near sustained speed and budgets independen
     }
   }
   const verify = await run.send(5, 'verifying', 0, 500 * MB);
-  assert.ok(verify.etaSeconds >= 45 && verify.etaSeconds < 80);
+  // The 45-second final checks alone must not satisfy the read budget.
+  assert.ok(verify.etaSeconds > 45 && verify.etaSeconds < 80);
   await run.send(4, 'applying');
   await run.finish('committed', 56);
   const repeat = await f.start();

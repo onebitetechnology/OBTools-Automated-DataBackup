@@ -457,6 +457,33 @@ test('manual incremental start saves only edited plans before dispatch', async (
   assert.deepEqual(h.calls.slice(1), [['save', 'C:/edited'], ['backup']]);
 });
 
+test('reverting a source after a rejected write re-saves the displayed plan before backup', async () => {
+  const f = fixture();
+  f.config.jobs = [{ id: 'sample', name: 'Sample', type: 'folder', path: 'C:/sample', enabled: true }];
+  const h = renderer(f); await settle();
+  const save = h.api.saveConfig, backup = h.api.runBackup;
+  let diskSource = 'C:/sample';
+  h.api.saveConfig = async config => {
+    diskSource = config.jobs[0].path;
+    if (diskSource === 'C:/edited') throw new Error('Post-write refresh failed');
+    return save(config);
+  };
+  const sources = [];
+  h.api.runBackup = async (...args) => {
+    sources.push(diskSource);
+    return backup(...args);
+  };
+  const button = h.node('save-config');
+  h.run("state.config.jobs[0].path = 'C:/edited'; renderJobs()");
+  await assert.rejects(button.click(), /Post-write refresh failed/);
+  h.run("state.config.jobs[0].path = 'C:/sample'; renderJobs()");
+  const retryEnabled = !button.disabled;
+  await h.run("invokeAction('/api/run-backup')");
+  assert.deepEqual(sources, ['C:/sample']);
+  assert.equal(retryEnabled, true);
+  assert.equal(button.disabled, true);
+});
+
 test('renderer stale refresh cannot import a catalog after selection changes', async () => {
   const h = renderer(); await settle(); let resolve;
   h.api.refreshBackups = () => new Promise(r => { resolve = r; });

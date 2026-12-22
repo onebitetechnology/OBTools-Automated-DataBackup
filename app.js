@@ -2221,7 +2221,7 @@ async function enrollIncrementalTest() {
       showResultModal({ title: "Save Before Enrollment", message: "Save your backup items and settings before starting the incremental beta test. No settings were saved and enrollment has not started." });
       return;
     }
-    const payload = await request("/api/enroll-incremental", { method: "POST", body: JSON.stringify({ destinationId, confirmedManualTesting: true, confirmedLimitations: true }) });
+    const payload = await postConfigChange("/api/enroll-incremental", { destinationId, confirmedManualTesting: true, confirmedLimitations: true });
     if (state.config.destination.id !== destinationId) return;
     clearBackupSelection();
     state.config = normalizeConfig(payload.config); state.status = normalizeStatus(payload.status);
@@ -2640,6 +2640,15 @@ function renderHeaderBranding() {
 
 let savedSettings = null;
 let savingSettings = false;
+const unconfirmedSettings = Symbol("unconfirmed settings");
+
+function postConfigChange(url, config) {
+  // A write can reach disk even if the response fails. Unlike initial load
+  // (null), this must allow retries and never match a serialized draft.
+  savedSettings = unconfirmedSettings;
+  updateSaveButton();
+  return request(url, { method: "POST", body: JSON.stringify(config) });
+}
 
 function updateSaveButton() {
   el.saveConfig.disabled = savedSettings === null || savingSettings || state.actionInFlight ||
@@ -2955,10 +2964,7 @@ async function saveConfig(showAutomationPrompt = true, options = {}) {
     throw new Error("Backup setup needs attention.");
   }
 
-  const payload = await request("/api/config", {
-    method: "POST",
-    body: JSON.stringify(state.config)
-  });
+  const payload = await postConfigChange("/api/config", state.config);
   state.config = normalizeConfig(payload.config);
   state.status = normalizeStatus(payload.status);
   state.meta = payload.meta || state.meta;
@@ -2987,10 +2993,7 @@ async function acceptTerms() {
   };
   state.config.terms.acceptedAt = new Date().toISOString();
   state.config.terms.acceptedVersion = state.config.terms.version;
-  const payload = await request("/api/config", {
-    method: "POST",
-    body: JSON.stringify(state.config)
-  });
+  const payload = await postConfigChange("/api/config", state.config);
     state.config = normalizeConfig(payload.config);
     state.status = normalizeStatus(payload.status);
     state.meta = payload.meta || state.meta;
