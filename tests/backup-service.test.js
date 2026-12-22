@@ -119,6 +119,25 @@ test('checking progress publishes counts without training ETA; confirmation has 
   assert.deepEqual(records,[{confirmationMs:0,operationMs:0}]);
 });
 
+test('real catalog reader cannot substitute its clock for missing postflight evidence', async () => {
+  const f = await verificationFixture();
+  const read = f.ports.catalogReader.refresh;
+  let finished = false;
+  f.mutate = () => { finished = true; };
+  f.ports.catalogReader = require('../backup-catalog').createBackupCatalogReader({
+    now: f.ports.now,
+    async runReadOnly(action, config) {
+      const catalog = await read(config);
+      if (finished) delete catalog.checkedAtUtc;
+      return catalog;
+    }
+  });
+  const after = await f.service().runBackup();
+  assert.deepEqual(f.workerCalls.at(-1).verifyBaseline, f.baseline);
+  assert.equal(after.lastAttempt.outcome, 'failed');
+  assert.deepEqual(after.lastClean, f.before.lastClean);
+});
+
 test('verification must follow preflight inspection, not merely operation start', async () => {
   const f = await verificationFixture();
   let time = Date.parse(f.now)-100;

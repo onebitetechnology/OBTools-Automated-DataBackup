@@ -10,6 +10,7 @@ function Assert-Sample($Sample,$Verify,$Count,$Bytes) {
   $r=$Sample.result
   if (!$r.freshScan -or $r.copyBytes -ne 0 -or $r.scanCounts.unchanged -ne $Count -or
       !$Sample.restoreParity -or $Sample.sourceHashes -ne $Count -or
+      $Sample.times.distinctSourceHashes -ne $Count -or $Sample.times.distinctLatestHashes -ne $Count -or
       $Sample.times.filesChecked -ne $Count -or $Sample.times.bytesScanned -ne $Bytes) {
     throw 'Incomplete source scan, unexpected copy, or restore mismatch.'
   }
@@ -80,10 +81,17 @@ function Initialize-Sample($F,$Case) {
   # Each measured worker starts fresh. Count completed hashes, not progress events.
   [IO.File]::AppendAllText($app,({
     $script:hashFile=(Get-Command Get-DataSafeSha256).ScriptBlock
+    $script:seenFiles=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     function Get-DataSafeSha256($Path) {
       $digest=& $script:hashFile $Path
-      if ($Path -like '*\Latest Backup\*') { [Console]::WriteLine('__READ_LATEST__') }
-      elseif ($Path -like '*\datasafe-app-*\source\*') { [Console]::WriteLine('__READ_SOURCE__') }
+      if ($Path -like '*\Latest Backup\*') {
+        [Console]::WriteLine('__READ_LATEST__')
+        if ($script:seenFiles.Add([IO.Path]::GetFullPath($Path))) { [Console]::WriteLine('__FIRST_LATEST__') }
+      }
+      elseif ($Path -like '*\datasafe-app-*\source\*') {
+        [Console]::WriteLine('__READ_SOURCE__')
+        if ($script:seenFiles.Add([IO.Path]::GetFullPath($Path))) { [Console]::WriteLine('__FIRST_SOURCE__') }
+      }
       $digest
     }
   }).ToString())

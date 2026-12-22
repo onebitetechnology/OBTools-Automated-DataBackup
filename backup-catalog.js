@@ -49,7 +49,7 @@ function createBackupCatalogReader({ inspectLegacy, runReadOnly, now = () => new
         repo.capabilities.automaticRetention = false;
       }
     }
-    result.checkedAtUtc ||= now().toISOString();
+    if (ctx.format === 1) result.checkedAtUtc ||= now().toISOString();
     return result;
   }
 

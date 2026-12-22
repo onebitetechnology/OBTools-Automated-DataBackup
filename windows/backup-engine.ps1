@@ -855,7 +855,8 @@ try {
   if ($script:effectiveFormat -eq 2) {
     Set-BackupEvidenceOwner $status
     Invoke-IncrementalBackup $config $status
-    Write-Json $StatusPath $status
+    # Only the desktop can publish unchanged evidence after independent confirmation.
+    if (!(Get-DataSafeProperty $status 'fullTreeVerified' $false)) { Write-Json $StatusPath $status }
     Write-ProgressMarker -Phase 'complete' -JobName '' -Step 4 -TotalSteps 4 -Detail $status.lastBackupMessage
     Write-Output $status.lastBackupMessage
     if ($script:appRequest) {

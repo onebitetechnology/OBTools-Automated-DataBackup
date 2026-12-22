@@ -573,6 +573,14 @@ test('dashboard shows a checked date and original version, not stale success aft
   const h = renderer(f);
   await settle();
   assert.match(h.node('latest-attempt').textContent,/checked just now.*no changes found/i);
+  let expire;
+  h.context.setTimeout = (fn, ms) => { if (ms > 0 && ms <= 60000) expire = fn; return 1; };
+  h.run('renderStatus()');
+  assert.equal(typeof expire, 'function');
+  h.context.Date = class extends Date { static now() { return Date.parse(verifiedAt) + 60001; } };
+  expire();
+  assert.doesNotMatch(h.node('latest-attempt').textContent,/just now/i);
+  assert.doesNotMatch(h.node('protection-message').textContent,/just now/i);
   assert.match(h.node('last-backup').textContent,/last version saved/i);
   for (const change of ["state.config.jobs=[{id:'other',enabled:true}]", "state.config.destination.volumeUniqueId='replacement'"]) {
     assert.match(h.node('protection-message').textContent,/no changes found/i);

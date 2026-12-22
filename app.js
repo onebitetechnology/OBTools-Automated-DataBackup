@@ -2251,8 +2251,13 @@ async function openBackupLocation(computerId, locationId) {
   if (!result.opened) throw new Error(result.message || "The backup location could not be validated. Refresh and try again.");
 }
 
+let checkedLabelTimer;
 function renderStatus() {
   const projected = isIncremental() ? backupView() : null;
+  clearTimeout(checkedLabelTimer);
+  if (projected?.justNowUntil) {
+    checkedLabelTimer = setTimeout(renderStatus, Math.max(1, projected.justNowUntil - Date.now()));
+  }
   const health = state.health;
   const attempt = projected ? state.lastAttempt : {outcome:state.status.lastBackupResult, attemptedAt:state.status.lastBackupAttemptAt};
   const summary = health ? window.DataSafeBackupView.projectHealth(health, attempt) : projected || protectionSummary(state.status);

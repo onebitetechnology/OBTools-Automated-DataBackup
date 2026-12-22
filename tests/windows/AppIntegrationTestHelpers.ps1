@@ -67,6 +67,8 @@ function Invoke-AppVerificationWorker($Fixture,$Baseline=$null,[switch]$ExpectFa
     $Times.workerMs=$timer.ElapsedMilliseconds
     $Times.latestHashes=@($output -ceq '__READ_LATEST__').Count
     $Times.sourceHashes=@($output -ceq '__READ_SOURCE__').Count
+    $Times.distinctLatestHashes=@($output -ceq '__FIRST_LATEST__').Count
+    $Times.distinctSourceHashes=@($output -ceq '__FIRST_SOURCE__').Count
   }
   $markers=@($output | Where-Object { $_ -like '__OB_RESULT__:*' })
   if (($LASTEXITCODE -eq 0) -eq [bool]$ExpectFailure -or $markers.Count -ne 1) { throw "Unexpected worker result: $output" }
@@ -98,6 +100,11 @@ $script:fixtureHash=(Get-Command Get-DataSafeSha256).ScriptBlock
 function Get-DataSafeSha256($Path) {
   if ($Path -like '*\Latest Backup\*') {
     [IO.File]::AppendAllText((Join-Path $PSScriptRoot reads.txt),'x')
+    $pending=Join-Path $PSScriptRoot pending-status.json
+    if ([IO.File]::Exists($pending)) {
+      [IO.File]::Copy($pending,(Join-Path $PSScriptRoot '../status.json'),$true)
+      [IO.File]::Delete($pending)
+    }
     $swap=Join-Path $PSScriptRoot swap
     if ([IO.File]::Exists($swap)) {
       # Simulate the original volume losing its open handle and another
@@ -113,7 +120,12 @@ function Get-DataSafeSha256($Path) {
 }
 '@)
     $before=Get-AppFixtureInventory @{Root=$f.Destination}
+    $pending=Join-Path $f.Bin pending-status.json
+    $status.appBackups[$f.Config.destination.id].lastAttempt=@{outcome='committed-with-warning'}
+    Write-DataSafeJson $pending $status
+    $expectedStatus=[IO.File]::ReadAllText($pending)
     $result=Invoke-AppVerificationWorker $f $baseline
+    if ([IO.File]::ReadAllText($f.StatusPath) -cne $expectedStatus) { throw 'Worker overwrote newer warning during verification.' }
     if ($result.outcome -cne 'verified-unchanged' -or !$result.freshScan -or !$result.fullTreeVerified -or !$result.verifiedAt -or
         $result.copyBytes -ne 0 -or $result.filesVerified -ne 4 -or $result.bytesVerified -ne 40 -or
         $result.transactionId -cne $commit.transactionId -or $result.baseline.currentManifestId -cne $baseline.currentManifestId -or
