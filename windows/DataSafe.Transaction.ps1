@@ -586,6 +586,54 @@ function Complete-DataSafeHolding($Owner,[scriptblock]$AfterOperation) {
   }
 }
 
+function Test-DataSafeUnchangedPlan($Plan) {
+  $prior=$Plan.PreviousManifest
+  $current=$Plan.CurrentManifest
+  $counts=$Plan.ScanCounts
+  if ($null -eq $prior -or $Plan.BlockingErrors.Count -or $Plan.DeletionReviewRequired -or
+      $Plan.Operations.Count -or $Plan.StageBytes -or $prior.sourceErrors.Count -or $current.sourceErrors.Count -or
+      $counts.sourceErrors -or $counts.added -or $counts.contentChanged -or $counts.metadataChanged -or
+      $counts.moved -or $counts.unchanged -ne $counts.files -or
+      $counts.files+$counts.directories -ne $current.entries.Count -or
+      $Plan.sourceEvidence.Count -ne $current.sources.Count) { return $false }
+  # Validated manifests have canonical ordering. Compare all fields of both
+  # inventories, including empty directories, source roots and portable metadata.
+  foreach ($field in @('sources','entries')) {
+    if (![StringComparer]::Ordinal.Equals((ConvertTo-Json -InputObject $prior.$field -Depth 8 -Compress),
+                                        (ConvertTo-Json -InputObject $current.$field -Depth 8 -Compress))) { return $false }
+  }
+  return [StringComparer]::Ordinal.Equals((ConvertTo-Json -InputObject $Plan.priorEvidence -Compress),
+                                         (ConvertTo-Json -InputObject $Plan.sourceEvidence -Compress))
+}
+
+function Invoke-DataSafeUnchangedVerification($Repository,$Plan,$Baseline,[scriptblock]$CheckAuthority,[scriptblock]$OnChecking) {
+  $path=Join-Path $Repository.MetadataRoot 'operation.lock'
+  Assert-DataSafeNoReparsePath $path
+  if (Test-DataSafeFile $path) { throw 'Repository requires review before verification.' }
+  $lock=ConvertTo-DataSafeExtendedPath $path
+  $handle=Acquire-DataSafeOperationLock $lock
+  try {
+    foreach ($phase in @('before','after')) {
+      & $CheckAuthority
+      $repo=Read-DataSafeRepository $Repository.Root
+      $pointer=Read-DataSafeCurrentPointer $repo
+      if (!$pointer -or $pointer.transactionId -cne $Baseline.transactionId -or
+          ('sha256:'+$pointer.sha256) -cne $Baseline.currentManifestId -or $repo.ComputerId -cne $Baseline.computerId -or
+          [IO.Path]::GetFileName($repo.Root) -cne $Baseline.folderName) { throw 'Verification baseline changed.' }
+      Assert-DataSafePriorEvidence $repo $Plan $pointer
+      Assert-DataSafeLiveEvidence $Plan.sourceEvidence
+      Assert-DataSafeTransactionSelections $Plan
+      $pending=Get-DataSafePendingTransactionEvidence $repo
+      if ($pending.Pending.Count -or $pending.Warnings.Count) { throw 'Repository requires review.' }
+      if ($phase -eq 'before') {
+        $tx=Read-DataSafeTransaction (Join-Path $repo.TransactionRoot ($pointer.transactionId+'.json'))
+        & $OnChecking
+        Assert-DataSafeTransactionTree $repo $Plan.PreviousManifest -Metadata -TimestampToleranceTicks $tx.timestampToleranceTicks
+      }
+    }
+  } finally { Release-DataSafeOperationLock $handle $lock }
+}
+
 function New-DataSafeTransaction($Repository, $Plan) {
   $transaction=ConvertTo-DataSafePlannedTransaction $Repository $Plan
   $repo=Read-DataSafeRepository $transaction.repositoryRoot

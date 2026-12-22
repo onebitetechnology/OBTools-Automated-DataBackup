@@ -199,6 +199,28 @@ function Get-DataSafeSourceEvidence($Jobs) {
   }
 }
 
+function Assert-DataSafeVerificationAuthority($Config,$Snapshot,$StatusFile,$Baseline,$Repository) {
+  $local=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($StatusFile))
+  $identity=Join-Path $local incremental-computer-id.json
+  foreach ($path in @($identity,$StatusFile,$Snapshot,(Join-Path $local config.json))) { Assert-DataSafeNoReparsePath $path }
+  $owner=Read-DataSafeRepositoryJson $identity
+  Assert-DataSafeIdentitySchema $owner 1
+  $dest=$Config.destination
+  $root=Resolve-DataSafeDestination $dest
+  Assert-DataSafeAppDestination $Config (Get-DataSafeAppVolumeUniqueId $root) $true
+  $clean=(Read-Json $StatusFile).appBackups.PSObject.Properties[$dest.id].Value.lastClean
+  if (!$clean.verifiedAt -or $clean.destinationId -cne $dest.id -or $dest.volumeUniqueId -cne $Baseline.volumeUniqueId -or
+      $owner.computerId -cne $Baseline.computerId -or $Repository.ComputerId -cne $owner.computerId -or
+      $Repository.Root -cne (Join-Path (Join-Path $root 'DataSafe Backups') $Baseline.folderName)) { throw 'Verification owner or drive changed.' }
+  foreach ($field in $Baseline.PSObject.Properties.Name) {
+    if ($clean.$field -isnot [string] -or $clean.$field -cne $Baseline.$field) { throw 'Clean baseline changed.' }
+  }
+  $expected=ConvertTo-Json $Config -Depth 100 -Compress
+  foreach ($path in @($Snapshot,(Join-Path $local config.json))) {
+    if (![StringComparer]::Ordinal.Equals($expected,(ConvertTo-Json (Read-Json $path) -Depth 100 -Compress))) { throw 'Verification configuration changed.' }
+  }
+}
+
 function Write-DataSafeAppBackupResult([string]$OperationId, $DestinationId, [string]$Outcome, $Status, [string]$Message) {
   $parsedId = [guid]::Empty
   $correlation = if ([guid]::TryParseExact($OperationId, 'D', [ref]$parsedId) -and $parsedId -ne [guid]::Empty) { $OperationId } else { $null }
@@ -206,6 +228,7 @@ function Write-DataSafeAppBackupResult([string]$OperationId, $DestinationId, [st
   $counts = Get-DataSafeProperty $Status 'scanCounts'
   $failureCode = switch ($Outcome) {
     'committed' { $null }
+    'verified-unchanged' { $null }
     'committed-with-warning' { 'warning' }
     'blocked' { 'blocked' }
     'busy' { 'busy' }
@@ -225,6 +248,9 @@ function Write-DataSafeAppBackupResult([string]$OperationId, $DestinationId, [st
     scanCounts=(Get-DataSafeProperty $Status 'scanCounts'); copyBytes=(Get-DataSafeProperty $Status 'copyBytes')
     historyCounts=(Get-DataSafeProperty $Status 'historyCounts'); warnings=@(Get-DataSafeProperty $Status 'warnings' @())
     message=$Message
+  }
+  if ($Outcome -ceq 'verified-unchanged') {
+    foreach ($name in @('baseline','fullTreeVerified','filesVerified','bytesVerified')) { $result[$name]=$Status.$name }
   }
   # Qualified metadata has no actual commit timestamp. Neither the current
   # wall clock nor manifest creation/mtime is evidence of that unavailable time.

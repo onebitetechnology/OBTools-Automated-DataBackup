@@ -41,6 +41,124 @@ function Get-AppFixtureInventory($Fixture) {
   }
   return (@($rows | Sort-Object) -join "`n")
 }
+function Invoke-AppVerificationWorker($Fixture,$Baseline=$null,[switch]$ExpectFailure) {
+  $id=[guid]::NewGuid().ToString()
+  $options=@('-ManualBetaRun','-AppOperationId',$id)
+  if ($Baseline) {
+    $options+=@('-VerifyBaseline',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $Baseline -Compress))))
+  }
+  $output=& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $Fixture.Bin backup-engine.ps1) -ConfigPath $Fixture.ConfigPath -StatusPath $Fixture.StatusPath @options
+  $markers=@($output | Where-Object { $_ -like '__OB_RESULT__:*' })
+  if (($LASTEXITCODE -eq 0) -eq [bool]$ExpectFailure -or $markers.Count -ne 1) { throw "Unexpected worker result: $output" }
+  $result=ConvertFrom-DataSafeTransactionJson $markers[0].Substring('__OB_RESULT__:'.Length)
+  if ($result.operationId -cne $id -or $result.destinationId -cne $Fixture.Config.destination.id) { throw 'Wrong result binding.' }
+  if ($ExpectFailure -and $result.outcome -notin @('failed','blocked')) { throw "Unexpected success: $output" }
+  if ($result.outcome -eq 'verified-unchanged' -and !($output -match '"phase":"checking"')) { throw 'Missing checking phase.' }
+  return $result
+}
+
+function Test-AppUnchangedVerification($WorkerRoot) {
+  $f=New-AppFixture $WorkerRoot
+  try {
+    Write-DataSafeJson $f.StatusPath ([PSCustomObject]@{lastBackupAt=$null;lastBackupAttemptAt=$null;lastBackupResult=$null;lastBackupMessage='';destinationStatus='Unknown';recentSnapshots=@()})
+    $commit=Invoke-AppVerificationWorker $f
+    $authority=Read-AppFixtureAuthority $f.Root
+    $repo=$authority.repository
+    $baseline=[PSCustomObject]@{transactionId=$commit.transactionId;currentManifestId='sha256:'+$authority.pointer.sha256;computerId=$repo.ComputerId;folderName=[IO.Path]::GetFileName($repo.Root);volumeUniqueId='fixture-volume';sourceFingerprint=('a'*64)}
+    $clean=$baseline.PSObject.Copy()
+    $clean | Add-Member verifiedAt $commit.verifiedAt
+    $clean | Add-Member destinationId $f.Config.destination.id
+    $status=ConvertFrom-DataSafeTransactionJson ([IO.File]::ReadAllText($f.StatusPath))
+    $status | Add-Member appBackups @{$f.Config.destination.id=@{lastClean=$clean}}
+    Write-DataSafeJson $f.StatusPath $status
+    # Count real Latest Backup hash reads and inject faults only in the copied fixture.
+    [IO.File]::AppendAllText((Join-Path $f.Bin DataSafe.AppIntegration.ps1),@'
+
+$script:fixtureHash=(Get-Command Get-DataSafeSha256).ScriptBlock
+function Get-DataSafeSha256($Path) {
+  if ($Path -like '*\Latest Backup\*') {
+    [IO.File]::AppendAllText((Join-Path $PSScriptRoot reads.txt),'x')
+    if (Test-Path (Join-Path $PSScriptRoot interrupt)) { throw 'Interrupted verification.' }
+  }
+  & $script:fixtureHash $Path
+}
+'@)
+    $before=Get-AppFixtureInventory @{Root=$f.Destination}
+    $result=Invoke-AppVerificationWorker $f $baseline
+    if ($result.outcome -cne 'verified-unchanged' -or !$result.freshScan -or !$result.fullTreeVerified -or !$result.verifiedAt -or
+        $result.copyBytes -ne 0 -or $result.filesVerified -ne 4 -or $result.bytesVerified -ne 40 -or
+        $result.transactionId -cne $commit.transactionId -or $result.baseline.currentManifestId -cne $baseline.currentManifestId -or
+        [IO.File]::ReadAllText((Join-Path $f.Bin reads.txt)) -cne 'xxxx' -or $before -cne (Get-AppFixtureInventory @{Root=$f.Destination})) { throw "Bad unchanged verification: $result" }
+    Write-Host 'Verified unchanged worker: one destination hash per file and unchanged repository.'
+    $file=Join-Path $repo.LatestRoot 'Docs\a.txt'
+    $stamp=[IO.File]::GetLastWriteTimeUtc($file)
+    $moved=Join-Path $f.Root 'original.txt'
+    $extra=Join-Path $repo.LatestRoot unexpected
+    $interrupt=Join-Path $f.Bin interrupt
+    $volume=Join-Path $f.Root volume.txt
+    $identity=Join-Path $f.Root incremental-computer-id.json
+    foreach ($damage in @('lost-identity','corrupt','missing','extra','redirected','wrong-volume','interrupted','stale')) {
+      switch ($damage) {
+        'lost-identity' { [IO.File]::Move($identity,$moved) }
+        'corrupt' { [IO.File]::WriteAllText($file,'modified-a'); [IO.File]::SetLastWriteTimeUtc($file,$stamp) }
+        'missing' { [IO.File]::Move($file,$moved) }
+        'extra' { [IO.File]::WriteAllText($extra,'') }
+        'redirected' { $null=New-Item -ItemType Junction -Path $extra -Target $f.Source }
+        'wrong-volume' { [IO.File]::WriteAllText($volume,'another-volume') }
+        'interrupted' { [IO.File]::WriteAllText($interrupt,'') }
+        'stale' { $baseline.transactionId=[guid]::NewGuid().ToString() }
+      }
+      try { $null=Invoke-AppVerificationWorker $f $baseline -ExpectFailure }
+      finally {
+        switch ($damage) {
+          'lost-identity' {
+            if ([IO.File]::Exists($identity)) { throw 'Verification initialized a new identity.' }
+            [IO.File]::Move($moved,$identity)
+          }
+          'corrupt' { [IO.File]::WriteAllText($file,'original-a'); [IO.File]::SetLastWriteTimeUtc($file,$stamp) }
+          'missing' { [IO.File]::Move($moved,$file) }
+          'extra' { [IO.File]::Delete($extra) }
+          'redirected' { [IO.Directory]::Delete($extra) }
+          'wrong-volume' { [IO.File]::WriteAllText($volume,'fixture-volume') }
+          'interrupted' { [IO.File]::Delete($interrupt) }
+          'stale' { $baseline.transactionId=$commit.transactionId }
+        }
+      }
+      if ($before -cne (Get-AppFixtureInventory @{Root=$f.Destination})) { throw "Verification modified repository during $damage." }
+    }
+    Write-Host 'Rejected damaged, redirected, swapped, interrupted and stale verification.'
+    $source=Join-Path $f.Source a.txt
+    $renamed=Join-Path $f.Source renamed.txt
+    foreach ($change in @('content','empty-file','directory','metadata','rename','delete','ordinary')) {
+      switch ($change) {
+        'content' {
+          $time=[IO.File]::GetLastWriteTimeUtc($source)
+          [IO.File]::WriteAllText($source,'modified-a')
+          [IO.File]::SetLastWriteTimeUtc($source,$time)
+        }
+        'empty-file' { [IO.File]::WriteAllText((Join-Path $f.Source empty),'') }
+        'directory' { $null=[IO.Directory]::CreateDirectory((Join-Path $f.Source folder)) }
+        'metadata' { [IO.File]::SetLastWriteTimeUtc($source,$time.AddMinutes(-1)) }
+        'rename' { [IO.File]::Move($source,$renamed) }
+        'delete' { [IO.File]::Delete($renamed) }
+        'ordinary' { $baseline=$null }
+      }
+      $next=Invoke-AppVerificationWorker $f $baseline
+      if ($next.outcome -cne 'committed' -or $next.transactionId -ceq $commit.transactionId -or
+          ($change -eq 'content' -and [IO.File]::ReadAllText($file) -cne 'modified-a')) { throw "Expected new commit for $change." }
+      $commit=$next
+      if ($baseline) {
+        $pointer=Read-DataSafeCurrentPointer $repo
+        $baseline.transactionId=$clean.transactionId=$pointer.transactionId
+        $baseline.currentManifestId=$clean.currentManifestId='sha256:'+$pointer.sha256
+        $clean.verifiedAt=$commit.verifiedAt
+        Write-DataSafeJson $f.StatusPath $status
+      }
+      Write-Host "New transaction for $change."
+    }
+  } finally { Remove-AppFixture $f }
+}
+
 function Invoke-AppCatalog($Fixture,[string]$Action='Inspect',[string]$ComputerId='',[string]$LocationId='',[int]$ExpectedExit=0) {
   $start=New-Object Diagnostics.ProcessStartInfo
   $start.FileName=(Get-Process -Id $PID).Path; $start.UseShellExecute=$false; $start.CreateNoWindow=$true

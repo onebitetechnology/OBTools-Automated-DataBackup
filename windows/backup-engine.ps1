@@ -7,7 +7,8 @@ param(
   [switch]$ManualBetaRun,
   [switch]$ScheduledAppRun,
   [string]$ScheduledIntentHash,
-  [string]$AppOperationId
+  [string]$AppOperationId,
+  [string]$VerifyBaseline
 )
 
 Set-StrictMode -Version Latest
@@ -580,6 +581,7 @@ function Get-BackupPlanSize($Jobs) {
 
 function Invoke-IncrementalBackup($Config, $Status) {
   $script:incrementalStatus = $Status
+  foreach ($field in @('baseline','fullTreeVerified','filesVerified','bytesVerified')) { $Status.PSObject.Properties.Remove($field) }
   foreach ($field in @{
     backupFormatVersion = 2; scanCounts = [PSCustomObject]@{ files=0; directories=0; sourceErrors=0 }
     copyBytes = [long]0; historyCounts = [PSCustomObject]@{ previousVersions=0; deletedFiles=0 }
@@ -609,6 +611,19 @@ function Invoke-IncrementalBackup($Config, $Status) {
   $identityPath = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ConfigPath))) 'incremental-computer-id.json'
   if ($ScheduledAppRun) {
     $repo = Read-DataSafeScheduledRepository $Config $ConfigPath $StatusPath $AppOperationId $ScheduledIntentHash
+  } elseif ($VerifyBaseline) {
+    # A vanished identity or repository is not permission to initialize a replacement.
+    Assert-DataSafeNoReparsePath $identityPath
+    $identity=Read-DataSafeRepositoryJson $identityPath
+    Assert-DataSafeIdentitySchema $identity 1
+    $base=Join-Path $driveRoot 'DataSafe Backups'
+    Assert-DataSafeNoReparsePath $base
+    $owned=@(foreach ($child in [IO.Directory]::GetDirectories((ConvertTo-DataSafeExtendedPath $base))) {
+      $candidate=Read-DataSafeRepository (ConvertFrom-DataSafeExtendedPath $child)
+      if ($candidate.ComputerId -ceq $identity.computerId) { $candidate }
+    })
+    if ($owned.Count -ne 1) { throw 'Verification requires exactly one existing owned repository.' }
+    $repo=$owned[0]
   } else {
     $computerId = Get-DataSafeComputerId $identityPath
     $computerName = [string](Get-DataSafeProperty $Config 'computerName' $env:COMPUTERNAME)
@@ -696,6 +711,44 @@ function Invoke-IncrementalBackup($Config, $Status) {
     $validated = Read-DataSafeScheduledRepository $Config $ConfigPath $StatusPath $AppOperationId $ScheduledIntentHash
     if ($validated.Root -cne $repo.Root) { throw 'Scheduled destination changed during scan.' }
   }
+  if ($VerifyBaseline -and $Status.recoveryAction -ceq 'none' -and !$Status.warnings.Count) {
+    $baseline=ConvertFrom-DataSafeTransactionJson ([Text.UTF8Encoding]::new($false,$true).GetString([Convert]::FromBase64String($VerifyBaseline)))
+    $fields=@('transactionId','currentManifestId','computerId','folderName','volumeUniqueId','sourceFingerprint')
+    Assert-DataSafeTransactionFields $baseline $fields
+    foreach ($field in $fields) { $null=Get-DataSafeManifestScalar $baseline $field }
+    if ($baseline.sourceFingerprint -cnotmatch '^[a-f0-9]{64}$' -or !$pointer -or
+        $pointer.transactionId -cne $baseline.transactionId -or ('sha256:'+$pointer.sha256) -cne $baseline.currentManifestId) {
+      throw 'Verification baseline no longer matches the committed backup.'
+    }
+    $checkAuthority={ Assert-DataSafeVerificationAuthority $Config $ConfigPath $StatusPath $baseline $repo }
+    & $checkAuthority
+    if (Test-DataSafeUnchangedPlan $plan) {
+      $files=0
+      $bytes=0L
+      foreach ($entry in $previous.entries) {
+        if ($entry.entryType -ceq 'file') { $files++; $bytes+=$entry.length }
+      }
+      if ($files -ne $plan.ScanCounts.files -or $files -ne $scanTotals.filesChecked -or $bytes -ne $scanTotals.bytesScanned) {
+        throw 'Scan totals do not match the verification baseline.'
+      }
+      Invoke-DataSafeUnchangedVerification $repo $plan $baseline $checkAuthority {
+        Write-ProgressMarker checking '' 3 4 'Checking the existing backup.' (@{activity='checking'} + $scanTotals)
+      }
+      # Scheduled catalog inspection treats an active repository lock as recovery.
+      if ($ScheduledAppRun) {
+        $validated=Read-DataSafeScheduledRepository $Config $ConfigPath $StatusPath $AppOperationId $ScheduledIntentHash
+        if ($validated.Root -cne $repo.Root) { throw 'Scheduled destination changed during verification.' }
+      }
+      $Status.transactionId=$baseline.transactionId
+      $Status | Add-Member baseline $baseline
+      $Status | Add-Member fullTreeVerified $true
+      $Status | Add-Member filesVerified $files
+      $Status | Add-Member bytesVerified $bytes
+      $Status.verifiedAt=[datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ',[Globalization.CultureInfo]::InvariantCulture)
+      $Status.lastBackupMessage='Backup checked. No changes found.'
+      return
+    }
+  }
   $transaction = New-DataSafeTransaction $repo $plan
   $script:incrementalOwner = Get-DataSafeTransactionOwner $transaction
   $null = Stage-DataSafeTransaction $transaction -OnProgress $reportWork
@@ -761,6 +814,9 @@ try {
     $destination.backupFormatVersion -is [ValueType] -and $destination.backupFormatVersion -eq 2
   if ($script:explicitAppV2) { $script:appRequest = $true }
   $script:effectiveFormat = Get-DataSafeBackupFormat $config
+  if ($PSBoundParameters.ContainsKey('VerifyBaseline') -and (!$VerifyBaseline -or !$script:explicitAppV2 -or !($ManualBetaRun -or $ScheduledAppRun))) {
+    throw 'Verification requires an explicit desktop format 2 backup.'
+  }
   if ($script:appRequest -and $script:effectiveFormat -ne 2) {
     throw 'The app backup protocol requires effective backup format 2; legacy backups require an ordinary legacy invocation.'
   }
@@ -788,7 +844,7 @@ try {
     Write-ProgressMarker -Phase 'complete' -JobName '' -Step 4 -TotalSteps 4 -Detail $status.lastBackupMessage
     Write-Output $status.lastBackupMessage
     if ($script:appRequest) {
-      $outcome = if ($status.warnings.Count) { 'committed-with-warning' } else { 'committed' }
+      $outcome = if ($status.warnings.Count) { 'committed-with-warning' } elseif (Get-DataSafeProperty $status 'fullTreeVerified' $false) { 'verified-unchanged' } else { 'committed' }
       Write-DataSafeAppBackupResult $AppOperationId $script:appDestinationId $outcome $status $status.lastBackupMessage
     }
   } else {

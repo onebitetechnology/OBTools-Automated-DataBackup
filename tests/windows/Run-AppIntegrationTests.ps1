@@ -1,8 +1,10 @@
-param([string]$WorkerRoot=(Join-Path $PSScriptRoot '../../windows'))
+param([string]$WorkerRoot=(Join-Path $PSScriptRoot '../../windows'),[switch]$VerificationOnly)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $WorkerRoot 'DataSafe.Transaction.ps1')
 . (Join-Path $PSScriptRoot 'AppIntegrationTestHelpers.ps1')
+Test-AppUnchangedVerification $WorkerRoot
+if ($VerificationOnly) { return }
 $fixture=$null
 $names=@('DATASAFE_APP_FIXTURE_CONFIG','DATASAFE_APP_FIXTURE_STATUS','DATASAFE_APP_FIXTURE_BIN','DATASAFE_APP_FIXTURE_ROOT')
 $saved=@{}
