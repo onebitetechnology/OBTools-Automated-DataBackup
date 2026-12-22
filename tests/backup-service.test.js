@@ -75,6 +75,123 @@ function timedFixture() {
   return f;
 }
 
+async function verificationFixture() {
+  const f = timedFixture(), worker = f.ports.runWorker;
+  const run = await f.start();
+  await run.send(0, 'scanning');
+  await run.send(2, 'copying');
+  await run.send(2, 'verifying');
+  await run.send(2, 'applying');
+  const before = await run.finish();
+  const baseline = { transactionId: 'tx1', currentManifestId: 'hash1', computerId: 'pc', folderName: 'repo',
+    volumeUniqueId: 'volume-A', sourceFingerprint: sourceFingerprint(f.config) };
+  const history = copy(f.status.appBackups[beta.id].timingHistory);
+  const now = '2026-10-20T01:00:00.000Z';
+  f.ports.now = () => new Date(now);
+  const refresh = f.ports.catalogReader.refresh;
+  f.ports.catalogReader.refresh = async config => ({ ...await refresh(config), checkedAtUtc: now });
+  f.ports.verifyUnchanged = true;
+  f.ports.runWorker = async args => {
+    const response = await worker(args);
+    Object.assign(response.data, { outcome: 'verified-unchanged', transactionId: 'tx1', committedAt: null,
+      verifiedAt: now, baseline: copy(baseline), fullTreeVerified: true, freshScan: true, failureCode: null,
+      scanCounts: { files: 100, directories: 2, unchanged: 100, sourceErrors: 0, added: 0, moved: 0,
+        contentChanged: 0, metadataChanged: 0 }, filesVerified: 100, bytesVerified: 1000,
+      historyCounts: { previousVersions: 0, deletedFiles: 0 } });
+    f.mutate?.(response.data);
+    return response;
+  };
+  return Object.assign(f, { before, baseline, history, now, instance: run.service });
+}
+
+test('verification refreshes clean evidence without creating a version or training copy estimates', async () => {
+  const f = await verificationFixture();
+  const after = await f.instance.runBackup();
+  assert.deepEqual(f.workerCalls.at(-1).verifyBaseline, f.baseline);
+  assert.equal(after.lastAttempt.outcome, 'verified-unchanged');
+  assert.deepEqual(after.lastCommitted, f.before.lastCommitted);
+  assert.notEqual(after.lastAttempt.operationId, f.before.lastClean.operationId);
+  assert.deepEqual(after.lastClean, { ...f.before.lastClean, operationId: after.lastAttempt.operationId, verifiedAt: f.now });
+  const saved = f.status.appBackups[beta.id];
+  assert.deepEqual(saved.lastClean, after.lastClean);
+  assert.deepEqual(saved.lastAttempt, after.lastAttempt);
+  assert.equal(f.history.length, 1);
+  assert.deepEqual(saved.timingHistory, f.history);
+});
+
+test('verification rejects replayed, incomplete or contradictory evidence', async () => {
+  for (const mutate of [
+    d => d.operationId = 'replay', d => d.transactionId = 'other', d => d.fullTreeVerified = false,
+    d => d.freshScan = false, d => d.failureCode = 'source', d => d.warnings.push('issue'),
+    d => d.verifiedAt = timestamp, d => d.verifiedAt = '2027-01-01T00:00:00.000Z',
+    d => d.recoveryAction = 'recovered', d => d.copyBytes = 1, d => d.filesVerified++,
+    d => d.bytesVerified = -1, d => d.scanCounts.directories = 0.5, d => d.scanCounts.unchanged--,
+    d => d.historyCounts.deletedFiles++, d => d.scanCounts.sourceErrors++, d => delete d.scanCounts.moved,
+    d => d.scanCounts.metadataChanged++, d => d.scanCounts.deleted = 1, d => d.baseline.sourceFingerprint = 'other',
+    d => d.baseline.computerId = 'other', d => d.baseline.volumeUniqueId = 'other'
+  ]) {
+    const f = await verificationFixture();
+    f.mutate = mutate;
+    const after = await f.instance.runBackup();
+    assert.equal(after.lastAttempt.outcome, 'failed', String(mutate));
+    assert.deepEqual(after.lastClean, f.before.lastClean);
+  }
+});
+
+test('verification requires opt-in, same sources and independent fresh confirmation', async () => {
+  for (const issue of ['disabled', 'sources', 'config', 'volume', 'pointer', 'owner', 'cached', 'stale', 'cancelled', 'warning']) {
+    const f = await verificationFixture();
+    if (issue === 'disabled') delete f.ports.verifyUnchanged;
+    if (issue === 'sources') f.config.jobs[0].path += '-other';
+    const refresh = f.ports.catalogReader.refresh;
+    f.mutate = () => {
+      if (issue === 'config') f.config.jobs[0].path += '-other';
+      if (issue === 'volume') f.ports.getVolumeIdentity = async () => ({ connected: true, volumeUniqueId: 'other' });
+      f.ports.catalogReader.refresh = async config => {
+        const c = await refresh(config);
+        if (issue === 'pointer') c.repositories[0].currentManifestId = 'other';
+        if (issue === 'owner') c.currentComputerId = c.repositories[0].computerId = 'other';
+        if (issue === 'cached') c.lastKnown = true;
+        if (issue === 'stale') c.checkedAtUtc = timestamp;
+        if (issue === 'cancelled') return null;
+        if (issue === 'warning') c.warnings.push('issue');
+        return c;
+      };
+    };
+    const after = await f.instance.runBackup();
+    if (['disabled', 'sources'].includes(issue)) assert.equal(f.workerCalls.at(-1).verifyBaseline, undefined);
+    assert.equal(after.lastAttempt.outcome, 'failed', issue);
+    assert.deepEqual(after.lastClean, f.before.lastClean);
+  }
+});
+
+test('verification cannot overwrite a changed durable baseline or changed sources during persistence', async () => {
+  for (const change of ['baseline', 'jobs']) {
+    const f = await verificationFixture();
+    const read = f.ports.readStatus;
+    f.ports.readStatus = async () => {
+      if (change === 'baseline') f.status.appBackups[beta.id].lastClean.operationId = 'other';
+      else f.config.jobs[0].path += '-changed';
+      return read();
+    };
+    await assert.rejects(f.instance.runBackup(), /changed/i);
+    assert.deepEqual((await f.instance.getState()).lastClean, f.before.lastClean);
+    assert.deepEqual(f.status.appBackups[beta.id].lastAttempt, f.before.lastAttempt);
+  }
+});
+
+test('failed verification save leaves prior in-memory evidence intact', async () => {
+  const f = await verificationFixture();
+  f.ports.writeStatus = async status => {
+    assert.equal(status.appBackups[beta.id].lastAttempt.outcome, 'verified-unchanged');
+    throw new Error('save failed');
+  };
+  await assert.rejects(f.instance.runBackup(), /save failed/);
+  const after = await f.instance.getState();
+  assert.deepEqual(after.lastClean, f.before.lastClean);
+  assert.deepEqual(after.lastAttempt, f.before.lastAttempt);
+});
+
 test('empty copy plan never announces copying, even after refreshing the operation', async () => {
   const view = require('../backup-view');
   for (const filesTotal of [0, 1]) {

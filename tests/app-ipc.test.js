@@ -94,6 +94,10 @@ function harness(t, v2 = true) {
       vm.runInContext(`(function(require, module, exports) { ${fs.readFileSync(filename, 'utf8')}\n})`, context, { filename })(localRequire, module, module.exports);
     }
     const exports = modules.get(filename).exports;
+    if (name === './backup-service') return { ...exports, createBackupService(ports) {
+      context.workerPort = ports.runWorker;
+      return exports.createBackupService(ports);
+    }};
     if (name === './health-runtime') return {...exports,startHealthRuntime(options) {
       context.scheduledTick = options.tick;
       return exports.startHealthRuntime(options);
@@ -107,6 +111,19 @@ function harness(t, v2 = true) {
     hold(script) { let started, release; const start = new Promise(r => { started = r; }); held = { script, started, gate: new Promise(r => { release = r; }) }; return { started: start, release }; },
     set resolveError(v) { resolveError = v; }, invoke: (name, payload) => { assert.ok(handlers.has(name), `Missing ${name}`); context.ipcPayload = payload; const localPayload = payload === undefined ? undefined : vm.runInContext('JSON.parse(JSON.stringify(ipcPayload))', context); return handlers.get(name)({}, localPayload); }, readConfig: () => JSON.parse(fs.readFileSync(configPath, 'utf8')) };
 }
+test('desktop adapter sends optional UTF-8 verification baseline only when requested', async t => {
+  const h = harness(t);
+  const baseline = { folderName: 'Büro', computerId: 'pc', transactionId: 'old', currentManifestId: 'hash',
+    sourceFingerprint: 'a'.repeat(64), volumeUniqueId: 'volume-A' };
+  for (const verifyBaseline of [undefined, baseline]) {
+    await h.context.workerPort({ config: h.config, operationId: id, manualBetaRun: true, verifyBaseline, onProgress() {} });
+    const args = h.calls.at(-1).args;
+    const index = args.indexOf('-VerifyBaseline');
+    assert.equal(index >= 0, Boolean(verifyBaseline));
+    if (verifyBaseline) assert.deepEqual(JSON.parse(Buffer.from(args[index + 1], 'base64').toString('utf8')), baseline);
+  }
+});
+
 for (const beta of [true,false]) test(`switch from ${beta?'incremental':'legacy'} to empty legacy isolates saved health`,async t=>{
   const h=harness(t,beta);
   const at=new Date().toISOString();

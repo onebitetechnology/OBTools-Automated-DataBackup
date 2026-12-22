@@ -1849,8 +1849,9 @@ const backupService = createBackupService({
     if (!result.ok || !result.data) throw new Error('Automation state could not be confirmed.');
     return result.data;
   },
-  runWorker: ({ config, operationId, manualBetaRun, allowNewDestination, scheduledAppRun, scheduledIntentHash, onProgress }) => withConfigSnapshot(config, configPath => {
+  runWorker: ({ config, operationId, manualBetaRun, allowNewDestination, scheduledAppRun, scheduledIntentHash, verifyBaseline, onProgress }) => withConfigSnapshot(config, configPath => {
     const args = ['-AppOperationId', operationId];
+    if (verifyBaseline) args.push('-VerifyBaseline', Buffer.from(JSON.stringify(verifyBaseline), 'utf8').toString('base64'));
     if (scheduledAppRun) {
       args.push('-ScheduledAppRun', '-ScheduledIntentHash', scheduledIntentHash);
     } else {

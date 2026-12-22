@@ -208,6 +208,46 @@ function createBackupService(ports) {
     return owned.length === 1 ? owned[0] : null;
   }
   function connected(value) { return value && value.connection === 'connected' && value.volumeMatch === true && !value.lastKnown && value.state !== 'invalid'; }
+  function verificationBaseline(view, before, config, operation, earliest) {
+    const prior = before.lastClean, committed = before.lastCommitted;
+    const checked = Date.parse(view?.checkedAtUtc);
+    if (!connected(view) || view.lastKnown !== false || view.state !== 'committed' ||
+        view.destinationId !== operation.destinationId || view.backupFormatVersion !== 2 ||
+        !Number.isFinite(checked) || checked < earliest || checked > ports.now().getTime() ||
+        !Array.isArray(view.warnings) || view.warnings.length ||
+        view.repositories.filter(r => r.ownedByCurrentComputer).length !== 1) return null;
+    const own = ownedRepository(view);
+    if (own?.state !== 'committed' || own.ownedByCurrentComputer !== true || !own.capabilities?.manualBackup ||
+        prior?.destinationId !== operation.destinationId || committed?.destinationId !== operation.destinationId ||
+        !prior.operationId || prior.operationId === operation.operationId || before.lastAttempt?.operationId === operation.operationId ||
+        !(Date.parse(prior.verifiedAt) <= Date.parse(operation.startedAt)) ||
+        committed.transactionId !== own.currentTransactionId || prior.committedAt !== committed.committedAt ||
+        (own.committedAt ?? null) !== committed.committedAt) return null;
+    const baseline = { transactionId: own.currentTransactionId, currentManifestId: own.currentManifestId,
+      computerId: own.computerId, folderName: own.folderName, volumeUniqueId: config.destination.volumeUniqueId,
+      sourceFingerprint: sourceFingerprint(config) };
+    return Object.entries(baseline).every(([k, v]) => typeof v === 'string' && v && prior[k] === v) ? baseline : null;
+  }
+
+  function validateUnchangedEvidence(data, baseline, before, fresh, config, operation) {
+    const verified = Date.parse(data.verifiedAt);
+    const counts = data.scanCounts;
+    if (!baseline || !Number.isFinite(verified) || new Date(verified).toISOString() !== data.verifiedAt ||
+        verified < Date.parse(operation.startedAt) || verified > ports.now().getTime() ||
+        !verificationBaseline(fresh, before, config, operation, verified) ||
+        !data.baseline || Object.keys(data.baseline).length !== Object.keys(baseline).length ||
+        !Object.entries(baseline).every(([k, v]) => data.baseline[k] === v) ||
+        data.transactionId !== baseline.transactionId || data.committedAt !== before.lastClean.committedAt ||
+        data.freshScan !== true || data.fullTreeVerified !== true || data.failureCode !== null ||
+        data.recoveryAction !== 'none' || !Array.isArray(data.warnings) || data.warnings.length ||
+        data.copyBytes !== 0 || data.historyCounts?.previousVersions !== 0 || data.historyCounts?.deletedFiles !== 0 ||
+        Object.keys(data.historyCounts).length !== 2 ||
+        !count(data.bytesVerified) || !count(data.filesVerified) || !count(counts?.directories) ||
+        Object.keys(counts).length !== 8 || counts.files !== data.filesVerified || counts.unchanged !== counts.files ||
+        !['sourceErrors', 'added', 'contentChanged', 'metadataChanged', 'moved'].every(k => counts[k] === 0)) return null;
+    return { ...baseline, destinationId: operation.destinationId, operationId: operation.operationId,
+      committedAt: before.lastClean.committedAt, verifiedAt: data.verifiedAt };
+  }
   function canRun(value) {
     if (!connected(value)) return false;
     const own = ownedRepository(value);
@@ -373,11 +413,16 @@ function createBackupService(ports) {
   }
   async function persistAttempt(config, result, committed, clean, history) {
     const record = clone(await recordFor(config));
+    const status = await ports.readStatus();
+    if (result.outcome === 'verified-unchanged' &&
+        (!same(status.appBackups?.[config.destination.id]?.lastClean, record.lastClean) ||
+         !same(await ports.readConfig(), config))) {
+      throw new Error('Clean baseline or configuration changed before verification could be saved.');
+    }
     if (clean && history) record.timingHistory = history;
     if (committed) record.lastCommitted = committed;
     if (clean) record.lastClean = clean;
     record.lastAttempt = { ...clone(result), attemptedAt: activeOperation.startedAt };
-    const status = await ports.readStatus();
     await ports.writeStatus({ ...status, appBackups: { ...status.appBackups, [config.destination.id]: clone(record) } });
     records.set(config.destination.id, record);
   }
@@ -399,7 +444,8 @@ function createBackupService(ports) {
       let history, accepting = false;
       try {
         compatibleSources(config);
-        const before = await getState({ refresh: true, strictFresh: Boolean(scheduled) });
+        const verify = ports.verifyUnchanged === true;
+        const before = await getState({ refresh: true, strictFresh: verify || Boolean(scheduled) });
         if (!canRun(before.catalog)) throw new Error('The selected catalog does not authorize manual backup.');
         previousRepository = ownedRepository(before.catalog);
         if (scheduled) {
@@ -438,8 +484,10 @@ function createBackupService(ports) {
             ports.publish(event);
           } catch { /* Optional telemetry never controls backup completion. */ }
         }
+        const baseline = verify && verificationBaseline(before.catalog, before, config, operation, Date.parse(operation.startedAt));
         workerStarted = accepting = true;
         const response = await ports.runWorker({ config: clone(config), operationId, manualBetaRun: !scheduled,
+          ...(baseline ? { verifyBaseline: clone(baseline) } : {}),
           scheduledAppRun: Boolean(scheduled), scheduledIntentHash: scheduled?.enrollment.scheduledIntentHash,
           allowNewDestination: Boolean(allowNewDestination), onProgress });
         accepting = false;
@@ -447,7 +495,7 @@ function createBackupService(ports) {
         catch { /* Failure to record timing is not a worker failure. */ }
         if (!await selected(config)) return getState({ refresh: true });
         const data = response?.data;
-        if (!data || data.schema !== result.schema || data.formatVersion !== 1 || data.operationId !== operationId || data.destinationId !== destinationId || data.backupFormatVersion !== 2 || !['committed', 'committed-with-warning', 'blocked', 'failed', 'busy'].includes(data.outcome)) {
+        if (!data || data.schema !== result.schema || data.formatVersion !== 1 || data.operationId !== operationId || data.destinationId !== destinationId || data.backupFormatVersion !== 2 || !['committed', 'committed-with-warning', 'verified-unchanged', 'blocked', 'failed', 'busy'].includes(data.outcome)) {
           throw new Error('Worker result is missing or does not match this operation and destination.');
         }
         result = clone(data);
@@ -456,7 +504,14 @@ function createBackupService(ports) {
           ['source', 'failed', 'warning', 'busy', 'blocked', 'access', 'low-space', 'transient'].includes(data.failureCode) ? data.failureCode : 'failed';
         const fresh = await refreshCatalog(config, true);
         if (!await selected(config)) return getState();
-        if (['committed', 'committed-with-warning'].includes(result.outcome)) {
+        if (result.outcome === 'verified-unchanged') {
+          history = undefined;
+          const evidence = response.ok === true && validateUnchangedEvidence(data, baseline, before, fresh, config, operation);
+          if (!evidence) throw new Error('Unchanged backup verification was not confirmed.');
+          await assertVolume(config);
+          if (!same(await ports.readConfig(), config)) throw new Error('Configuration changed during verification.');
+          clean = evidence;
+        } else if (['committed', 'committed-with-warning'].includes(result.outcome)) {
           const own = ownedRepository(fresh);
           // Retained finalization evidence can need recovery even though the
           // qualified current pointer proves this commit. Preserve attention;
@@ -485,14 +540,15 @@ function createBackupService(ports) {
       try {
         if (await selected(config)) {
           result.freshScan = result.freshScan === true;
-          if (result.outcome !== 'committed') {
+          const success = ['committed', 'verified-unchanged'].includes(result.outcome);
+          if (!success) {
             clean = null;
             result.failureCode = result.outcome === 'committed-with-warning' ? 'warning' :
               result.outcome === 'failed' && ['source','access','low-space','interrupted','transient'].includes(result.failureCode)
                 ? result.failureCode : result.outcome;
           }
           await persistAttempt(config, result, committed, clean, history);
-          if (await selected(config)) ports.publish({ operationId, destinationId, backupFormatVersion: 2, phase: result.outcome === 'committed' ? 'complete' : 'finished-with-issue', outcome: result.outcome, detail: result.message });
+          if (await selected(config)) ports.publish({ operationId, destinationId, backupFormatVersion: 2, phase: success ? 'complete' : 'finished-with-issue', outcome: result.outcome, detail: result.message });
         }
       } finally { activeOperation = null; }
       return getState();
