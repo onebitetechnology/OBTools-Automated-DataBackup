@@ -75,19 +75,83 @@ function timedFixture() {
   return f;
 }
 
+test('empty copy plan never announces copying, even after refreshing the operation', async () => {
+  const view = require('../backup-view');
+  for (const filesTotal of [0, 1]) {
+    const run = await timedFixture().start();
+    await run.send(0, 'scanning');
+    await run.send(2, 'copying', 0, 0, { work: { activity: 'copying', filesChecked: 100,
+      bytesScanned: 1000, bytesTotal: 0, bytesDone: 0, filesTotal, filesDone: 0 } });
+    const operation = (await run.service.getState()).activeOperation;
+    await run.finish();
+    const { label } = view.projectBackupProgress({ operation, now: timestamp });
+    assert.match(label, filesTotal ? /^Copying files/ : /^No files to copy/);
+  }
+});
+
+test('500 MB bursty USB copy settles near sustained speed and budgets independent reads', async () => {
+  const f = timedFixture(), MB = 1_000_000;
+  f.fileSize = 96;
+  const tiny = await f.start();
+  await tiny.send(0, 'scanning');
+  await tiny.send(1, 'copying', 0, 480, { work: { activity: 'copying', filesChecked: 5,
+    bytesScanned: 480, filesTotal: 5, filesDone: 0, bytesTotal: 480, bytesDone: 0 } });
+  await tiny.send(1, 'verifying', 0, 480, { work: { activity: 'verifying', filesChecked: 5,
+    bytesScanned: 480, filesTotal: 5, filesDone: 0, bytesTotal: 480, bytesDone: 0 } });
+  await tiny.send(1, 'applying', 0, 0, { work: { activity: 'applying', filesChecked: 5, bytesScanned: 480 } });
+  await tiny.finish();
+  f.fileSize = 5 * MB;
+  const run = await f.start();
+  const tick = async (seconds, mb) => (await run.send(seconds, 'copying', mb * MB, 500 * MB)).etaSeconds;
+  assert.equal((await run.send(0, 'scanning')).etaSeconds, null);
+  assert.equal(await tick(15, 0), null);
+  assert.equal(await tick(6, 1), null);
+  assert.equal(await tick(0.1, 24), null);
+  for (let done = 24; done < 480; done += 24) {
+    for (const eta of [await tick(5.9, done + 1), await tick(0.1, done + 24)]) {
+      const expected = (500 - done) / 4 + 4 + 56;
+      if (done <= 48) assert.equal(eta, null);
+      else assert.ok(eta >= expected - 35 && eta <= expected + 40, 'unexpected ETA: ' + eta);
+    }
+  }
+  const verify = await run.send(5, 'verifying', 0, 500 * MB);
+  assert.ok(verify.etaSeconds >= 45 && verify.etaSeconds < 80);
+  await run.send(4, 'applying');
+  await run.finish('committed', 56);
+  const repeat = await f.start();
+  await repeat.send(0, 'scanning');
+  const warm = await repeat.send(15, 'copying', 0, 500 * MB);
+  assert.equal(warm.etaSeconds, 186);
+  await repeat.finish('failed');
+});
+
+test('sparse but timely progress can establish a sustained copy rate', async () => {
+  const run = await timedFixture().start();
+  await run.send(0, 'scanning');
+  await run.send(2, 'copying');
+  await run.send(16, 'copying', 100);
+  await run.send(16, 'copying', 200);
+  assert.ok((await run.send(16, 'copying', 300)).etaSeconds > 110);
+  await run.finish('failed');
+});
+
 test('cold ETA uses measured speed, includes verification, adapts and drops stalled predictions', async () => {
   const f = timedFixture(), run = await f.start();
   assert.deepEqual(await run.send(0, 'scanning'), { activity: 'scanning', filesChecked: 0, sampledAt: timestamp, etaSeconds: null });
   assert.equal((await run.send(2, 'copying')).etaSeconds, null);
-  const fast = await run.send(1, 'copying', 100);
-  assert.ok(Number.isSafeInteger(fast.etaSeconds) && fast.etaSeconds > 9);
-  const slow = await run.send(4, 'copying', 110);
+  assert.equal((await run.send(6, 'copying', 100)).etaSeconds, null);
+  await run.send(4, 'copying', 200);
+  const fast = await run.send(10, 'copying', 300);
+  assert.ok(fast.etaSeconds > 53 && fast.etaSeconds < 60);
+  const slow = await run.send(10, 'copying', 310);
   assert.ok(slow.etaSeconds > fast.etaSeconds);
   assert.deepEqual((await run.service.getState()).activeOperation.timing, slow);
-  assert.equal((await run.send(40, 'copying', 120)).etaSeconds, null);
-  assert.equal((await run.send(2, 'copying', 120)).etaSeconds, null);
-  assert.equal((await run.send(1, 'copying', 130)).etaSeconds > 0, true);
-  assert.equal((await run.send(-1, 'copying', 140)).etaSeconds, null);
+  assert.equal((await run.send(40, 'copying', 320)).etaSeconds, null);
+  assert.equal((await run.send(2, 'copying', 320)).etaSeconds, null);
+  assert.equal((await run.send(5, 'copying', 330)).etaSeconds, null);
+  await run.send(5, 'copying', 340);
+  assert.ok((await run.send(10, 'copying', 350)).etaSeconds > 400);
+  assert.equal((await run.send(-1, 'copying', 360)).etaSeconds, null);
   await run.finish('failed');
   assert.equal(f.status.appBackups[beta.id].timingHistory?.length || 0, 0);
 });
@@ -108,7 +172,9 @@ test('a tiny change still budgets full-tree reads on a cold run and after the tr
     await large.send(0, 'scanning');
     for (const checked of [20, 40, 60, 80]) await large.send(20, 'scanning', checked);
     await large.send(20, 'copying');
-    assert.ok((await large.send(1, 'copying', 500)).etaSeconds >= 200);
+    await large.send(5, 'copying', 100);
+    await large.send(5, 'copying', 200);
+    assert.ok((await large.send(10, 'copying', 500)).etaSeconds >= 200);
     assert.ok((await large.send(1, 'verifying')).etaSeconds >= 200);
     assert.ok((await large.send(1, 'applying')).etaSeconds >= 200);
     await large.finish('committed', 210);
@@ -149,9 +215,10 @@ test('long preflight still learns; tiny past changes cannot predict a much large
   await first.send(1, 'applying');
   await first.finish();
   const next = await f.start();
-  assert.equal((await next.send(0, 'scanning')).etaSeconds, 9);
+  assert.equal(f.status.appBackups[beta.id].timingHistory.length, 1);
+  assert.equal((await next.send(0, 'scanning')).etaSeconds, null);
   assert.equal((await next.send(2, 'copying', 0, 100000)).etaSeconds, null);
-  assert.ok((await next.send(1, 'copying', 1000, 100000)).etaSeconds > 190);
+  assert.equal((await next.send(1, 'copying', 1000, 100000)).etaSeconds, null);
   await next.finish('failed');
 });
 
@@ -171,17 +238,22 @@ test('only comparable clean timings survive restart, including fast transitions 
   assert.equal(history.length, 5);
   assert.doesNotMatch(JSON.stringify(history), /fixture-source/);
   const repeat = await f.start();
-  assert.equal((await repeat.send(0, 'scanning')).etaSeconds, 11);
-  assert.equal((await repeat.send(2, 'copying', 0, 0)).etaSeconds >= 5, true);
-  assert.equal((await repeat.send(1, 'verifying', 0, 0)).etaSeconds >= 5, true);
-  await repeat.send(1, 'applying');
+  assert.equal((await repeat.send(0, 'scanning')).etaSeconds, null);
+  assert.equal((await repeat.send(2, 'copying')).etaSeconds, 9);
   await repeat.finish('failed');
+  const unchanged = await f.start();
+  await unchanged.send(0, 'scanning');
+  assert.equal((await unchanged.send(2, 'copying', 0, 0)).etaSeconds >= 5, true);
+  assert.equal((await unchanged.send(1, 'verifying', 0, 0)).etaSeconds >= 5, true);
+  await unchanged.send(1, 'applying');
+  await unchanged.finish('failed');
   assert.deepEqual(f.status.appBackups[beta.id].timingHistory, history);
   for (const change of ['source', 'destination']) {
     f.config.jobs[0].path = change === 'source' ? 'C:\\other' : 'C:\\fixture-source';
     if (change === 'destination') f.config.destination.id = '55555555-5555-4555-8555-555555555555';
     const other = await f.start();
     assert.equal((await other.send(0, 'scanning')).etaSeconds, null);
+    assert.equal((await other.send(2, 'copying')).etaSeconds, null);
     await other.finish('failed');
   }
 });
@@ -213,7 +285,9 @@ test('invalid sample clock clears a running estimate without affecting clean res
   const f = timedFixture(), run = await f.start(), now = f.ports.now;
   await run.send(0, 'scanning');
   await run.send(2, 'copying');
-  assert.ok((await run.send(1, 'copying', 100)).etaSeconds > 0);
+  await run.send(5, 'copying', 30);
+  await run.send(5, 'copying', 60);
+  assert.ok((await run.send(10, 'copying', 100)).etaSeconds > 0);
   f.ports.now = () => new Date(NaN);
   assert.equal((await run.send(1, 'copying', 150)).etaSeconds, null);
   f.ports.now = now;

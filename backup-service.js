@@ -30,9 +30,9 @@ function measureBackup(config, saved, started, hasPreviousTree) {
   const key = createHash('sha256').update(JSON.stringify([config.destination.id,
     config.destination.volumeUniqueId, getBackupFormat(config), sourceFingerprint(config)])).digest('hex');
   const history = saved.filter(run => run.key === key);
-  const typical = field => median(history.map(run => run[field]));
   const run = { key };
-  let previous, phaseStart, last = started, rate = 0, copyRate = 0, reliable = true;
+  const samples = [];
+  let previous, phaseStart, last = started, rate = 0, reliable = true;
   let scanProxy = 0;
 
   // Apply hashes the current tree twice and, when present, its predecessor.
@@ -49,20 +49,13 @@ function measureBackup(config, saved, started, hasPreviousTree) {
   }
 
   function estimate(work, elapsed, unit) {
-    const { activity, filesChecked } = work;
-    if (activity === 'scanning') {
-      if (work.bytesScanned > typical('bytesScanned')) return null;
-      const left = typical('filesChecked') - filesChecked;
-      const scan = rate ? left / rate : typical('scanning') - elapsed;
-      if (scan <= 0) return null;
-      return scan + typical('copying') + typical('verifying') + typical('applying');
-    }
+    const { activity } = work;
+    // Until the scan ends we don't know how much of this tree changed.
+    if (activity === 'scanning') return null;
     const overhead = applyDuration();
     if (!overhead) return null;
     if (activity === 'applying') return overhead - elapsed;
 
-    // Rechecking staged files reads the same logical work. On a cold run
-    // use copy throughput as a proxy until verification has its own rate.
     const total = work[unit + 'Total'], left = total - work[unit + 'Done'];
     const copy = activity === 'copying';
     // Do not extrapolate the fixed costs of tiny changes to a large transfer.
@@ -71,12 +64,16 @@ function measureBackup(config, saved, started, hasPreviousTree) {
       return median(history.filter(h => h[field] >= total / 4 && h[field] <= total * 4)
         .map(h => total ? h[stage] * total / h[field] : h[stage]));
     }
-    const duration = historicalDuration(activity);
-    const speed = rate || (duration && total / duration) || (!copy && unit === 'bytes' && copyRate);
+    // Verification reads rather than writes. Scale one source hash pass
+    // to the changed portion when there's no comparable verification.
+    const scanned = unit === 'bytes' ? run.bytesScanned : run.filesChecked;
+    const verification = historicalDuration('verifying') ||
+      (reliable && scanned ? run.scanning * Math.min(1, total / scanned) : 0);
+    const duration = copy ? historicalDuration('copying') : verification;
+    const speed = rate || (duration && total / duration);
     if (left && !speed) return null;
     const remaining = left ? left / speed : 0;
     if (!copy) return remaining + overhead;
-    const verification = historicalDuration('verifying') || (speed ? total / speed : 0);
     return remaining + verification + overhead;
   }
 
@@ -96,6 +93,7 @@ function measureBackup(config, saved, started, hasPreviousTree) {
     })) return;
 
     if (!Number.isFinite(now)) {
+      samples.length = 0;
       rate = 0;
       reliable = false;
       return { activity, filesChecked, sampledAt: new Date(last).toISOString(), etaSeconds: null };
@@ -110,28 +108,33 @@ function measureBackup(config, saved, started, hasPreviousTree) {
       if (previous?.activity === 'scanning' && reliable) {
         scanProxy = run.scanning * (hasPreviousTree ? 3 : 2);
       }
-      if (previous?.activity === 'copying' && previous.bytesTotal && reliable && now > phaseStart) {
-        copyRate = previous.bytesTotal / (now - phaseStart);
-      }
       if (staging) {
         const prefix = activity === 'copying' ? 'copy' : 'verify';
         run[prefix + 'Files'] = work.filesTotal;
         run[prefix + 'Bytes'] = work.bytesTotal;
       }
       phaseStart = now;
-      rate = 0;
-    } else if (gap <= 0 || stale || work[counter] === previous[counter]) {
-      rate = 0;
-    } else {
-      const current = (work[counter] - previous[counter]) / gap;
-      rate = rate ? (rate + current) / 2 : current;
+    }
+    const interrupted = !changed && (gap <= 0 || stale || work[counter] === previous[counter]);
+    rate = 0;
+    if (changed || interrupted) samples.length = 0;
+    if (staging) {
+      // Weight by elapsed time across roughly 30s, retaining the point
+      // straddling the boundary so sparse updates don't shrink the window.
+      samples.push({ now, done: work[counter] });
+      while (samples.length > 4 && now - samples[1].now >= 30000) samples.shift();
+      const span = now - samples[0].now;
+      if (samples.length >= 4 && span >= 20000) {
+        rate = (work[counter] - samples[0].done) / span;
+      }
     }
     run.filesChecked = filesChecked;
     run.bytesScanned = bytesScanned;
     previous = work;
     last = now;
-    const ms = gap < 0 || (!changed && !rate) ? null : estimate(work, now - phaseStart, unit);
+    const ms = gap < 0 || stale || interrupted ? null : estimate(work, now - phaseStart, unit);
     return { activity, filesChecked, sampledAt: new Date(now).toISOString(),
+      ...(activity === 'copying' && work.filesTotal === 0 ? { noFilesToCopy: true } : {}),
       etaSeconds: ms > 0 && ms <= maxDuration ? Math.ceil(ms / 1000) : null };
   }
 

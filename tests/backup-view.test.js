@@ -441,6 +441,22 @@ test('renderer ignores foreign/stale progress and raw status success; old worker
   h.subscriptions.status({ status: { lastBackupResult: 'success', lastBackupAt: '2099-01-01', recentSnapshots: ['forged'] }, catalog: { ...f.catalog, destinationId: 'other' } }); await settle();
   assert.notEqual(h.node('last-backup').textContent, '2099-01-01'); assert.equal(h.node('snapshot-count').textContent, '1');
 });
+test('manual incremental start saves only edited plans before dispatch', async () => {
+  const f = fixture();
+  f.config.jobs = [{ id: 'sample', name: 'Sample', type: 'folder', path: 'C:\\sample', enabled: true }];
+  const h = renderer(f); await settle();
+  const save = h.api.saveConfig;
+  h.api.saveConfig = async config => {
+    h.calls.push(['save', config.jobs[0].path]);
+    return save(config);
+  };
+  await h.run("invokeAction('/api/run-backup')");
+  assert.deepEqual(h.calls, [['backup']]);
+  h.run("state.config.jobs[0].path = 'C:/edited'");
+  await h.run("invokeAction('/api/run-backup')");
+  assert.deepEqual(h.calls.slice(1), [['save', 'C:/edited'], ['backup']]);
+});
+
 test('renderer stale refresh cannot import a catalog after selection changes', async () => {
   const h = renderer(); await settle(); let resolve;
   h.api.refreshBackups = () => new Promise(r => { resolve = r; });

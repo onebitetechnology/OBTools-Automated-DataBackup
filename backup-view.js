@@ -24,7 +24,8 @@
     const measured = (phase === "staging" && ["copying", "verifying"].includes(activity)) ||
       (["scanning", "applying"].includes(phase) && phase === activity);
     const labels = { starting: "Preparing your backup…", scanning: "Checking files…", staging: "Copying and checking changes…",
-      copying: "Copying files…", verifying: "Verifying files…", applying: "Saving changes…", complete: "Confirming your backup…",
+      copying: timing?.noFilesToCopy ? "No files to copy." : "Copying files…",
+      verifying: "Verifying files…", applying: "Saving changes…", complete: "Confirming your backup…",
       "finished-with-issue": "Backup needs attention" };
     let label = labels[measured ? activity : phase] || "Working on your backup…";
     const checked = timing?.filesChecked;

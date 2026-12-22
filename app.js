@@ -3012,6 +3012,7 @@ async function invokeAction(path, options = {}) {
   }
   const actionDestinationId = state.config.destination.id;
 
+  let needsSave = !options.skipSave;
   if (path === "/api/run-backup" && !options.skipSave) {
     const nextConfig = collectConfig();
     const issues = validateBackupPlan(nextConfig, {
@@ -3023,6 +3024,11 @@ async function invokeAction(path, options = {}) {
       renderStatus();
       showBackupPlanIssues(issues);
       return;
+    }
+    // An unchanged incremental plan already exists on disk. Dispatch still
+    // checks the drive and catalog; avoid a redundant save and storage scan.
+    if (isIncremental() && !savingSettings && JSON.stringify(nextConfig) === savedSettings) {
+      needsSave = false;
     }
   }
 
@@ -3053,7 +3059,7 @@ async function invokeAction(path, options = {}) {
   }
 
   try {
-    if (!options.skipSave) {
+    if (needsSave) {
       await saveConfig(false);
     }
     const payload = await request(path, {
