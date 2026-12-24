@@ -49,48 +49,43 @@ function measureBackup(config, saved, started, hasPreviousTree) {
   const run = { key };
   const samples = [];
   let previous, phaseStart, last = started, rate = 0, reliable = true;
-  let scanProxy = 0;
-
-  // Apply hashes the current tree twice and, when present, its predecessor.
-  // Changed bytes alone cannot predict that cost. Prefer destination timings
-  // with a similar tree shape; otherwise use the measured source hash pass.
-  function applyDuration() {
-    if (!count(run.bytesScanned)) return 0;
-    const comparable = history.filter(h => ['bytesScanned', 'filesChecked'].every(field =>
+  function comparableHistory() {
+    const fields = ['bytesScanned', 'filesChecked', 'copyFiles', 'copyBytes'];
+    if (run.verifyFiles !== undefined) fields.push('verifyFiles', 'verifyBytes');
+    return history.filter(h => fields.every(field =>
       h[field] >= run[field] / 4 && h[field] <= run[field] * 4));
+  }
+
+  function applyDuration(comparable) {
     return median(comparable.map(h => h.applying * Math.max(
       h.bytesScanned ? run.bytesScanned / h.bytesScanned : 0,
       h.filesChecked ? run.filesChecked / h.filesChecked : 0
-    ))) || scanProxy;
+    )));
   }
 
   function estimate(work, elapsed, unit) {
     const { activity } = work;
     // Until the scan ends we don't know how much of this tree changed.
     if (activity === 'scanning') return null;
-    const overhead = applyDuration();
-    if (!overhead) return null;
-    if (activity === 'applying') return overhead - elapsed;
+    const comparable = comparableHistory();
+    const overhead = applyDuration(comparable);
+    if (activity === 'applying') return { ms: overhead - elapsed, scope: 'total' };
 
     const total = work[unit + 'Total'], left = total - work[unit + 'Done'];
     const copy = activity === 'copying';
-    // Do not extrapolate the fixed costs of tiny changes to a large transfer.
+    if (!overhead) return copy && rate ? { ms: left / rate, scope: 'copy' } : null;
+    // Verification may include files not copied. Until its plan arrives,
+    // scale the entire learned read time by the known copy workload.
+    const field = (copy ? 'copy' : 'verify') + (unit === 'bytes' ? 'Bytes' : 'Files');
     function historicalDuration(stage) {
-      const field = (stage === 'copying' ? 'copy' : 'verify') + (unit === 'bytes' ? 'Bytes' : 'Files');
-      return median(history.filter(h => h[field] >= total / 4 && h[field] <= total * 4)
-        .map(h => total ? h[stage] * total / h[field] : h[stage]));
+      return median(comparable.map(h => total ? h[stage] * total / h[field] : h[stage]));
     }
-    // Verification reads rather than writes. Scale one source hash pass
-    // to the changed portion when there's no comparable verification.
-    const scanned = unit === 'bytes' ? run.bytesScanned : run.filesChecked;
-    const verification = historicalDuration('verifying') ||
-      (reliable && scanned ? run.scanning * Math.min(1, total / scanned) : 0);
+    const verification = historicalDuration('verifying');
     const duration = copy ? historicalDuration('copying') : verification;
     const speed = rate || (duration && total / duration);
     if (left && !speed) return null;
     const remaining = left ? left / speed : 0;
-    if (!copy) return remaining + overhead;
-    return remaining + verification + overhead;
+    return { ms: remaining + (copy ? verification : 0) + overhead, scope: 'total' };
   }
 
   function observe(phase, work, now) {
@@ -128,9 +123,6 @@ function measureBackup(config, saved, started, hasPreviousTree) {
     if (gap < 0 || stale) reliable = false;
     if (changed) {
       if (previous) run[previous.activity] = now - phaseStart;
-      if (previous?.activity === 'scanning' && reliable) {
-        scanProxy = run.scanning * (hasPreviousTree ? 3 : 2);
-      }
       if (staging) {
         const prefix = activity === 'copying' ? 'copy' : 'verify';
         run[prefix + 'Files'] = work.filesTotal;
@@ -155,10 +147,11 @@ function measureBackup(config, saved, started, hasPreviousTree) {
     run.bytesScanned = bytesScanned;
     previous = work;
     last = now;
-    const ms = gap < 0 || stale || interrupted ? null : estimate(work, now - phaseStart, unit);
+    const eta = gap < 0 || stale || interrupted ? null : estimate(work, now - phaseStart, unit);
     return { activity, filesChecked, sampledAt: new Date(now).toISOString(),
       ...(activity === 'copying' && work.filesTotal === 0 ? { noFilesToCopy: true } : {}),
-      etaSeconds: ms > 0 && ms <= maxDuration ? Math.ceil(ms / 1000) : null };
+      ...(eta?.ms > 0 && eta.ms <= maxDuration ?
+        { etaSeconds: Math.ceil(eta.ms / 1000), etaScope: eta.scope } : { etaSeconds: null }) };
   }
 
   function finish(now) {
@@ -166,7 +159,8 @@ function measureBackup(config, saved, started, hasPreviousTree) {
     run.applying = now - phaseStart;
     // No ticks during final tree checks: allow sustained hashing but don't
     // teach the estimator a sleep-sized outlier after a short scan.
-    if (run.applying > Math.max(300000, 10 * scanProxy, 10 * applyDuration())) return;
+    const scanAllowance = run.scanning * (hasPreviousTree ? 3 : 2);
+    if (run.applying > Math.max(300000, 10 * scanAllowance, 10 * applyDuration(comparableHistory()))) return;
     if (validRun(run)) return [...history, run].slice(-5);
   }
   return { observe, finish };

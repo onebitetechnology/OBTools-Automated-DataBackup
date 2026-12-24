@@ -66,6 +66,19 @@ test('schedule-only warning keeps Settings guidance in the dashboard and manual 
   }
 });
 
+test('expired save estimates do not suggest confirmation', () => {
+  const sampledAt = '2026-10-19T00:00:00Z';
+  const operation = { operationId: 'op', destinationId, backupFormatVersion: 2, startedAt: sampledAt,
+    phase: 'applying', timing: { activity: 'applying', etaScope: 'total', etaSeconds: 120, sampledAt } };
+  const project = age => view.projectBackupProgress({ operation, now: Date.parse(sampledAt) + age * 1000 });
+  assert.equal(project(0).etaText, 'About 2 minutes remaining');
+  assert.equal(project(30).etaText, 'Saving changes — keep your drive connected.');
+  operation.timing.etaSeconds = 5;
+  assert.equal(project(5).etaText, 'Saving changes — keep your drive connected.');
+  operation.phase = 'complete';
+  assert.equal(project(5).etaText, 'Finishing up…');
+});
+
 test('checking a tree has no copying or saving ETA', () => {
   const operation = { operationId:'run', destinationId, backupFormatVersion:2, phase:'checking',
     startedAt:'2026-10-19T00:00:00Z', timing:{ activity:'checking', filesChecked:4,

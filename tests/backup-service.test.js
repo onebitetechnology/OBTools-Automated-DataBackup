@@ -272,7 +272,76 @@ test('empty copy plan never announces copying, even after refreshing the operati
   }
 });
 
-test('500 MB bursty USB copy settles near sustained speed and budgets independent reads', async () => {
+test('coldUsbTimeline: 25 files and 1 GB give no whole-run estimate before confirmation', async () => {
+  const f = timedFixture(), run = await f.start();
+  const view = require('../backup-view');
+  const tree = { filesChecked: 25, bytesScanned: 1_000_000_000 };
+  let at = 0;
+  async function sample(second, activity, mb) {
+    const work = { activity, ...tree };
+    if (mb !== undefined) Object.assign(work, { filesTotal: 25, filesDone: Math.floor(mb / 40),
+      bytesTotal: tree.bytesScanned, bytesDone: mb * 1_000_000 });
+    const timing = await run.send(second - at, activity, 0, 0, { work });
+    at = second;
+    return timing;
+  }
+  await run.send(0, 'scanning');
+  for (let second = 20; second <= 140; second += 20) await sample(second, 'scanning');
+  await sample(149, 'copying', 0);
+  await sample(159, 'copying', 250);
+  await sample(169, 'copying', 300);
+  await sample(175, 'copying', 330);
+  await sample(182, 'copying', 365);
+  const copy = await sample(189, 'copying', 400);
+  assert.equal(copy.etaSeconds, 120);
+  assert.equal(copy.etaScope, 'copy');
+  const project = async () => view.projectBackupProgress({
+    operation: (await run.service.getState()).activeOperation, now: f.ports.now() });
+  assert.equal((await project()).etaText, 'About 2 minutes of copying left. Saving and checking come next.');
+  await sample(209, 'copying', 600);
+  await sample(229, 'copying', 800);
+  assert.equal((await sample(246, 'verifying', 0)).etaSeconds, null);
+  for (const second of [254, 430]) {
+    assert.equal((await sample(second, 'applying')).etaSeconds, null);
+    assert.equal((await project()).etaText, 'Saving changes — keep your drive connected.');
+  }
+  await run.finish();
+});
+
+test('whole-run estimate includes learned verification even when more is checked than copied', async () => {
+  const f = timedFixture(), seed = await f.start();
+  await seed.send(0, 'scanning');
+  await seed.send(1, 'copying', 0, 100);
+  await seed.send(2, 'verifying', 0, 1000);
+  await seed.send(8, 'applying');
+  await seed.finish();
+  const run = await f.start();
+  await run.send(0, 'scanning');
+  assert.equal((await run.send(1, 'copying', 0, 100)).etaSeconds, 15);
+  assert.equal((await run.send(2, 'verifying', 0, 100)).etaSeconds, null);
+  await run.finish('failed');
+});
+
+test('same tree with different changed files or bytes cannot borrow a save estimate', async () => {
+  const f = timedFixture(), seed = await f.start();
+  await seed.send(0, 'scanning');
+  await seed.send(1, 'copying');
+  await seed.send(2, 'verifying');
+  await seed.send(3, 'applying');
+  await seed.finish();
+  for (const [filesTotal, bytesTotal] of [[5, 1000], [1, 200], [1, 0], [0, 0]]) {
+    const run = await f.start();
+    await run.send(0, 'scanning');
+    for (const activity of ['copying', 'verifying', 'applying']) {
+      const timing = await run.send(1, activity, 0, bytesTotal, { work: { activity, filesTotal, bytesTotal,
+        filesChecked: 100, bytesScanned: 1000, filesDone: 0, bytesDone: 0 } });
+      assert.equal(timing.etaSeconds, null);
+    }
+    await run.finish('failed');
+  }
+});
+
+test('500 MB bursty USB copy settles near sustained speed and learns independent reads', async () => {
   const f = timedFixture(), MB = 1_000_000;
   f.fileSize = 96;
   const tiny = await f.start();
@@ -292,20 +361,22 @@ test('500 MB bursty USB copy settles near sustained speed and budgets independen
   assert.equal(await tick(0.1, 24), null);
   for (let done = 24; done < 480; done += 24) {
     for (const eta of [await tick(5.9, done + 1), await tick(0.1, done + 24)]) {
-      const expected = (500 - done) / 4 + 4 + 56;
+      const expected = (500 - done) / 4;
       if (done <= 48) assert.equal(eta, null);
       else assert.ok(eta >= expected - 35 && eta <= expected + 40, 'unexpected ETA: ' + eta);
     }
   }
   const verify = await run.send(5, 'verifying', 0, 500 * MB);
-  // The 45-second final checks alone must not satisfy the read budget.
-  assert.ok(verify.etaSeconds > 45 && verify.etaSeconds < 80);
+  assert.equal(verify.etaSeconds, null);
   await run.send(4, 'applying');
   await run.finish('committed', 56);
   const repeat = await f.start();
   await repeat.send(0, 'scanning');
   const warm = await repeat.send(15, 'copying', 0, 500 * MB);
   assert.equal(warm.etaSeconds, 186);
+  assert.equal(warm.etaScope, 'total');
+  assert.equal((await repeat.send(1, 'verifying', 0, 500 * MB)).etaSeconds, 60);
+  assert.equal((await repeat.send(4, 'applying')).etaSeconds, 56);
   await repeat.finish('failed');
 });
 
@@ -315,18 +386,19 @@ test('sparse but timely progress can establish a sustained copy rate', async () 
   await run.send(2, 'copying');
   await run.send(16, 'copying', 100);
   await run.send(16, 'copying', 200);
-  assert.ok((await run.send(16, 'copying', 300)).etaSeconds > 110);
+  assert.equal((await run.send(16, 'copying', 300)).etaSeconds, 112);
   await run.finish('failed');
 });
 
-test('cold ETA uses measured speed, includes verification, adapts and drops stalled predictions', async () => {
+test('cold ETA uses measured copy speed, adapts and drops stalled predictions', async () => {
   const f = timedFixture(), run = await f.start();
   assert.deepEqual(await run.send(0, 'scanning'), { activity: 'scanning', filesChecked: 0, sampledAt: timestamp, etaSeconds: null });
   assert.equal((await run.send(2, 'copying')).etaSeconds, null);
   assert.equal((await run.send(6, 'copying', 100)).etaSeconds, null);
   await run.send(4, 'copying', 200);
   const fast = await run.send(10, 'copying', 300);
-  assert.ok(fast.etaSeconds > 53 && fast.etaSeconds < 60);
+  assert.equal(fast.etaSeconds, 47);
+  assert.equal(fast.etaScope, 'copy');
   const slow = await run.send(10, 'copying', 310);
   assert.ok(slow.etaSeconds > fast.etaSeconds);
   assert.deepEqual((await run.service.getState()).activeOperation.timing, slow);
@@ -340,7 +412,7 @@ test('cold ETA uses measured speed, includes verification, adapts and drops stal
   assert.equal(f.status.appBackups[beta.id].timingHistory?.length || 0, 0);
 });
 
-test('a tiny change still budgets full-tree reads on a cold run and after the tree grows', async () => {
+test('a tiny change cannot predict unmeasured full-tree reads on a cold or much larger tree', async () => {
   for (const warm of [false, true]) {
     const f = timedFixture();
     if (warm) {
@@ -358,14 +430,14 @@ test('a tiny change still budgets full-tree reads on a cold run and after the tr
     await large.send(20, 'copying');
     await large.send(5, 'copying', 100);
     await large.send(5, 'copying', 200);
-    assert.ok((await large.send(10, 'copying', 500)).etaSeconds >= 200);
-    assert.ok((await large.send(1, 'verifying')).etaSeconds >= 200);
-    assert.ok((await large.send(1, 'applying')).etaSeconds >= 200);
+    assert.equal((await large.send(10, 'copying', 500)).etaScope, 'copy');
+    assert.equal((await large.send(1, 'verifying')).etaSeconds, null);
+    assert.equal((await large.send(1, 'applying')).etaSeconds, null);
     await large.finish('committed', 210);
     f.fileSize *= 2;
     const larger = await f.start();
     await larger.send(0, 'scanning');
-    assert.ok((await larger.send(10, 'copying', 0, 0)).etaSeconds >= 400);
+    assert.equal((await larger.send(10, 'copying', 0, 0)).etaSeconds, null);
     await larger.finish('failed');
   }
 });
@@ -406,7 +478,7 @@ test('long preflight still learns; tiny past changes cannot predict a much large
   await next.finish('failed');
 });
 
-test('only comparable clean timings survive restart, including fast transitions and zero-change overhead', async () => {
+test('only comparable clean timings survive restart, excluding unrelated zero-change overhead', async () => {
   const f = timedFixture();
   for (const seconds of [2, 2, 2, 2, 2, 12]) {
     const run = await f.start();
@@ -427,8 +499,8 @@ test('only comparable clean timings survive restart, including fast transitions 
   await repeat.finish('failed');
   const unchanged = await f.start();
   await unchanged.send(0, 'scanning');
-  assert.equal((await unchanged.send(2, 'copying', 0, 0)).etaSeconds >= 5, true);
-  assert.equal((await unchanged.send(1, 'verifying', 0, 0)).etaSeconds >= 5, true);
+  assert.equal((await unchanged.send(2, 'copying', 0, 0)).etaSeconds, null);
+  assert.equal((await unchanged.send(1, 'verifying', 0, 0)).etaSeconds, null);
   await unchanged.send(1, 'applying');
   await unchanged.finish('failed');
   assert.deepEqual(f.status.appBackups[beta.id].timingHistory, history);

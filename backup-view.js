@@ -36,14 +36,18 @@
     const sampled = Date.parse(timing?.sampledAt);
     const age = (current - sampled) / 1000;
     let etaSeconds = null;
-    let etaText = ["applying", "complete"].includes(phase) ? "Finishing up…" :
+    let etaText = phase === "complete" ? "Finishing up…" :
+      phase === "applying" ? "Saving changes — keep your drive connected." :
       phase === "finished-with-issue" ? "Check the backup result." : "Calculating backup time…";
-    if (measured && phase !== "checking" && sampled >= started && age >= 0 && age < 30 &&
+    const copyOnly = timing?.etaScope === "copy";
+    if (measured && phase !== "checking" && (!copyOnly || activity === "copying") &&
+        sampled >= started && age >= 0 && age < 30 &&
         Number.isSafeInteger(timing.etaSeconds) && timing.etaSeconds > age) {
       etaSeconds = timing.etaSeconds - Math.floor(age);
       const minutes = Math.round(etaSeconds / 60);
-      etaText = etaSeconds < 60 ? "Less than a minute remaining" :
-        `About ${minutes} ${minutes === 1 ? "minute" : "minutes"} remaining`;
+      const duration = etaSeconds < 60 ? "Less than a minute" :
+        `About ${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+      etaText = copyOnly ? `${duration} of copying left. Saving and checking come next.` : `${duration} remaining`;
     }
     return { label, elapsedSeconds, indeterminate: true, percent: null, etaSeconds, etaText };
   }
