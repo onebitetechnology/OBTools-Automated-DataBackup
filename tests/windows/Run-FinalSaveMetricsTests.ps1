@@ -3,6 +3,22 @@ $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot '../../windows/DataSafe.Transaction.ps1')
 . (Join-Path $PSScriptRoot 'AppIntegrationTestHelpers.ps1')
 
+function Assert-ApplyMetrics($rows,$Measured,$Interrupt,$BrokenReport) {
+  $apply=@($rows -like '*"applyMs"*')
+  if ($BrokenReport -and $apply.Count) { throw 'Reporting fault was not exercised.' }
+  if (!$Measured -or $BrokenReport) { return }
+  if ($apply.Count -ne 1) { throw 'Expected one final-save metrics record.' }
+  $data=ConvertFrom-Json $apply[0].Substring('__OB_METRICS__:'.Length)
+  $fields=@('applyMs','journalValidationMs','journalValidationCount','journalWriteMs','journalWriteCount','hashMs','hashCount','commitCheckMs','commitCheckCount')
+  if (Compare-Object $fields @($data.PSObject.Properties.Name) -CaseSensitive) { throw 'Unexpected final-save fields.' }
+  foreach ($key in $fields) {
+    $value=$data.$key
+    if ($Interrupt -and $key -eq 'commitCheckCount' -and $value -ne 0) { throw 'Unexpected commit check before promotion.' }
+    if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 0 -or ($key -like '*Count' -and !$value -and !($Interrupt -and $key -eq 'commitCheckCount'))) { throw "Invalid $key." }
+  }
+  Write-Host $apply[0]
+}
+
 function Test-FinalSave([switch]$Measured,[switch]$Interrupt,[switch]$BrokenReport) {
   $f=New-AppFixture
   try {
@@ -33,6 +49,7 @@ function Get-DataSafeDestinationCapabilities($Path) {
     $result=ConvertFrom-DataSafeTransactionJson $markers[0].Substring('__OB_RESULT__:'.Length)
     $rows=@($lines -like '__OB_METRICS__:*')
     if (!$Measured -and $rows.Count) { throw 'Unrequested diagnostics.' }
+    Assert-ApplyMetrics $rows $Measured $Interrupt $BrokenReport
     if ($Interrupt) {
       if ($result.outcome -cne 'failed' -or $result.message -notmatch 'Fixture promotion interrupted') { throw "Lost transaction failure: $lines" }
       if (Get-ChildItem -LiteralPath $f.Destination -Recurse -Force -Filter current-manifest.json) { throw 'Failed apply published a pointer.' }
@@ -49,18 +66,6 @@ function Get-DataSafeDestinationCapabilities($Path) {
       [IO.File]::Copy((Join-Path $repo.LatestRoot "Docs\$name.txt"),$restore)
       if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($restore)) -cne [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("original-$name"))) { throw 'Restored bytes changed.' }
     }
-    $apply=@($rows -like '*"applyMs"*')
-    if ($BrokenReport -and $apply.Count) { throw 'Reporting fault was not exercised.' }
-    if (!$Measured -or $BrokenReport) { return }
-    if ($apply.Count -ne 1) { throw 'Expected one final-save metrics record.' }
-    $data=ConvertFrom-Json $apply[0].Substring('__OB_METRICS__:'.Length)
-    $fields=@('applyMs','journalValidationMs','journalValidationCount','journalWriteMs','journalWriteCount','hashMs','hashCount','commitCheckMs','commitCheckCount')
-    if (Compare-Object $fields @($data.PSObject.Properties.Name) -CaseSensitive) { throw 'Unexpected final-save fields.' }
-    foreach ($key in $fields) {
-      $value=$data.$key
-      if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 0 -or ($key -like '*Count' -and !$value)) { throw "Invalid $key." }
-    }
-    Write-Host $apply[0]
   } finally { Remove-AppFixture $f }
 }
 
@@ -68,4 +73,5 @@ Test-FinalSave -Measured
 Test-FinalSave
 Test-FinalSave -Measured -BrokenReport
 Test-FinalSave -Interrupt
+Test-FinalSave -Measured -Interrupt
 Test-FinalSave -Measured -Interrupt -BrokenReport

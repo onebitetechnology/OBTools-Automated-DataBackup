@@ -56,6 +56,11 @@ test('schedule-only warning keeps Settings guidance in the dashboard and manual 
   await settle();
   await h.run("invokeAction('/api/run-backup', { skipSave: true })");
   assert.equal(h.node('protection-message').textContent,message);
+  assert.equal(h.node('latest-attempt').textContent,'Checked just now — no changes found.');
+  h.context.Date = class extends Date { static now() { return Date.parse(verifiedAt) + 60001; } };
+  h.run('renderStatus()');
+  assert.match(h.node('latest-attempt').textContent,/^Checked .*\d.* — no changes found\.$/);
+  assert.equal(h.node('protection-message').textContent,message);
   assert.ok(h.node('result-modal-message').textContent.startsWith(message));
   assert.equal(h.node('backup-status-card').dataset.level,'warning');
   for (const change of [g=>delete g.health.scheduleMismatchOnly,g=>g.health.issues.push('partial'),

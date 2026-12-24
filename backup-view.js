@@ -135,13 +135,15 @@
       (scheduleWarning || (health?.level === "info" && health.issues.every(issue => issue === "manual"))) &&
       Date.parse(health.lastSuccessAt) === verified;
     const justNowUntil = unchanged && now < verified + 60000 ? verified + 60000 : null;
+    const checkedLabel = unchanged
+      ? `Checked ${justNowUntil ? "just now" : localTime(attempt.verifiedAt,health.verifiedOffset)} — no changes found.` : "";
     if (unchanged && scheduleWarning) {
       title = "Automatic backups need attention";
       tone = "warning";
       message = "Backup checked — no changes found. Automatic backups need attention. Review your schedule in Settings.";
     } else if (unchanged) {
       title = "Backup checked";
-      message = `Checked ${justNowUntil ? "just now" : localTime(attempt.verifiedAt,health.verifiedOffset)} — no changes found.`;
+      message = checkedLabel;
     } else if (lastAttempt?.outcome === "verified-unchanged") {
       title = "Backup check needs confirmation";
       tone = "warning";
@@ -201,7 +203,7 @@
     const layout = folder && !/[<>:"/\\|?*\x00-\x1f]/.test(folder) && !/^\.+$/.test(folder)
       ? base + "\\" + folder + "\\Latest Backup" : base;
     return {
-      backupFormatVersion, title, message, tone, backupTimeLabel, repositories, unchanged, justNowUntil,
+      backupFormatVersion, title, message, tone, backupTimeLabel, repositories, unchanged, justNowUntil, checkedLabel,
       layout,
       countStatus: offline ? "Drive disconnected" : current && !connected ? "Unavailable" : "",
       snapshotCount: v2 ? (saved ? 1 : 0) : (current?.legacySnapshots || []).length,

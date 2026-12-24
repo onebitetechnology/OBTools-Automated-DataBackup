@@ -71,21 +71,23 @@ async function unchanged() {
   return f;
 }
 
-test('old volume at the same drive letter neither authorizes writes nor hides a manual check',async()=>{
-  const f=await unchanged();
-  const {enrollment,journal}=f.state;
-  enrollment.volumeUniqueId='old-volume';
-  enrollment.destinationHash='old-destination';
-  f.state.checksum=createHash('sha256').update(JSON.stringify([enrollment,journal])).digest('hex');
-  await f.ports.service.runBackup();
-  f.now+=86400000;
-  const summary=await f.c.tick();
-  assert.equal(f.calls.length,1);
-  assert.equal(summary.scheduleMismatchOnly,true);
-  assert.match(summary.action,/Settings/);
-  f.verified=false;
-  assert.ok(!(await f.c.getHealth()).scheduleMismatchOnly);
-});
+for (const oldVolume of [true,false]) {
+  test(`${oldVolume ? 'old volume at the same drive letter' : 'destination hash mismatch alone'} neither authorizes writes nor hides a manual check`,async()=>{
+    const f=await unchanged();
+    const {enrollment,journal}=f.state;
+    if (oldVolume) enrollment.volumeUniqueId='old-volume';
+    enrollment.destinationHash='old-destination';
+    f.state.checksum=createHash('sha256').update(JSON.stringify([enrollment,journal])).digest('hex');
+    await f.ports.service.runBackup();
+    f.now+=86400000;
+    const summary=await f.c.tick();
+    assert.equal(f.calls.length,1);
+    assert.equal(summary.scheduleMismatchOnly,true);
+    assert.match(summary.action,/Settings/);
+    f.verified=false;
+    assert.ok(!(await f.c.getHealth()).scheduleMismatchOnly);
+  });
+}
 
 async function interruptedSettlement() {
   const f=await unchanged();

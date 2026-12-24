@@ -2265,7 +2265,7 @@ function renderStatus() {
     if (projected.unchanged) {
       summary.message = health.scheduleMismatchOnly ? projected.message : projected.message + " " + summary.message;
       summary.last = projected.backupTimeLabel;
-      summary.attempt = projected.message;
+      summary.attempt = projected.checkedLabel;
     } else {
       summary.attempt = projected.message;
       if (summary.tone === "good") Object.assign(summary, { tone:projected.tone, title:projected.title, message:projected.message });

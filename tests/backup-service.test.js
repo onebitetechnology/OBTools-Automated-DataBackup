@@ -363,10 +363,11 @@ test('500 MB bursty USB copy settles near sustained speed and learns independent
     for (const eta of [await tick(5.9, done + 1), await tick(0.1, done + 24)]) {
       const expected = (500 - done) / 4;
       if (done <= 48) assert.equal(eta, null);
-      else assert.ok(eta >= expected - 35 && eta <= expected + 40, 'unexpected ETA: ' + eta);
+      else assert.ok(Number.isFinite(eta) && eta > 0 && eta >= expected - 35 && eta <= expected + 40, 'unexpected ETA: ' + eta);
     }
   }
-  const verify = await run.send(5, 'verifying', 0, 500 * MB);
+  assert.equal(await tick(5, 500), null);
+  const verify = await run.send(0, 'verifying', 0, 500 * MB);
   assert.equal(verify.etaSeconds, null);
   await run.send(4, 'applying');
   await run.finish('committed', 56);
