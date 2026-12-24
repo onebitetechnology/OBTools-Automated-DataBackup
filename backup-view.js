@@ -123,13 +123,19 @@
     const summary = confirmed ? scanSummary(attempt) : "";
     const verified = Date.parse(attempt?.verifiedAt);
     const checked = Date.parse(current?.checkedAtUtc);
+    const scheduleWarning = health?.scheduleMismatchOnly === true && health.level === "warning" &&
+      health.issues.length === 1 && health.issues[0] === "setup";
     const unchanged = attempt?.outcome === "verified-unchanged" && confirmed && !operation &&
       own.currentManifestId === attempt.currentManifestId && own.computerId === attempt.computerId &&
       current.lastKnown === false && verified <= checked && checked <= now &&
-      health?.level === "info" && health.issues.every(issue => issue === "manual") &&
+      (scheduleWarning || (health?.level === "info" && health.issues.every(issue => issue === "manual"))) &&
       Date.parse(health.lastSuccessAt) === verified;
     const justNowUntil = unchanged && now < verified + 60000 ? verified + 60000 : null;
-    if (unchanged) {
+    if (unchanged && scheduleWarning) {
+      title = "Automatic backups need attention";
+      tone = "warning";
+      message = "Backup checked — no changes found. Automatic backups need attention. Review your schedule in Settings.";
+    } else if (unchanged) {
       title = "Backup checked";
       message = `Checked ${justNowUntil ? "just now" : localTime(attempt.verifiedAt,health.verifiedOffset)} — no changes found.`;
     } else if (lastAttempt?.outcome === "verified-unchanged") {

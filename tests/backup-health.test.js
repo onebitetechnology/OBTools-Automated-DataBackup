@@ -23,6 +23,47 @@ function fixture(now = due) {
         computerId: 'pc', folderName: 'repo', state: 'committed', currentTransactionId: 'tx', currentManifestId: 'm' }] } };
 }
 
+function staleEnrollmentOnly() {
+  const input = fixture();
+  input.enrollment.volumeUniqueId = 'previous-volume';
+  const { verifiedAt: prior, committedAt, destinationId, ...baseline } = input.lastClean;
+  const verifiedAt = new Date(due - minute).toISOString();
+  Object.assign(input.catalog,{backupFormatVersion:2, lastKnown:false, checkedAtUtc:verifiedAt});
+  Object.assign(input.lastClean,{verifiedAt, outcome:'verified-unchanged', operationId:'manual'});
+  input.lastCommitted = {destinationId, transactionId:'tx', committedAt};
+  input.lastAttempt = {...input.lastCommitted, schema:'datasafe.app-backup-result', formatVersion:1,
+    backupFormatVersion:2, baseline, operationId:'manual', outcome:'verified-unchanged', attemptedAt:verifiedAt,
+    verifiedAt, freshScan:true, fullTreeVerified:true, failureCode:null, recoveryAction:'none', warnings:[],
+    copyBytes:0, bytesVerified:12, filesVerified:1, historyCounts:{previousVersions:0,deletedFiles:0},
+    scanCounts:{files:1,directories:1,unchanged:1,sourceErrors:0,added:0,moved:0,contentChanged:0,metadataChanged:0}};
+  const {lastClean,lastCommitted,lastAttempt} = input;
+  input.status = {appBackups:{disk:{lastClean,lastCommitted,lastAttempt}}};
+  return input;
+}
+
+test('stale destination enrollment blocks due writes but preserves a verified manual result',()=>{
+  const input = staleEnrollmentOnly();
+  const summary = assessHealth(input);
+  assert.equal(nextAction(input).action,'blocked');
+  assert.equal(summary.scheduleMismatchOnly,true);
+  assert.equal(summary.level,'warning');
+  assert.deepEqual(summary.issues,['setup']);
+  for (const change of [
+    f=>f.config.jobs[0].source='other', f=>f.enrollment.sourceFingerprint='other',
+    f=>delete f.enrollment.volumeUniqueId, f=>f.catalog.checkedAtUtc='2026-01-01T12:00:00Z',
+    f=>f.catalog.repositories[0].currentManifestId='other', f=>delete f.lastAttempt.fullTreeVerified,
+    f=>delete f.status, f=>delete f.status.appBackups.disk.lastCommitted,
+    f=>f.lastAttempt.scheduledBinding='automatic', f=>f.journal={pending:{}},
+    f=>f.journal={failureCode:'access'}, f=>f.activeOperation={}, f=>f.taskState.verified=false,
+    f=>{f.enrollment.volumeUniqueId='vol'; f.taskState.verified=false;},
+    f=>{f.enrollment.volumeUniqueId='vol'; f.enrollment.sourceFingerprint='other';}
+  ]) {
+    const changed = staleEnrollmentOnly();
+    change(changed);
+    assert.ok(!assessHealth(changed).scheduleMismatchOnly,String(change));
+  }
+});
+
 test('an incomplete verification cannot advance the schedule or hide the prior failure',()=>{
   const input=fixture();
   input.journal={failureCode:'source',firstFailureAt:new Date(due-minute).toISOString()};

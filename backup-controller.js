@@ -90,8 +90,14 @@ function createBackupController(ports) {
     }
     const cleanupNeeded = !invalid && !enrollment && saved?.cleanupNeeded === true;
     const input = { ...state, config, status:await ports.readStatus(), now:now(), enrollment, journal, taskState, invalid, cleanupNeeded };
-    if (enrollment && (hash(config.destination)!==enrollment.destinationHash ||
-        (state.catalog?.state==='committed' && !ready(input)))) input.taskState = {...taskState,verified:false};
+    if (enrollment) {
+      const destinationChanged = hash(config.destination)!==enrollment.destinationHash;
+      const notReady = state.catalog?.state==='committed' && !ready(input);
+      // Keep inspection evidence separate from authorization. A changed
+      // destination must still fail the task gate, including during settlement.
+      input.destinationMismatchOnly = destinationChanged && !notReady && taskState?.verified === true;
+      if (destinationChanged || notReady) input.taskState = {...taskState,verified:false};
+    }
     return input;
   }
   function health(input) {

@@ -2263,7 +2263,7 @@ function renderStatus() {
   const summary = health ? window.DataSafeBackupView.projectHealth(health, attempt) : projected || protectionSummary(state.status);
   if (projected && health && attempt?.outcome === "verified-unchanged") {
     if (projected.unchanged) {
-      summary.message = projected.message + " " + summary.message;
+      summary.message = health.scheduleMismatchOnly ? projected.message : projected.message + " " + summary.message;
       summary.last = projected.backupTimeLabel;
       summary.attempt = projected.message;
     } else {

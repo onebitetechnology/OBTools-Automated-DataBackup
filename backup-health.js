@@ -246,7 +246,16 @@ function assessHealth(input) {
   const notificationReceipts = notificationKey ? [...immediate, ...(slotId ? [reminder] : [])] : [];
   const elapsed = late && stage ? ' Overdue by ' + Math.floor((now - dueAt) / day) + ' days.' : '';
   const clock = input.taskState?.calendar;
+  const scheduleMismatchOnly = automatic && !running && dueAt != null &&
+    issues.size === 1 && issues.has('setup') &&
+    enrollment.destinationId && enrollment.volumeUniqueId &&
+    ['computerId','folderName','sourceFingerprint'].every(key => enrollment[key] === input.lastClean?.[key]) &&
+    (input.destinationMismatchOnly === true || (input.taskState?.verified === true &&
+      (enrollment.destinationId !== config.destination.id || enrollment.volumeUniqueId !== config.destination.volumeUniqueId))) &&
+    input.lastAttempt?.outcome === 'verified-unchanged' && !Object.hasOwn(input.lastAttempt,'scheduledBinding') &&
+    input.status !== undefined && clean != null && !input.catalog?.inspectionFailed && !checkRepository(input,false);
   return { issues: [...issues], title, action, message: title + '.' + elapsed + ' ' + action + ' Get help in DataSafe.',
+    ...(scheduleMismatchOnly ? {scheduleMismatchOnly} : {}),
     dueOffset:clock?.dueOffset, verifiedOffset:clock?.verifiedOffset, attemptOffset:clock?.attemptOffset,
     level, lastSuccessAt: iso(clean), dueAt: iso(dueAt), slotId: slotId ?? null,
     notificationKey, notificationReceipts };

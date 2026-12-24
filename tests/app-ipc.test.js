@@ -173,6 +173,12 @@ test('tray separates a verified check from the saved version and never reuses it
     const sampleStatus={appBackups:{[live.config.destination.id]:{lastAttempt:live.lastAttempt}}};
     summarizeProtectionForTray(live.config,sampleStatus)`,h.context);
   assert.match(tray.message,/checked .*no changes found.*last version saved/i);
+  const warning = vm.runInContext(`
+    displayHealth(live.config,{...sampleHealth,level:'warning',issues:['setup'],enabled:true,
+      scheduleMismatchOnly:true,title:'Automatic backups need attention'},live);
+    summarizeProtectionForTray(live.config,sampleStatus)`,h.context);
+  assert.equal(warning.level,'warning');
+  assert.match(warning.message,/no changes found.*Settings/i);
   state.config.destination.volumeUniqueId = 'replacement';
   assert.doesNotMatch(vm.runInContext('summarizeProtectionForTray(live.config,sampleStatus)',h.context).message,/no changes found/i);
 });

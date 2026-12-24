@@ -40,6 +40,32 @@ test('verified check distinguishes the original version and requires current hea
   }
 });
 
+test('schedule-only warning keeps Settings guidance in the dashboard and manual result',async()=>{
+  const f=fixture();
+  const verifiedAt=new Date(Date.now()-3000).toISOString();
+  f.catalog.checkedAtUtc=verifiedAt;
+  f.lastAttempt={outcome:'verified-unchanged',destinationId,backupFormatVersion:2,verifiedAt,
+    transactionId:'tx-A',currentManifestId:'manifest-A',computerId:'pc'};
+  f.health={enabled:true,level:'warning',issues:['setup'],scheduleMismatchOnly:true,lastSuccessAt:verifiedAt,
+    title:'Automatic backups need attention',action:'Review automatic backups in Settings.'};
+  const message='Backup checked — no changes found. Automatic backups need attention. Review your schedule in Settings.';
+  const result=view.projectBackupView(f);
+  assert.equal(result.tone,'warning');
+  assert.equal(result.message,message);
+  const h=renderer(f);
+  await settle();
+  await h.run("invokeAction('/api/run-backup', { skipSave: true })");
+  assert.equal(h.node('protection-message').textContent,message);
+  assert.ok(h.node('result-modal-message').textContent.startsWith(message));
+  assert.equal(h.node('backup-status-card').dataset.level,'warning');
+  for (const change of [g=>delete g.health.scheduleMismatchOnly,g=>g.health.issues.push('partial'),
+    g=>g.catalog.lastKnown=true,g=>g.catalog.repositories[0].currentManifestId='other']) {
+    const changed=structuredClone(f);
+    change(changed);
+    assert.doesNotMatch(view.projectBackupView(changed).message,/no changes found/i);
+  }
+});
+
 test('checking a tree has no copying or saving ETA', () => {
   const operation = { operationId:'run', destinationId, backupFormatVersion:2, phase:'checking',
     startedAt:'2026-10-19T00:00:00Z', timing:{ activity:'checking', filesChecked:4,
