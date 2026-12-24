@@ -16,6 +16,16 @@ if ($MeasureBackup) { [Console]::WriteLine('__OB_METRICS__:{"ready":true}') }
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+function Write-DataSafeApplyMetrics($Timers, [long]$ApplyMs) {
+  # Inclusive times overlap: journal writes validate; commit checks hash.
+  $record = @{applyMs=$ApplyMs}
+  foreach ($name in $Timers.Keys) {
+    $record[$name+'Ms'] = $Timers[$name].Clock.ElapsedMilliseconds
+    $record[$name+'Count'] = $Timers[$name].CountCalls
+  }
+  [Console]::WriteLine('__OB_METRICS__:' + (ConvertTo-Json $record -Compress))
+}
+
 $safetyModulePath = Join-Path $PSScriptRoot "DataSafe.Safety.ps1"
 . $safetyModulePath
 . (Join-Path $PSScriptRoot 'DataSafe.Repository.ps1')
@@ -769,7 +779,24 @@ function Invoke-IncrementalBackup($Config, $Status) {
   $null = Stage-DataSafeTransaction $transaction -OnProgress $reportWork
   $Status.copyBytes = $plan.StageBytes
   Send-DataSafeWork @{activity='applying'} $reportWork
-  try { $result = Invoke-DataSafeTransaction $transaction }
+  try {
+    if ($MeasureBackup) {
+      $timers = @{}
+      foreach ($name in 'journalValidation','journalWrite','hash','commitCheck') {
+        $timers[$name] = @{ Clock=[Diagnostics.Stopwatch]::new(); CountCalls=0L }
+      }
+      $script:DataSafeApplyMetrics = $timers
+      $stageClock.Restart()
+    }
+    try { $result = Invoke-DataSafeTransaction $transaction }
+    finally {
+      $script:DataSafeApplyMetrics = $null
+      if ($MeasureBackup) {
+        try { Write-DataSafeApplyMetrics $timers $stageClock.ElapsedMilliseconds }
+        catch { } # Reporting must never obscure a transaction failure or trigger recovery.
+      }
+    }
+  }
   catch {
     # A terminal journal write can fail AFTER pointer publication. Only the
     # public recovery verifier may classify that as committed-with-warning.

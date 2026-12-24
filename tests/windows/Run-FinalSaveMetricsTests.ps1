@@ -1,0 +1,71 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot '../../windows/DataSafe.Transaction.ps1')
+. (Join-Path $PSScriptRoot 'AppIntegrationTestHelpers.ps1')
+
+function Test-FinalSave([switch]$Measured,[switch]$Interrupt,[switch]$BrokenReport) {
+  $f=New-AppFixture
+  try {
+    Write-DataSafeJson $f.StatusPath ([PSCustomObject]@{lastBackupAt=$null;lastBackupAttemptAt=$null;lastBackupResult=$null;lastBackupMessage='';destinationStatus='Unknown';recentSnapshots=@()})
+    $module=Join-Path $f.Bin 'DataSafe.AppIntegration.ps1'
+    # Model a 128 GiB destination in the disposable worker. Keep actual free
+    # space, volume identity, filesystem capabilities and all reserve checks.
+    [IO.File]::AppendAllText($module,@'
+
+$script:realCapabilities=(Get-Command Get-DataSafeDestinationCapabilities).ScriptBlock
+function Get-DataSafeDestinationCapabilities($Path) {
+  $capability=& $script:realCapabilities $Path
+  $capability.TotalBytes=[long]128GB
+  return $capability
+}
+'@)
+    if ($Interrupt) {
+      [IO.File]::AppendAllText($module,"`nfunction Invoke-DataSafeOwnedPromotion { throw 'Fixture promotion interrupted.' }`n")
+    }
+    if ($BrokenReport) {
+      [IO.File]::AppendAllText($module,"`nfunction Write-DataSafeApplyMetrics { throw 'Fixture metrics unavailable.' }`n")
+    }
+    $options=@('-ManualBetaRun','-AppOperationId',[guid]::NewGuid().ToString())
+    if ($Measured) { $options+='-MeasureBackup' }
+    $lines=& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $f.Bin backup-engine.ps1) -ConfigPath $f.ConfigPath -StatusPath $f.StatusPath @options
+    $markers=@($lines -like '__OB_RESULT__:*')
+    if ($markers.Count -ne 1 -or ($LASTEXITCODE -eq 0) -eq [bool]$Interrupt) { throw "Unexpected worker exit: $lines" }
+    $result=ConvertFrom-DataSafeTransactionJson $markers[0].Substring('__OB_RESULT__:'.Length)
+    $rows=@($lines -like '__OB_METRICS__:*')
+    if (!$Measured -and $rows.Count) { throw 'Unrequested diagnostics.' }
+    if ($Interrupt) {
+      if ($result.outcome -cne 'failed' -or $result.message -notmatch 'Fixture promotion interrupted') { throw "Lost transaction failure: $lines" }
+      if (Get-ChildItem -LiteralPath $f.Destination -Recurse -Force -Filter current-manifest.json) { throw 'Failed apply published a pointer.' }
+      return
+    }
+    if ($result.outcome -cne 'committed') { throw 'Unexpected backup outcome.' }
+    $authority=Read-AppFixtureAuthority $f.Root
+    $repo=$authority.repository
+    $journal=Read-DataSafeTransaction (Join-Path $repo.TransactionRoot ($result.transactionId+'.json'))
+    if ($journal.state -cne 'committed' -or $authority.pointer.transactionId -cne $journal.transactionId) { throw 'Inconsistent commit.' }
+    $null=Assert-DataSafeCurrentPointer $repo $authority.pointer $journal.currentManifest
+    foreach ($name in 'a','b','c','d') {
+      $restore=Join-Path $f.Root "$name.restored"
+      [IO.File]::Copy((Join-Path $repo.LatestRoot "Docs\$name.txt"),$restore)
+      if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($restore)) -cne [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("original-$name"))) { throw 'Restored bytes changed.' }
+    }
+    $apply=@($rows -like '*"applyMs"*')
+    if ($BrokenReport -and $apply.Count) { throw 'Reporting fault was not exercised.' }
+    if (!$Measured -or $BrokenReport) { return }
+    if ($apply.Count -ne 1) { throw 'Expected one final-save metrics record.' }
+    $data=ConvertFrom-Json $apply[0].Substring('__OB_METRICS__:'.Length)
+    $fields=@('applyMs','journalValidationMs','journalValidationCount','journalWriteMs','journalWriteCount','hashMs','hashCount','commitCheckMs','commitCheckCount')
+    if (Compare-Object $fields @($data.PSObject.Properties.Name) -CaseSensitive) { throw 'Unexpected final-save fields.' }
+    foreach ($key in $fields) {
+      $value=$data.$key
+      if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 0 -or ($key -like '*Count' -and !$value)) { throw "Invalid $key." }
+    }
+    Write-Host $apply[0]
+  } finally { Remove-AppFixture $f }
+}
+
+Test-FinalSave -Measured
+Test-FinalSave
+Test-FinalSave -Measured -BrokenReport
+Test-FinalSave -Interrupt
+Test-FinalSave -Measured -Interrupt -BrokenReport

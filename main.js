@@ -1571,6 +1571,8 @@ async function measureOperation(action) {
 function recordBackupMetrics(values, target = backupMetrics.getStore()) {
   if (!target) return;
   const fields = ['launchMs','inspectionMs','catalogMs','sourceScanMs','planningMs','verificationMs',
+    'applyMs','journalValidationMs','journalValidationCount','journalWriteMs','journalWriteCount',
+    'hashMs','hashCount','commitCheckMs','commitCheckCount',
     'filesChecked','bytesScanned','confirmationMs','operationMs','uiCompletionMs'];
   const metrics = Object.fromEntries(fields.filter(k => Number.isSafeInteger(values?.[k]) && values[k] >= 0)
     .map(k => [k,values[k]]));

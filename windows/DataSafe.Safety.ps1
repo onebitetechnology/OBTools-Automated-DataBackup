@@ -330,7 +330,20 @@ function Write-DataSafeAtomicJson([string]$Path, $Value, [switch]$CreateOnly) {
   }
 }
 
+# Active only inside the measured worker's normal transaction apply. Each
+# category accumulates sub-millisecond calls before rounding for reporting.
+$script:DataSafeApplyMetrics = $null
+
 function Get-DataSafeSha256([string]$Path) {
+  if ($null -eq $script:DataSafeApplyMetrics) { return Get-DataSafeFileDigest $Path }
+  $metric = $script:DataSafeApplyMetrics.hash
+  $metric.CountCalls++
+  $metric.Clock.Start()
+  try { return Get-DataSafeFileDigest $Path }
+  finally { $metric.Clock.Stop() }
+}
+
+function Get-DataSafeFileDigest([string]$Path) {
   $extendedPath = ConvertTo-DataSafeExtendedPath $Path
   if ([string]::IsNullOrWhiteSpace($extendedPath) -or -not [System.IO.File]::Exists($extendedPath)) {
     throw "DataSafe could not read a file needed for integrity verification: $Path"

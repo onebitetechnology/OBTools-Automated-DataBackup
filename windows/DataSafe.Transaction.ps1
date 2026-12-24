@@ -135,6 +135,15 @@ function Assert-DataSafePriorEvidence($Repository,$Transaction,$Pointer=(Read-Da
 }
 
 function Assert-DataSafeTransactionSchema($Transaction, [string]$Path) {
+  if ($null -eq $script:DataSafeApplyMetrics) { return Assert-DataSafeTransactionSchemaCore $Transaction $Path }
+  $metric = $script:DataSafeApplyMetrics.journalValidation
+  $metric.CountCalls++
+  $metric.Clock.Start()
+  try { return Assert-DataSafeTransactionSchemaCore $Transaction $Path }
+  finally { $metric.Clock.Stop() }
+}
+
+function Assert-DataSafeTransactionSchemaCore($Transaction, [string]$Path) {
   $version = Get-DataSafeManifestScalar $Transaction 'formatVersion' 'integer'
   $fields = @('schema','formatVersion','operationSchemaVersion','transactionId','computerId','repositoryRoot','state','createdUtc','previousBackupTimestamp','displayHistoryFolder','previousManifest','currentManifest','stageBytes','peakRequiredBytes','metadataOverheadBytes','reserveBytes','operations','failure')
   if ($version -ge 2) { $fields += @('previousPointer','pointerCaptured','destinationFileSystem','timestampToleranceTicks') }
@@ -407,6 +416,15 @@ function Read-DataSafeTransaction([string]$Path) {
 }
 
 function Write-DataSafeTransactionJournal($Transaction, [string]$Path, [switch]$CreateOnly) {
+  if ($null -eq $script:DataSafeApplyMetrics) { return Write-DataSafeTransactionJournalCore $Transaction $Path -CreateOnly:$CreateOnly }
+  $metric = $script:DataSafeApplyMetrics.journalWrite
+  $metric.CountCalls++
+  $metric.Clock.Start()
+  try { Write-DataSafeTransactionJournalCore $Transaction $Path -CreateOnly:$CreateOnly }
+  finally { $metric.Clock.Stop() }
+}
+
+function Write-DataSafeTransactionJournalCore($Transaction, [string]$Path, [switch]$CreateOnly) {
   $null = Assert-DataSafeTransactionSchema $Transaction $Path
   $json = ConvertTo-Json -InputObject $Transaction -Depth 32
   if ([decimal]2 * [Text.Encoding]::UTF8.GetByteCount($json) -gt $Transaction.metadataOverheadBytes) { throw 'DataSafe transaction durable metadata exceeds plan allowance.' }
@@ -1077,6 +1095,15 @@ function Initialize-DataSafeApplyJournal($Owner) {
 }
 
 function Assert-DataSafeTransactionCommit($Owner) {
+  if ($null -eq $script:DataSafeApplyMetrics) { return Assert-DataSafeTransactionCommitCore $Owner }
+  $metric = $script:DataSafeApplyMetrics.commitCheck
+  $metric.CountCalls++
+  $metric.Clock.Start()
+  try { Assert-DataSafeTransactionCommitCore $Owner }
+  finally { $metric.Clock.Stop() }
+}
+
+function Assert-DataSafeTransactionCommitCore($Owner) {
   $tx = $Owner.Transaction
   $pointer = Read-DataSafeCurrentPointer $Owner.Repository
   if ($null -eq $pointer -or $pointer.transactionId -cne $tx.transactionId) { throw 'DataSafe transaction cannot commit without its durable pointer.' }
