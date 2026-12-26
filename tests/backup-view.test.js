@@ -553,6 +553,47 @@ test('replacementJourney: failed schedule review has a retry and never leaks wor
   assert.deepEqual(calls,[]);
 });
 
+test('replacementJourney: config persisted before a catalog failure is reconciled without another confirmation',async()=>{
+  const {r,run,api,payload,calls}=replacementJourney(); await settle();
+  await r('setup').click();
+  r('letter').value='Y'; await r('preview').click();
+  for(const key of ['destination','limitations']){r(key).checked=true;r(key).listeners.change();}
+  api.confirmReplacement=async()=>{
+    payload.config.destination={...payload.config.destination,id:'persisted',driveLetter:'Y',volumeUniqueId:'volume-B'};
+    payload.config.knownDestinations.push(payload.config.destination);
+    payload.catalog.destinationId='persisted';
+    payload.catalog.volumeMatch=true;
+    payload.health={enabled:false,issues:[],replacement:{pending:true,ready:false,previousId:destinationId}};
+    throw Error('PRIVATE');
+  };
+  await r('confirm').click();
+  assert.equal(run('state.config.destination.id'),'persisted');
+  assert.equal(r('dialog').open,false);
+  assert.equal(r('manual').disabled,false);
+  assert.equal(r('switch').hidden,false);
+  assert.deepEqual(calls,[]);
+});
+
+for(const phase of ['review','edit']) test('replacementJourney: stale schedule at '+phase+' allows immediate retry',async()=>{
+  const {r,run,api,calls}=replacementJourney(true); await settle();
+  const success=api.reviewReplacementSchedule;
+  if(phase==='review') api.reviewReplacementSchedule=async()=>{
+    await run('refreshBackupCatalog()');
+    return success();
+  };
+  await r('schedule').click();
+  if(phase==='edit'){
+    await run('refreshBackupCatalog()');
+    await r('edit').click();
+  }
+  assert.equal(r('reuse').hidden,true);
+  assert.equal(r('retry').hidden,false);
+  api.reviewReplacementSchedule=success;
+  await r('retry').click();
+  assert.equal(r('reuse').hidden,false);
+  assert.deepEqual(calls,[]);
+});
+
 test('replacementJourney: a late selection response cannot replace a newer selection',async()=>{
   const {r,run,api,payload}=replacementJourney(); await settle();
   await r('setup').click();

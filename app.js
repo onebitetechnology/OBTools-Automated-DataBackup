@@ -2033,9 +2033,9 @@ function renderReplacement(view, busy) {
   replacement("manual").disabled = busy || !view.canManualBackup;
 }
 
-function resetDriveReview(message = "") {
+function resetDriveReview(message = "", retrySchedule = false) {
   driveReview = null;
-  replacement("retry").hidden = true;
+  replacement("retry").hidden = !retrySchedule;
   replacement("details").textContent = message;
   for (const name of ["confirm","known","recover","consent","reuse","edit","off"]) replacement(name).hidden = true;
   replacement("limitations").checked = replacement("destination").checked = false;
@@ -2079,11 +2079,11 @@ async function reviewDrive(schedule) {
     const saved = await api.getState();
     if (driveReview !== review) return;
     if (!currentDriveReview(review) || enrollmentSelection(collectConfig()) !== enrollmentSelection(normalizeConfig(saved.config))) {
-      return resetDriveReview("Save your sources and drive choices, then try again.");
+      return resetDriveReview("Save your sources and drive choices, then try again.", schedule);
     }
     const result = schedule ? await api.reviewReplacementSchedule() : await api.previewReplacement(letter);
     if (driveReview !== review) return;
-    if (!currentDriveReview(review)) return resetDriveReview("Your choices changed. Review them again.");
+    if (!currentDriveReview(review)) return resetDriveReview("Your choices changed. Review them again.", schedule);
     review.result = result;
     const sources = "Sources: " + result.sources.join(", ");
     if (schedule) {
@@ -2118,8 +2118,7 @@ async function reviewDrive(schedule) {
     replacement("details").textContent = lines.filter(Boolean).join("\n");
   } catch {
     if (driveReview === review) {
-      resetDriveReview("Could not verify your choices. Check the drive, then try again or get help.");
-      replacement("retry").hidden = !schedule;
+      resetDriveReview("Could not verify your choices. Check the drive, then try again or get help.", schedule);
     }
   }
 }
@@ -2140,22 +2139,36 @@ async function selectReviewedDrive(known) {
   resetDriveReview("Checking the drive again and saving your choice…");
   try {
     const api = window.onebiteDesktop;
-    const payload = known ? await api.selectKnownReplacement({knownId,letter:review.letter}) :
-      await api.confirmReplacement({reviewId,confirmedDestination,confirmedLimitations});
+    let payload;
+    let selectionFailed = false;
+    try {
+      payload = known ? await api.selectKnownReplacement({knownId,letter:review.letter}) :
+        await api.confirmReplacement({reviewId,confirmedDestination,confirmedLimitations});
+    } catch {
+      // The write can succeed before catalog refresh fails. Read the full saved
+      // selection: a catalog alone would be rejected against the old drive ID.
+      selectionFailed = true;
+      payload = await api.getState();
+    }
     if (savedSettings !== review.saved || JSON.stringify(collectConfig()) !== review.saved) {
       return resetDriveReview("Your selection changed. Reopen DataSafe to check which drive was saved.");
     }
+    const destination = payload.config.destination;
+    const unchanged = destination.id === state.config.destination.id &&
+      destination.driveLetter === state.config.destination.driveLetter;
     clearBackupSelection();
     state.config = normalizeConfig(payload.config);
     state.status = normalizeStatus(payload.status);
     applyBackupProjection(payload);
     renderConfig({saved:true});
     renderStatus();
+    if (selectionFailed && unchanged) {
+      return resetDriveReview("Selection not confirmed. Check the drive again or get help.");
+    }
     driveDialog.close();
     (replacement("guide").hidden ? el.backupStatusCard : replacement("heading")).focus();
   } catch {
-    resetDriveReview("Selection not confirmed. Check the drive again or get help.");
-    await refreshBackupCatalog().catch(() => {});
+    resetDriveReview("Could not check which drive was saved. Reopen DataSafe before continuing or get help.");
   } finally {
     selectingDrive = false;
     for (const name of ["letter","preview","cancel"]) replacement(name).disabled = false;
@@ -2193,7 +2206,7 @@ function decideSchedule(choice) {
   const review = choice === "edit" ? scheduleEdit : driveReview;
   if (!review?.result?.schedule) return;
   if (!currentDriveReview(review) || !state.health?.replacement?.canReuse) {
-    if (driveDialog.open) closeDriveDialog();
+    if (driveDialog.open) return resetDriveReview("Choices changed. Review your schedule again.", true);
     if (scheduleEdit) closeSettingsDrawer();
     showResultModal({title:"Review your schedule again",message:"Save any changes and check your drive before choosing a schedule."});
     return;
@@ -2211,7 +2224,7 @@ function decideSchedule(choice) {
 
 for (const choice of ["reuse","off"]) replacement(choice).addEventListener("click", () => decideSchedule(choice));
 replacement("edit").addEventListener("click", () => {
-  if (!currentDriveReview(driveReview)) return resetDriveReview("Choices changed. Review your schedule again.");
+  if (!currentDriveReview(driveReview)) return resetDriveReview("Choices changed. Review your schedule again.", true);
   scheduleEdit = driveReview;
   const s = scheduleEdit.result.schedule;
   closeDriveDialog();
