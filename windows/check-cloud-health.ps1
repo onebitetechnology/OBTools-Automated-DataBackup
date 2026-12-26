@@ -121,10 +121,17 @@ function Get-OneDriveAccounts {
   return $accounts.ToArray()
 }
 
+function Get-SetupDriveType([string]$Root) {
+  return [IO.DriveInfo]::new($Root).DriveType
+}
+
 function Get-LocalDirectory([string]$Path) {
   $expanded = [Environment]::ExpandEnvironmentVariables($Path)
   if ($expanded -notmatch '^[A-Za-z]:[\\/]') { return '' }
   try {
+    # A drive letter may point at a network share. Reject it before any path I/O.
+    $driveType = Get-SetupDriveType ([IO.Path]::GetPathRoot($expanded))
+    if ($driveType -notin @('Fixed','Removable','Ram')) { return '' }
     $full = [IO.Path]::GetFullPath($expanded).TrimEnd('\')
     if (($full.Length -gt 2) -and ([IO.Directory]::Exists($full))) { return $full }
   } catch { return '' }
@@ -155,11 +162,11 @@ function Get-KnownFolderPath([string]$RegistryName, [string]$FallbackFolderName)
   }
 
   if ($FallbackFolderName -eq "Documents") {
-    return [Environment]::GetFolderPath("MyDocuments")
+    return [Environment]::GetFolderPath("MyDocuments", "DoNotVerify")
   }
 
   if ($FallbackFolderName -eq "Desktop") {
-    return [Environment]::GetFolderPath("Desktop")
+    return [Environment]::GetFolderPath("Desktop", "DoNotVerify")
   }
 
   if ([string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
@@ -170,9 +177,10 @@ function Get-KnownFolderPath([string]$RegistryName, [string]$FallbackFolderName)
 }
 
 function Get-OneDriveInstallation {
-  if ($env:LOCALAPPDATA -and [IO.File]::Exists("$env:LOCALAPPDATA\Microsoft\OneDrive\OneDrive.exe")) { return 'user' }
+  $userBase = Get-LocalDirectory $env:LOCALAPPDATA
+  if ($userBase -and [IO.File]::Exists("$userBase\Microsoft\OneDrive\OneDrive.exe")) { return 'user' }
   foreach ($name in @('ProgramFiles','ProgramW6432','ProgramFiles(x86)')) {
-    $base = [Environment]::GetEnvironmentVariable($name)
+    $base = Get-LocalDirectory ([Environment]::GetEnvironmentVariable($name))
     if ($base -and [IO.File]::Exists("$base\Microsoft OneDrive\OneDrive.exe")) { return 'machine' }
   }
   return 'absent'
@@ -186,6 +194,7 @@ function Get-FolderLocation($Path, $Roots) {
 }
 
 if ($InteractiveCheck) {
+  $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
   $accounts = @(Get-OneDriveAccounts)
   $roots = @(Get-OneDriveSyncRoots $accounts)
   $result = [ordered]@{
@@ -195,10 +204,10 @@ if ($InteractiveCheck) {
     verificationScope = 'local-configuration'
     installation = Get-OneDriveInstallation
     accountConfigured = [bool]($accounts | Where-Object { $_.HasIdentity })
-    running = [bool](Get-Process OneDrive -ErrorAction SilentlyContinue)
+    running = [bool](Get-Process OneDrive -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId })
     desktop = Get-FolderLocation (Get-KnownFolderPath 'Desktop' 'Desktop') $roots
     documents = Get-FolderLocation (Get-KnownFolderPath 'Personal' 'Documents') $roots
-    checkedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+    checkedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture)
   }
   Write-Output ('__OB_RESULT__:' + (ConvertTo-Json $result -Compress))
   return

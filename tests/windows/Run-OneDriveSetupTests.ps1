@@ -25,7 +25,11 @@ function Get-ItemProperty($LiteralPath) {
   if ($LiteralPath -eq 'HKCU:\Environment') { return [pscustomobject]@{OneDrive=$envRoot} }
   throw 'Unexpected registry key'
 }
-function Get-Process { if ($clientRunning) { [pscustomobject]@{ProcessName='OneDrive'} } }
+function Get-Process {
+  $currentSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+  if ($otherSession) { [pscustomobject]@{ProcessName='OneDrive';SessionId=($currentSession + 1)} }
+  if ($clientRunning) { [pscustomobject]@{ProcessName='OneDrive';SessionId=$currentSession} }
+}
 function Probe {
   $lines = @(& $worker -ConfigPath $config -StatusPath $status -InteractiveCheck -RequestId $request)
   Assert ($lines.Count -eq 1 -and $lines[0].StartsWith('__OB_RESULT__:')) 'one marker'
@@ -54,6 +58,7 @@ try {
     Business1=[pscustomobject]@{cid='SECRET';UserFolder=$work}
   }
   $clientRunning = $true
+  $otherSession = $true
   foreach ($dir in @($desktop,$documents,$sibling)) { [void][IO.Directory]::CreateDirectory($dir) }
   [IO.File]::WriteAllText($config,'{"destination":{"backupFormatVersion":2}}')
   [IO.File]::WriteAllText($status,'{"backup":"keep"}')
@@ -64,16 +69,35 @@ try {
   $r = Probe
   Assert ($r.installation -eq 'machine' -and $r.running -and $r.accountConfigured) 'machine installation'
   Assert ($r.desktop -eq 'inside' -and $r.documents -eq 'inside') 'multiple roots'
+  $thread = [Threading.Thread]::CurrentThread
+  $savedCulture = $thread.CurrentCulture
+  try {
+    $alternate = [Globalization.CultureInfo]::new('th-TH')
+    $alternate.DateTimeFormat.TimeSeparator = '.'
+    $thread.CurrentCulture = $alternate
+    $line = & $worker -ConfigPath $config -StatusPath $status -InteractiveCheck -RequestId $request
+    $year = [DateTime]::UtcNow.Year
+    Assert ($line -match ('"checkedAt":"' + $year + '-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"')) 'invariant timestamp'
+  } finally {
+    $thread.CurrentCulture = $savedCulture
+  }
   & {
     . $worker -ConfigPath $config -StatusPath $status -InteractiveCheck -RequestId $request | Out-Null
     $observed = @(Get-OneDriveSyncRoots @(Get-OneDriveAccounts))
     Assert ($observed.Count -eq 2) 'case and trailing slash duplicates collapsed'
     Assert (@(Get-OneDriveSyncRoots @([pscustomobject]@{Folder=$machine})).Count -eq 1) 'file excluded from roots'
+    # Simulate a mapped drive with an otherwise readable redirected Documents folder.
+    function Get-SetupDriveType { [IO.DriveType]::Network }
+    Assert ((Get-FolderLocation $documents $observed) -eq 'unknown') 'mapped Documents not probed'
+    Assert (@(Get-OneDriveSyncRoots @(Get-OneDriveAccounts)).Count -eq 0) 'mapped roots excluded'
+    Assert ((Get-OneDriveInstallation) -eq 'absent') 'mapped installation not probed'
   }
   [IO.File]::Delete($machine)
   [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($userExe))
   [IO.File]::WriteAllText($userExe,'')
   $clientRunning = $false
+  Assert (!(Probe).running) 'another session does not count as running'
+  $otherSession = $false
   $documents = Join-Path $work 'Missing'
   $desktop = $sibling
   $r = Probe
