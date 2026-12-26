@@ -264,6 +264,22 @@ function staleHash(f) {
   f.state.checksum=createHash('sha256').update(JSON.stringify([enrollment,journal])).digest('hex');
 }
 
+test('untagged historical scheduled commit cannot qualify for pilot reuse after upgrade',async()=>{
+  const f=await replacing();
+  f.volume='volume';
+  await f.c.tick();
+  const attempt=f.status.appBackups[f.original.id].lastAttempt;
+  assert.equal(attempt.outcome,'committed');
+  delete attempt.scheduledBinding;
+  delete attempt.manualRun;
+  staleHash(f);
+  f.restart();
+  assert.ok(!(await f.c.getHealth()).replacement?.canReuse);
+  await assert.rejects(f.c.reviewReplacementSchedule());
+  await f.manual();
+  assert.deepEqual((await f.c.reviewReplacementSchedule()).schedule,{...schedule,reminders:true});
+});
+
 test('pilot offers previous schedule after a changed-file manual commit',async()=>{
   const f=await replacing();
   f.volume='volume';
@@ -560,7 +576,14 @@ test('no dispatch without fresh valid enrollment, task and repository',async()=>
 
 test('coalesced wakes commit intent before scheduled-only launch and revoke before removal',async()=>{
   const f=fixture(); await f.due(); f.now+=86400000*5;
+  const worker=f.ports.runWorker;
+  f.ports.runWorker=r=>{
+    const response=worker(r);
+    response.data.manualRun=true;
+    return response;
+  };
   await Promise.all([f.c.tick(),f.c.tick()]);
+  assert.equal(f.status.appBackups[f.config.destination.id].lastAttempt.manualRun,false);
   f.restart(); await f.c.tick();
   assert.equal(f.calls.length,1);
   const [[r,state]]=f.calls;

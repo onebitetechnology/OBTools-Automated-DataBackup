@@ -681,6 +681,7 @@ test('only a verified fresh transaction advances clean evidence across restarts'
   };
   assert.equal((await f.service().getState()).lastClean, null);
   const clean = (await f.service().runBackup()).lastClean;
+  assert.equal(f.status.appBackups[beta.id].lastAttempt.manualRun,true);
   assert.deepEqual(clean, { destinationId: beta.id, volumeUniqueId: 'volume-A', computerId: 'pc',
     folderName: 'repo', currentManifestId: 'hash1', transactionId: 'tx1', committedAt: null,
     verifiedAt: timestamp, sourceFingerprint: sourceFingerprint(f.config),

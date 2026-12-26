@@ -148,7 +148,7 @@ function createBackupController(ports) {
       input.catalog.backupFormatVersion===2 && input.catalog.lastKnown===false &&
       checked>=Date.parse(c.verifiedAt) && checked<=input.now &&
       a?.freshScan===true && !Object.hasOwn(a,'scheduledBinding') && a.operationId===c.operationId &&
-      ['committed','verified-unchanged'].includes(a.outcome) && utc(a.attemptedAt) &&
+      (a.outcome==='verified-unchanged' || (a.outcome==='committed' && a.manualRun===true)) && utc(a.attemptedAt) &&
       (!r || a.attemptedAt>=r.startedAt) && a.attemptedAt<=c.verifiedAt && a.verifiedAt===c.verifiedAt &&
       a.destinationId===d.id && a.transactionId===c.transactionId && v?.transactionId===c.transactionId &&
       v.destinationId===d.id && v.committedAt===c.committedAt && same(durable?.lastAttempt,a) &&

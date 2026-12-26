@@ -668,6 +668,9 @@ function createBackupService(ports) {
         if (!await selected(config)) return getState();
         delete result.scheduledBinding;
         if (scheduled) result.scheduledBinding = scheduled.enrollment.scheduledBinding;
+        // Older scheduled commits did not carry a binding. Record positive
+        // provenance from the host dispatch, never from the worker payload.
+        if (result.outcome === 'committed') result.manualRun = !scheduled;
         if (result.outcome === 'verified-unchanged') {
           history = undefined;
           const evidence = response.ok === true && validateUnchangedEvidence(data, baseline, before, fresh, config, operation);
