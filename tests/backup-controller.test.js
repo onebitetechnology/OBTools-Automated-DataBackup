@@ -243,6 +243,63 @@ for (const oldVolume of [true,false]) {
   });
 }
 
+for (const corrupt of ['missing proposal','null journal']) {
+  test('restart fails closed on replacement with '+corrupt,async()=>{
+    const f=await replacing();
+    await f.confirm();
+    if(corrupt==='missing proposal') delete f.state.replacement.proposal;
+    else f.state.journal=null;
+    f.restart();
+    const result=await f.c.tick();
+    assert.equal(result.checkFailed,true);
+    assert.equal(result.enabled,false);
+    assert.equal(f.calls.length,0);
+  });
+}
+
+function staleHash(f) {
+  const {enrollment,journal}=f.state;
+  enrollment.destinationHash='previous';
+  journal.receipts=['old'];
+  f.state.checksum=createHash('sha256').update(JSON.stringify([enrollment,journal])).digest('hex');
+}
+
+test('pilot offers previous schedule after a changed-file manual commit',async()=>{
+  const f=await replacing();
+  f.volume='volume';
+  staleHash(f);
+  await f.manual();
+  assert.equal(f.status.appBackups[f.original.id].lastAttempt.outcome,'committed');
+  assert.equal((await f.c.getHealth()).replacement?.canReuse,true);
+  assert.deepEqual((await f.c.reviewReplacementSchedule()).schedule,{...schedule,reminders:true});
+});
+
+test('pilot dismissal and subsequent overdue slot do not hide reuse',async()=>{
+  const f=await unchanged();
+  staleHash(f);
+  await f.ports.service.runBackup();
+  await f.c.reviewReplacementSchedule();
+  f.now+=2*86400000+3600000;
+  f.restart();
+  const result=await f.c.tick();
+  assert.ok(result.issues.includes('late'));
+  assert.equal(result.replacement?.canReuse,true);
+  assert.deepEqual((await f.c.reviewReplacementSchedule()).schedule,{...schedule,reminders:true});
+  assert.equal(f.calls.length,1);
+});
+
+test('Settings resets old enrollment time and journal after destination hash alone changes',async()=>{
+  const f=await unchanged();
+  staleHash(f);
+  await f.ports.service.runBackup();
+  f.now+=2*86400000+3600000;
+  await f.c.enable((await f.c.review()).reviewId,schedule);
+  assert.equal(f.state.enrollment.enrolledAt,new Date(f.now).toISOString());
+  assert.deepEqual(f.state.journal,{receipts:[]});
+  await f.c.tick();
+  assert.equal(f.calls.length,1);
+});
+
 test('pilot stale enrollment offers previous time only after manual check, without old catch-up',async()=>{
   const f=await unchanged();
   const {enrollment,journal}=f.state;

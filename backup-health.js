@@ -208,6 +208,14 @@ function milestone(days) {
   return [0, 'late'];
 }
 
+// A stale binding persists independently of how overdue the calendar is.
+// This is evidence for review only, never authority to run a backup.
+function hasDestinationMismatch({enrollment,config,taskState,destinationMismatchOnly}) {
+  return Boolean(enrollment?.enabled && enrollment.destinationId && enrollment.volumeUniqueId &&
+    (destinationMismatchOnly === true || (taskState?.verified === true &&
+      (enrollment.destinationId !== config.destination.id || enrollment.volumeUniqueId !== config.destination.volumeUniqueId))));
+}
+
 function assessHealth(input) {
   const { now, config, activeOperation, enrollment } = input;
   const { issues, automatic, clean, dueAt, slotId, journal, outstanding, failedAt } = evaluate(input);
@@ -248,10 +256,8 @@ function assessHealth(input) {
   const clock = input.taskState?.calendar;
   const scheduleMismatchOnly = automatic && !running && dueAt != null &&
     issues.size === 1 && issues.has('setup') &&
-    enrollment.destinationId && enrollment.volumeUniqueId &&
+    hasDestinationMismatch(input) &&
     ['computerId','folderName','sourceFingerprint'].every(key => enrollment[key] === input.lastClean?.[key]) &&
-    (input.destinationMismatchOnly === true || (input.taskState?.verified === true &&
-      (enrollment.destinationId !== config.destination.id || enrollment.volumeUniqueId !== config.destination.volumeUniqueId))) &&
     input.lastAttempt?.outcome === 'verified-unchanged' && !Object.hasOwn(input.lastAttempt,'scheduledBinding') &&
     input.status !== undefined && clean != null && !input.catalog?.inspectionFailed && !checkRepository(input,false);
   return { issues: [...issues], title, action, message: title + '.' + elapsed + ' ' + action + ' Get help in DataSafe.',
@@ -261,4 +267,4 @@ function assessHealth(input) {
     notificationKey, notificationReceipts };
 }
 
-module.exports = { assessHealth, nextAction, legacyStatusMatches };
+module.exports = { assessHealth, nextAction, legacyStatusMatches, hasDestinationMismatch };

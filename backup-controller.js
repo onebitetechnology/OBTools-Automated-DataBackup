@@ -1,6 +1,6 @@
 const { randomUUID, createHash } = require('node:crypto');
 const { isDeepStrictEqual: same } = require('node:util');
-const { assessHealth, nextAction } = require('./backup-health');
+const { assessHealth, nextAction, hasDestinationMismatch } = require('./backup-health');
 
 const hash = config => createHash('sha256').update(JSON.stringify(config)).digest('hex');
 // Notification receipts may change while an interrupted check awaits reconciliation.
@@ -24,9 +24,9 @@ function validState(value) {
   const { enrollment:e, journal:j } = value || {};
   if (value?.version === 2) {
     const r = value.replacement;
-    return !e && !j && utc(r?.startedAt) && text(r.previousId) && text(r.destinationId) &&
+    return e===undefined && j===undefined && utc(r?.startedAt) && text(r.previousId) && text(r.destinationId) &&
       text(r.volumeUniqueId) && text(r.previousVolumeUniqueId) && r.previousId !== r.destinationId &&
-      (r.proposal === null || (scheduleOf(r.proposal.schedule) && typeof r.proposal.reminders === 'boolean' &&
+      (r.proposal === null || (scheduleOf(r.proposal?.schedule) && typeof r.proposal.reminders === 'boolean' &&
         ['computerId','sourceFingerprint'].every(k=>text(r.proposal[k])))) && value.checksum === hash(r);
   }
   if (value?.replacement !== undefined) return false;
@@ -137,7 +137,7 @@ function createBackupController(ports) {
 
   function replacementInfo(input) {
     const {replacement:r,config,lastAttempt:a,lastClean:c,lastCommitted:v,enrollment}=input;
-    if (!r && !assessHealth(input).scheduleMismatchOnly) return null;
+    if (!r && !hasDestinationMismatch(input)) return null;
     const proposal=r ? r.proposal : enrollment;
     const d=config.destination;
     const durable=input.status?.appBackups?.[d.id];
@@ -155,6 +155,7 @@ function createBackupController(ports) {
       same(durable?.lastClean,c) && same(durable?.lastCommitted,v));
     const canReuse=verified && typeof proposal?.reminders==='boolean' &&
       proposal.computerId===c.computerId && proposal.sourceFingerprint===c.sourceFingerprint;
+    if (!r && !canReuse) return null;
     return {pending:true,previousId:r?.previousId ?? enrollment?.destinationId,
       destinationId:r?.destinationId ?? d.id,ready:verified,canReuse};
   }
@@ -243,7 +244,8 @@ function createBackupController(ports) {
     enrollment.reminders = (requested.reminders ?? input.config.reminders?.enabled) === true;
     for (const k of fields) enrollment[k]=input.lastClean[k];
     const previous = input.enrollment;
-    const unchanged = !replacement && previous && fields.every(k => previous[k] === enrollment[k]) &&
+    const unchanged = !replacement && previous && previous.destinationHash===enrollment.destinationHash &&
+      fields.every(k => previous[k] === enrollment[k]) &&
       same(previous.schedule,schedule);
     if (unchanged) enrollment.enrolledAt = previous.enrolledAt;
     await save(enrollment,unchanged ? input.journal : {receipts:[]});

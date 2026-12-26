@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { sourceFingerprint } = require('../backup-service');
-const { assessHealth, nextAction } = require('../backup-health');
+const { assessHealth, nextAction, hasDestinationMismatch } = require('../backup-health');
 
 process.env.TZ = 'America/New_York';
 const due = Date.parse('2026-01-05T14:00:00Z'); // Monday 09:00
@@ -69,6 +69,17 @@ test('stale destination enrollment blocks due writes but preserves a verified ma
     change(changed);
     assert.ok(!assessHealth(changed).scheduleMismatchOnly,String(change));
   }
+});
+
+test('late presentation never grants writes or hides the underlying drive mismatch',()=>{
+  const input=staleEnrollmentOnly();
+  input.now+=day;
+  const summary=assessHealth(input);
+  assert.ok(summary.issues.includes('late'));
+  assert.equal(nextAction(input).action,'blocked');
+  assert.equal(hasDestinationMismatch(input),true);
+  input.enrollment.volumeUniqueId='vol';
+  assert.equal(hasDestinationMismatch(input),false);
 });
 
 test('an incomplete verification cannot advance the schedule or hide the prior failure',()=>{
