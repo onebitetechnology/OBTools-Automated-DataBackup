@@ -357,15 +357,19 @@ function createBackupService(ports) {
         c.formatVersion !== 1 || !Array.isArray(c.repositories) || !Array.isArray(c.warnings) || c.warnings.length ||
         !(Date.parse(c.checkedAtUtc) >= start && Date.parse(c.checkedAtUtc) <= ports.now().getTime()) ||
         typeof volumeUniqueId !== 'string' || !volumeUniqueId.trim() || typeof label !== 'string' ||
-        typeof segment !== 'string' || !segment || /[\\/:*?"<>|\x00-\x1f]|[. ]$/.test(segment) ||
         !['NTFS','EXFAT','FAT32'].includes(fileSystem) || !/^[a-f0-9]{64}$/.test(sourceDigest) ||
         ![capacityBytes, freeBytes, requiredBytes].every(count) ||
         !capacityBytes || !requiredBytes || freeBytes > capacityBytes || !same(config, await ports.readConfig())) return { view:blocked };
 
     const known = [...knownRecords(config).values()].filter(d =>
       d.backupFormatVersion === 2 && sameVolume(d.volumeUniqueId, volumeUniqueId));
-    const view = { ...blocked, capacityBytes, freeBytes, requiredBytes,
-      drive:(driveLetter + ': ' + label).trim(), folder:winPath.join(selectedPath, candidate.baseFolder, segment, 'Latest Backup') };
+    const unmatched = c.repositories.length && !ownedRepository(c);
+    const folderName = unmatched ? c.repositories[0]?.folderName : segment;
+    const view = { ...blocked, capacityBytes, freeBytes, requiredBytes, drive:(driveLetter + ': ' + label).trim() };
+    if (!unmatched || c.repositories.length === 1) {
+      if (typeof folderName !== 'string' || !folderName || /[\\/:*?"<>|\x00-\x1f]|[. ]$/.test(folderName)) return { view:blocked };
+      view.folder = winPath.join(selectedPath, candidate.baseFolder, folderName, 'Latest Backup');
+    }
     if (known.length > 1) return { view };
     if (c.repositories.length) {
       if (known.length && ownedRepository(c) && canRun(c)) {

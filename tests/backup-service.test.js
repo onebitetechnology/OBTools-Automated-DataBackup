@@ -50,6 +50,14 @@ test('previewDoesNotEnroll: duplicate labels never select a remembered drive by 
   assert.equal(review.disposition,'new');
   assert.ok(review.reviewId);
   assert.doesNotMatch(JSON.stringify(review), /volume-B/);
+  repositories = [{ownedByCurrentComputer:false, computerId:'foreign', folderName:'Other PC', state:'committed'}];
+  const foreign = await service.previewReplacement('F');
+  assert.equal(foreign.disposition,'recover');
+  assert.equal(foreign.folder,'F:\\DataSafe Backups\\Other PC\\Latest Backup');
+  repositories.push({...repositories[0],computerId:'second',folderName:'Second PC'});
+  const multiple = await service.previewReplacement('F');
+  assert.equal(multiple.disposition,'recover');
+  assert.equal(multiple.folder,null);
   repositories = f.makeCatalog(f.config).repositories;
   assert.equal((await service.previewReplacement('F')).disposition,'recover');
   volumeUniqueId = 'volume-A';

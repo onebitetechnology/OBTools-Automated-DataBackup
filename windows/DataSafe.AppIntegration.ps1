@@ -172,8 +172,15 @@ function Get-DataSafeReplacementPreview($Config,[string]$ConfigPath) {
   $free=Get-DataSafeFreeBytes $root
   $estimate=New-DataSafeIncrementalPlan $null $null $current $cap $free -SourceEvidence $evidence -EstimateRoot $estimateRoot
   $digest=Get-DataSafeAppOpaqueId (ConvertTo-Json ([ordered]@{roots=$evidence;sources=$current.sources;entries=$current.entries}) -Compress -Depth 20)
+  $fresh=(Get-DataSafeAppCatalog $Config $ConfigPath).Catalog
+  $before=$catalog | Select-Object -Property * -ExcludeProperty checkedAtUtc
+  $after=$fresh | Select-Object -Property * -ExcludeProperty checkedAtUtc
+  if ((ConvertTo-Json $before -Depth 32 -Compress) -cne (ConvertTo-Json $after -Depth 32 -Compress)) {
+    throw 'Destination catalog changed during preview.'
+  }
+  $free=Get-DataSafeFreeBytes $root
   if ($media.VolumeUniqueId -ine (Get-DataSafeAppVolumeUniqueId $root)) { throw 'Drive changed during preview.' }
-  [PSCustomObject]@{catalog=$catalog;label=$media.Label;volumeUniqueId=$media.VolumeUniqueId;segment=$segment
+  [PSCustomObject]@{catalog=$fresh;label=$media.Label;volumeUniqueId=$media.VolumeUniqueId;segment=$segment
     capacityBytes=$cap.TotalBytes;freeBytes=$free;requiredBytes=$estimate.PeakRequiredBytes;sourceDigest=$digest;fileSystem=$cap.FileSystem.ToUpperInvariant()}
 }
 

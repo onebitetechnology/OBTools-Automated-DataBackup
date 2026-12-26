@@ -64,8 +64,7 @@ function Read-Unchanged($f) {
   Assert-True (($catalog | ConvertTo-Json -Depth 30 -Compress) -notlike ('*'+$f.Root.Replace('\','\\')+'*')) 'Catalog leaked an absolute fixture path.'
   return $catalog
 }
-try {
-  Test-Case 'replacement preview budgets a new repository without creating it' {
+function New-ReplacementFixture {
     $f=New-Fixture
     $f.Config.destination=[PSCustomObject]@{mode='driveLetter';driveLetter='Q';selectedPath='Q:\';id=[guid]::NewGuid().ToString();backupFormatVersion=1}
     Write-DataSafeJson $f.ConfigPath $f.Config
@@ -74,6 +73,41 @@ try {
 function Get-DataSafeReplacementMedia($Root) { [PSCustomObject]@{Label='USB';VolumeUniqueId='fixture-volume'} }
 function Get-DataSafeAppVolumeUniqueId($ResolvedPath) { if ($ResolvedPath.EndsWith('source')) {'fixture-source'} else {'fixture-volume'} }
 '@)
+    return $f
+}
+try {
+  Test-Case 'replacement preview rejects a repository added during planning' {
+    $f=New-ReplacementFixture
+    [IO.File]::AppendAllText((Join-Path $f.Bin DataSafe.AppIntegration.ps1), @'
+
+$script:originalDigest=(Get-Command Get-DataSafeAppOpaqueId).ScriptBlock
+function Get-DataSafeAppOpaqueId($Value) {
+  if ($Value.StartsWith('{"roots":')) {
+    $null=Initialize-DataSafeRepository (Resolve-DataSafeDestination $null) 'Other PC' ([guid]::NewGuid().ToString())
+  }
+  & $script:originalDigest $Value
+}
+'@)
+    $null=Invoke-AppCatalog $f InspectReplacement -ExpectedExit 1
+    Assert-True (Test-DataSafeDirectory (Join-Path $f.Destination 'DataSafe Backups\Other PC')) 'Fixture did not add a repository'
+  }
+  Test-Case 'replacement preview reports space remaining after planning' {
+    $f=New-ReplacementFixture
+    [IO.File]::AppendAllText((Join-Path $f.Bin DataSafe.AppIntegration.ps1), @'
+
+$script:remaining=100GB
+function Get-DataSafeFreeBytes($Root) { $script:remaining }
+$script:originalDigest=(Get-Command Get-DataSafeAppOpaqueId).ScriptBlock
+function Get-DataSafeAppOpaqueId($Value) {
+  $script:remaining=1
+  & $script:originalDigest $Value
+}
+'@)
+    $review=Invoke-AppCatalog $f InspectReplacement
+    Assert-True ($review.freeBytes -eq 1) 'Preview returned stale free space'
+  }
+  Test-Case 'replacement preview budgets a new repository without creating it' {
+    $f=New-ReplacementFixture
     $before=Get-AppFixtureInventory $f
     $review=Invoke-AppCatalog $f InspectReplacement
     Assert-True ($review.segment -ceq 'Catalog PC') 'Wrong computer folder'
