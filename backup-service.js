@@ -73,7 +73,20 @@ function measureBackup(config, saved, started, hasPreviousTree) {
 
     const total = work[unit + 'Total'], left = total - work[unit + 'Done'];
     const copy = activity === 'copying';
-    if (!overhead) return copy && rate ? { ms: left / rate, scope: 'copy' } : null;
+    if (!overhead) {
+      if (!copy || !left || unit !== 'bytes') return null;
+      if (rate) return { ms: left / rate, scope: 'copy' };
+      // Four advances across eight seconds; a short burst must not set the pace.
+      const span = last - samples[0].now;
+      if (samples.length < 5 || span < 8000) return null;
+      const speed = (work.bytesDone - samples[0].done) / span;
+      for (let i = 1; i < samples.length; i++) {
+        const a = samples[i - 1], b = samples[i];
+        const intervalRate = (b.done - a.done) / (b.now - a.now);
+        if (Math.abs(intervalRate - speed) > speed * 0.25) return null;
+      }
+      return { ms: left / speed, scope: 'copy' };
+    }
     // Verification may include files not copied. Until its plan arrives,
     // scale the entire learned read time by the known copy workload.
     const field = (copy ? 'copy' : 'verify') + (unit === 'bytes' ? 'Bytes' : 'Files');
@@ -149,6 +162,7 @@ function measureBackup(config, saved, started, hasPreviousTree) {
     last = now;
     const eta = gap < 0 || stale || interrupted ? null : estimate(work, now - phaseStart, unit);
     return { activity, filesChecked, sampledAt: new Date(now).toISOString(),
+      ...(activity === 'copying' ? { bytesDone: work.bytesDone, bytesTotal: work.bytesTotal } : {}),
       ...(activity === 'copying' && work.filesTotal === 0 ? { noFilesToCopy: true } : {}),
       ...(eta?.ms > 0 && eta.ms <= maxDuration ?
         { etaSeconds: Math.ceil(eta.ms / 1000), etaScope: eta.scope } : { etaSeconds: null }) };

@@ -7,6 +7,18 @@
     return config?.destination?.backupFormatVersion ?? config?.incrementalFormatVersion ?? 1;
   }
 
+  function formatBackupBytes(bytes) {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) return "";
+    if (bytes < 1000) return bytes + (bytes === 1 ? " byte" : " bytes");
+    const units = ["KB", "MB", "GB", "TB", "PB"];
+    let index = 0, divisor = 1000;
+    while (bytes >= 999.95 * divisor && index < units.length - 1) {
+      divisor *= 1000;
+      index++;
+    }
+    return Math.round(bytes / (divisor / 10)) / 10 + " " + units[index];
+  }
+
   function projectBackupProgress({ operation, progress, now = Date.now() } = {}) {
     const started = new Date(operation?.startedAt).getTime();
     const current = new Date(now).getTime();
@@ -37,11 +49,15 @@
     const age = (current - sampled) / 1000;
     let etaSeconds = null;
     let etaText = phase === "complete" ? "Finishing up…" :
-      phase === "applying" ? "Saving changes — keep your drive connected." :
+      phase === "applying" ? "Keep your drive connected." :
       phase === "finished-with-issue" ? "Check the backup result." : "Calculating backup time…";
     const copyOnly = timing?.etaScope === "copy";
-    if (measured && phase !== "checking" && (!copyOnly || activity === "copying") &&
-        sampled >= started && age >= 0 && age < 30 &&
+    const fresh = measured && sampled >= started && age >= 0 && age < 30;
+    if (fresh && activity === "copying" && !timing.noFilesToCopy && timing.bytesTotal > 0 && timing.bytesDone <= timing.bytesTotal) {
+      const done = formatBackupBytes(timing.bytesDone), total = formatBackupBytes(timing.bytesTotal);
+      if (done && total) etaText = `${done} of ${total} copied`;
+    }
+    if (fresh && phase !== "checking" && (!copyOnly || activity === "copying") &&
         Number.isSafeInteger(timing.etaSeconds) && timing.etaSeconds > age) {
       etaSeconds = timing.etaSeconds - Math.floor(age);
       const minutes = Math.round(etaSeconds / 60);
@@ -59,7 +75,9 @@
     if (!c || ![c.files, c.added, moved, c.contentChanged, c.metadataChanged, c.unchanged, attempt.copyBytes].every(count)
         || c.files !== c.added + moved + c.contentChanged + c.metadataChanged + c.unchanged || c.sourceErrors) return "";
     const moves = moved ? `${moved} moved or renamed, ` : "";
-    return ` ${c.files} ${c.files === 1 ? "file" : "files"} checked: ${c.added} added, ${moves}${c.contentChanged} content changed, ${c.metadataChanged} metadata only, ${c.unchanged} unchanged. ${attempt.copyBytes} ${attempt.copyBytes === 1 ? "byte" : "bytes"} copied.`;
+    const deleted = attempt.historyCounts?.deletedFiles;
+    const deletions = count(deleted) && deleted ? ` ${deleted} deleted.` : "";
+    return ` ${c.files} ${c.files === 1 ? "file" : "files"} checked: ${c.added} added, ${moves}${c.contentChanged} content changed, ${c.metadataChanged} metadata only, ${c.unchanged} unchanged.${deletions} ${formatBackupBytes(attempt.copyBytes)} copied.`;
   }
 
   function localTime(value, offsetMinutes) {
@@ -153,9 +171,21 @@
         title = "Your backup is up to date";
         message = summary ? summary.trim() : message;
         const history = [];
+        const hasHistory = kind => own.capabilities?.browse && own.locations?.some(location =>
+          location.kind === kind && location.transactionId === attempt.transactionId);
+        const c = attempt.scanCounts;
+        const updatesOnly = summary && c.contentChanged && !c.added && !c.metadataChanged && !c.moved && !attempt.historyCounts?.deletedFiles;
+        const previous = updatesOnly && c.contentChanged === 1 && attempt.historyCounts?.previousVersions === 1 && hasHistory("previous");
+        if (updatesOnly) {
+          const lead = `${c.contentChanged} ${c.contentChanged === 1 ? "file" : "files"} updated (${formatBackupBytes(attempt.copyBytes)}).`;
+          message = lead + (previous ? " Your previous version is available." : "") +
+            ` ${c.files} ${c.files === 1 ? "file" : "files"} checked, ${c.unchanged} unchanged.`;
+        }
         for (const [key, label] of [["previousVersions", "previous version"], ["deletedFiles", "deleted file"]]) {
           const n = attempt.historyCounts?.[key];
-          if (summary && Number.isSafeInteger(n) && n > 0) history.push(`${n} ${label}${n === 1 ? "" : "s"}`);
+          if (summary && !previous && Number.isSafeInteger(n) && n > 0 && hasHistory(key === "previousVersions" ? "previous" : "deleted")) {
+            history.push(`${n} ${label}${n === 1 ? "" : "s"}`);
+          }
         }
         if (history.length) message += ` Earlier Versions now includes ${history.join(" and ")}.`;
         if (attempt.copyBytes === 0 && !attempt.scanCounts?.moved && !attempt.scanCounts?.added && !attempt.scanCounts?.contentChanged) {
@@ -217,5 +247,5 @@
       limitations: "Verify, assisted restore and automatic retention are unavailable for incremental beta. Browse ordinary files to recover them; full point-in-time restore, migration and deletion approval are not included."
     };
   }
-  return { projectBackupView, projectBackupProgress, projectHealth, driveConnected };
+  return { projectBackupView, projectBackupProgress, formatBackupBytes, projectHealth, driveConnected };
 });

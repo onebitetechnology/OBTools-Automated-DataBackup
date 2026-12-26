@@ -398,9 +398,31 @@ test('coldUsbTimeline: 25 files and 1 GB give no whole-run estimate before confi
   assert.equal((await sample(246, 'verifying', 0)).etaSeconds, null);
   for (const second of [254, 430]) {
     assert.equal((await sample(second, 'applying')).etaSeconds, null);
-    assert.equal((await project()).etaText, 'Saving changes — keep your drive connected.');
+    assert.equal((await project()).etaText, 'Keep your drive connected.');
   }
   await run.finish();
+});
+
+test('shortTransfer learns only stable copying over eight seconds, not the 36-second save', async () => {
+  const f = timedFixture(), run = await f.start();
+  const view = require('../backup-view');
+  const tick = done => run.send(2, 'copying', done, 50000000);
+  await run.send(0, 'scanning');
+  for (const done of [0,6250000,12500000,18750000]) assert.equal((await tick(done)).etaSeconds, null);
+  const half = await tick(25000000);
+  assert.equal(half.etaScope, 'copy');
+  assert.equal(half.etaSeconds, 8);
+  assert.equal(half.bytesDone, 25000000);
+  assert.equal(half.bytesTotal, 50000000);
+  const operation = (await run.service.getState()).activeOperation;
+  const project = age => view.projectBackupProgress({ operation, now: Date.parse(half.sampledAt) + age*1000 });
+  assert.match(project(0).etaText, /of copying left/);
+  assert.equal(project(8).etaSeconds, null);
+  assert.doesNotMatch(project(30).etaText, /copied|remaining|left/i);
+  for (const done of [25000000,31250000,49000000,50000000]) assert.equal((await tick(done)).etaSeconds, null);
+  await run.send(0, 'verifying', 0, 50000000);
+  assert.equal((await run.send(1, 'applying')).etaSeconds, null);
+  await run.finish('committed', 36);
 });
 
 test('whole-run estimate includes learned verification even when more is checked than copied', async () => {

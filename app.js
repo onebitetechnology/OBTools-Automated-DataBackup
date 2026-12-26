@@ -564,7 +564,7 @@ function refreshBackupProgress() {
   }
   if (el.resultModal.hidden || el.resultModalTitle.textContent !== "Backup In Progress") return;
   renderResultProgress(progressView);
-  el.resultModalMessage.textContent = progressView.detail;
+  el.resultModalMessage.textContent = isIncremental() ? "" : progressView.detail;
 }
 
 function ensureBackupProgressTimer() {
@@ -2515,6 +2515,9 @@ function renderStatus() {
   const health = state.health;
   const attempt = projected ? state.lastAttempt : {outcome:state.status.lastBackupResult, attemptedAt:state.status.lastBackupAttemptAt};
   const summary = health ? window.DataSafeBackupView.projectHealth(health, attempt) : projected || protectionSummary(state.status);
+  if (projected?.tone === "good" && health && summary.tone === "good" && attempt?.outcome === "committed") {
+    summary.message = projected.message + " " + summary.message;
+  }
   if (projected && health && attempt?.outcome === "verified-unchanged") {
     if (projected.unchanged) {
       summary.message = health.scheduleMismatchOnly ? projected.message : projected.message + " " + summary.message;

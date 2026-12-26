@@ -71,15 +71,62 @@ test('schedule-only warning keeps Settings guidance in the dashboard and manual 
   }
 });
 
+test('decimalSizes promotes rounded units without inventing a size', () => {
+  for (const [bytes, expected] of [[0,'0 bytes'], [1,'1 byte'], [999,'999 bytes'], [1000,'1 KB'],
+    [999949,'999.9 KB'], [999950,'1 MB'], [1500000,'1.5 MB'], [50000000,'50 MB'],
+    [999950000,'1 GB'], [1e9,'1 GB'], [1e12,'1 TB']]) assert.equal(view.formatBackupBytes?.(bytes), expected);
+  for (const invalid of [-1, null, '12', Infinity, NaN, 1.5]) assert.equal(view.formatBackupBytes(invalid), '');
+});
+
+test('only current, browseable history confirms the previous version in the result and dashboard', async () => {
+  const f = fixture();
+  f.health = { level:'info', issues:[], action:'Ready' };
+  const location = f.catalog.repositories[0].locations[1];
+  location.transactionId = 'tx-A';
+  const a = f.lastAttempt = { destinationId, backupFormatVersion:2, outcome:'committed', transactionId:'tx-A',
+    copyBytes:50000000, scanCounts:{files:25, added:0, contentChanged:1, metadataChanged:0, unchanged:24},
+    historyCounts:{previousVersions:1, deletedFiles:0} };
+  const lead = '1 file updated (50 MB). Your previous version is available.';
+  const result = () => view.projectBackupView(f).message;
+  assert.ok(result().startsWith(lead), result());
+  assert.equal(result().match(/50 MB/g).length, 1);
+  assert.match(result(), /24 unchanged/);
+  const h = renderer(f); await settle();
+  assert.ok(h.node('protection-message').textContent.startsWith(lead));
+  assert.equal(a.copyBytes, 50000000);
+  location.transactionId = 'old';
+  assert.doesNotMatch(result(), /previous version/i);
+  location.transactionId = 'tx-A';
+  a.historyCounts.previousVersions = 0;
+  assert.doesNotMatch(result(), /previous version/i);
+  a.scanCounts.contentChanged = 2; a.scanCounts.unchanged = 23;
+  assert.match(result(), /^2 files updated \(50 MB\)/);
+  a.copyBytes = 0;
+  a.scanCounts = { files:1, added:0, contentChanged:0, metadataChanged:1, unchanged:0 };
+  assert.match(result(), /1 metadata only.*0 bytes copied/i);
+  a.outcome = 'failed';
+  assert.doesNotMatch(result(), /updated|copied|available/i);
+});
+
+test('mixed changes retain deletion counts even without a browseable history entry', () => {
+  const f = fixture();
+  f.lastAttempt = { destinationId, backupFormatVersion:2, outcome:'committed', transactionId:'tx-A',
+    copyBytes:1500000, scanCounts:{files:5, added:1, moved:1, contentChanged:1, metadataChanged:1, unchanged:1},
+    historyCounts:{previousVersions:1, deletedFiles:2} };
+  const { message } = view.projectBackupView(f);
+  assert.match(message, /1 added.*1 moved.*1 content changed.*1 metadata only.*1 unchanged.*2 deleted.*1.5 MB copied/);
+  assert.doesNotMatch(message, /available|now includes/);
+});
+
 test('expired save estimates do not suggest confirmation', () => {
   const sampledAt = '2026-10-19T00:00:00Z';
   const operation = { operationId: 'op', destinationId, backupFormatVersion: 2, startedAt: sampledAt,
     phase: 'applying', timing: { activity: 'applying', etaScope: 'total', etaSeconds: 120, sampledAt } };
   const project = age => view.projectBackupProgress({ operation, now: Date.parse(sampledAt) + age * 1000 });
   assert.equal(project(0).etaText, 'About 2 minutes remaining');
-  assert.equal(project(30).etaText, 'Saving changes — keep your drive connected.');
+  assert.equal(project(30).etaText, 'Keep your drive connected.');
   operation.timing.etaSeconds = 5;
-  assert.equal(project(5).etaText, 'Saving changes — keep your drive connected.');
+  assert.equal(project(5).etaText, 'Keep your drive connected.');
   operation.phase = 'complete';
   assert.equal(project(5).etaText, 'Finishing up…');
 });
@@ -190,6 +237,7 @@ test('interrupted backups only recommend Run backup when available', () => {
 });
 test('confirmed scan explains where earlier files went without worker paths', () => {
   const f = fixture();
+  for (const location of f.catalog.repositories[0].locations) location.transactionId = 'tx-A';
   f.lastAttempt = { destinationId, backupFormatVersion: 2, outcome: 'committed', transactionId: 'tx-A',
     copyBytes: 25, message: 'Incremental backup completed and verified to E:\\DataSafe Backups\\PC',
     scanCounts: { files: 2, added: 0, contentChanged: 1, metadataChanged: 0, unchanged: 1 },
@@ -645,6 +693,23 @@ test('renderer refuses v2 restore even with forged selectors; legacy still previ
   h.payload.config.destination.backupFormatVersion = 1; h.payload.catalog = null; h.payload.config.jobs = [{ id: 'job', name: 'Sample', path: 'C:\\sample' }];
   h.payload.status.recentSnapshots = ['2026-10-18_10-00-00']; h.payload.status.snapshotCatalog = [{ name: '2026-10-18_10-00-00', jobs: [{ id: 'job', name: 'Sample', sourcePath: 'C:\\sample' }] }];
   await h.run('load()'); await h.run('runRestore()'); await h.run('performRestore()'); assert.deepEqual(h.calls.filter(c => ['plan', 'restore'].includes(c[0])).map(c => c[0]), ['plan', 'restore']);
+});
+test('shortTransfer shows measured bytes then one saving message per surface', async () => {
+  const f = fixture(), sampledAt = new Date().toISOString();
+  const op = f.activeOperation = { operationId:'run', destinationId, backupFormatVersion:2, startedAt:sampledAt,
+    phase:'staging', timing:{activity:'copying', bytesDone:20000000, bytesTotal:50000000, sampledAt} };
+  const h = renderer(f); await settle();
+  h.run("showResultModal({title:'Backup In Progress', message:'Working'}); refreshBackupProgress()");
+  const surfaces = () => [h.node('protection-message').textContent,
+    ['result-modal-message','result-progress-detail','result-progress-eta'].map(id => h.node(id).textContent).join(' ')];
+  for (const message of surfaces()) assert.match(message, /20 MB of 50 MB copied/);
+  h.subscriptions.progress({...op, phase:'applying', timing:{activity:'applying', sampledAt}});
+  await settle();
+  for (const message of surfaces()) {
+    assert.equal(message.match(/Saving changes/g)?.length, 1);
+    assert.match(message, /Keep your drive connected\./);
+    assert.doesNotMatch(message, /copied|finishing/i);
+  }
 });
 test('reopened dashboard updates on the timer without replacing another dialog or masking disconnects', async () => {
   const f = fixture();
