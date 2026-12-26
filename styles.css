@@ -816,6 +816,16 @@ button:disabled {
   font-family: var(--font-display);
 }
 
+.cloud-content .side-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#cloud-checked {
+  font-size: 0.8rem;
+}
+
 .cloud-health-head {
   display: flex;
   align-items: center;

@@ -8,6 +8,75 @@ const root = path.resolve(__dirname, '..');
 const viewPath = path.join(root, 'backup-view.js');
 const view = fs.existsSync(viewPath) ? require(viewPath) : {};
 const destinationId = 'beta-destination';
+const setup = {
+  outcome:'checked', requestId:'11111111-1111-4111-8111-111111111111',
+  provider:'OneDrive', verificationScope:'local-configuration', checkedAt:'2025-07-09T12:34:00.000Z',
+  installation:'machine', accountConfigured:true, running:true, desktop:'inside', documents:'inside',
+  summary:'Exited with code 0. C:\\PRIVATE user@example.com', recommendations:['PRIVATE']
+};
+test('cloudSetupPresentation renders only verified local observations and actionable gaps',()=>{
+  assert.equal(typeof view.projectOneDriveSetup,'function');
+  const project = cloud => {
+    const p = view.projectOneDriveSetup(cloud);
+    assert.doesNotMatch(JSON.stringify(p),/PRIVATE|@|Exited|signed in|uploaded|protected/i);
+    return p;
+  };
+  for (const cloud of [null,{summary:setup.summary,checkedAt:setup.checkedAt},{...setup,running:'yes'}]) {
+    assert.equal(project(cloud).checkedLabel,'');
+    assert.match(project(cloud).action,/Check OneDrive setup/);
+  }
+  const good = project(setup);
+  assert.match(good.message,/running.*Desktop and Documents are in OneDrive/i);
+  assert.match(good.action,/cloud icon.*Windows clock/i);
+  assert.ok(good.checkedLabel.includes(new Date(setup.checkedAt).toLocaleString()));
+  for (const [change,step] of [
+    [{installation:'absent'},/installation/i], [{running:false},/Start OneDrive/i],
+    [{accountConfigured:false},/account/i], [{desktop:'unknown'},/Desktop/],
+    [{documents:'outside'},/Documents/]
+  ]) {
+    const result = project({...setup,...change});
+    assert.equal(result.tone,'warning');
+    assert.match(result.action,step);
+  }
+  const failed = project({outcome:'failed',previous:setup});
+  assert.match(failed.title,/could not/i);
+  assert.match(failed.checkedLabel,/previous/i);
+  assert.match(failed.message,/earlier|previous/i);
+});
+
+test('cloudSetupPresentation check, explicit open, failure, retry and help share a safe result',async()=>{
+  const h=renderer();
+  await settle();
+  let opens=0, checks=0, saves=0;
+  h.api.saveConfig=async()=>{saves++; return h.payload;};
+  h.api.openOneDrive=async()=>{opens++; throw Error('PRIVATE');};
+  h.api.checkCloud=async()=>{
+    if (++checks===2) throw Error('PRIVATE');
+    return {status:{cloud:setup}};
+  };
+  await h.node('run-cloud-check').click();
+  await settle();
+  assert.equal(saves,0);
+  assert.equal(opens,0);
+  assert.equal(h.node('cloud-summary').textContent,h.node('result-modal-message').textContent);
+  assert.match(h.node('cloud-summary').textContent,/running/);
+  assert.equal(h.node('result-modal-secondary').textContent,'Open OneDrive');
+  await h.node('result-modal-secondary').click();
+  await settle();
+  assert.equal(opens,1);
+  assert.doesNotMatch(h.node('result-modal-message').textContent,/PRIVATE/);
+  await h.node('result-modal-close').click();
+  await h.node('run-cloud-check').click();
+  await settle();
+  assert.match(h.node('cloud-checked').textContent,/previous/i);
+  assert.equal(h.node('result-modal-title').textContent,h.node('cloud-health-label').textContent);
+  assert.equal(h.node('result-modal-secondary').textContent,'Retry');
+  await h.node('result-modal-secondary').click();
+  await settle();
+  assert.equal(checks,3);
+  await h.node('result-help').click();
+  assert.equal(h.node('support-dialog').open,true);
+});
 function fixture() {
   const destination = { id: destinationId, driveLetter: 'X', label: 'Sample USB', backupFormatVersion: 2, volumeUniqueId: 'volume-A', manualBetaConfirmedAt: '2026-10-19T00:00:00Z' };
   const repository = { computerId: 'pc', computerName: 'Test PC', ownedByCurrentComputer: true, state: 'committed', currentManifestId: 'manifest-A', currentTransactionId: 'tx-A', committedAt: null, backupCreatedAt: '2026-10-18T10:00:00Z', locations: [{ locationId: 'latest', kind: 'latest', partial: false }, { locationId: 'previous-A', kind: 'previous', partial: true }, { locationId: 'deleted-A', kind: 'deleted', partial: true }], capabilities: { browse: true, manualBackup: true, legacyRestore: false, manualVerify: false, automaticRetention: false } };

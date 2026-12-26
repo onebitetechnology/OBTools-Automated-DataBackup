@@ -3208,27 +3208,19 @@ ipcMain.handle("logs:open-folder", async () => {
 });
 
 ipcMain.handle("cloud:open-onedrive", async () => {
-  const oneDriveExe = path.join(process.env.LOCALAPPDATA || "", "Microsoft", "OneDrive", "OneDrive.exe");
-  const oneDriveFolder = path.join(process.env.USERPROFILE || "", "OneDrive");
-
-  if (oneDriveExe && fs.existsSync(oneDriveExe)) {
-    const result = await shell.openPath(oneDriveExe);
-    return {
-      ok: result === "",
-      message: result || "OneDrive opened."
-    };
+  const unavailable = { ok: false, message: "Could not open OneDrive. Try the Windows Start menu or get help." };
+  if (process.platform !== "win32") return unavailable;
+  for (const key of ["LOCALAPPDATA", "ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]) {
+    const base = process.env[key];
+    if (!base || !/^[a-z]:[\\/]/i.test(base)) continue;
+    const folder = key === "LOCALAPPDATA" ? path.join("Microsoft", "OneDrive") : "Microsoft OneDrive";
+    const exe = path.join(base, folder, "OneDrive.exe");
+    try {
+      if (!fs.statSync(exe, { throwIfNoEntry: false })?.isFile()) continue;
+      return await shell.openPath(exe) === "" ? { ok: true, message: "OneDrive opened." } : unavailable;
+    } catch {
+      return unavailable;
+    }
   }
-
-  if (oneDriveFolder && fs.existsSync(oneDriveFolder)) {
-    const result = await shell.openPath(oneDriveFolder);
-    return {
-      ok: result === "",
-      message: result || "Opened the OneDrive folder."
-    };
-  }
-
-  return {
-    ok: false,
-    message: "OneDrive is not installed or no local OneDrive folder was found."
-  };
+  return unavailable;
 });

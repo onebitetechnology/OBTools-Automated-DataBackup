@@ -48,6 +48,9 @@ const el = {
   backupLocations: document.getElementById("backup-locations"),
   betaLimitations: document.getElementById("beta-limitations"),
   cloudSummary: document.getElementById("cloud-summary"),
+  cloudChecked: document.getElementById("cloud-checked"),
+  cloudAction: document.getElementById("cloud-action"),
+  cloudOpen: document.getElementById("cloud-open"),
   cloudHealthIndicator: document.getElementById("cloud-health-indicator"),
   cloudHealthLabel: document.getElementById("cloud-health-label"),
   buildVersion: document.getElementById("build-version"),
@@ -2535,10 +2538,6 @@ function renderStatus() {
     document.getElementById("latest-attempt").textContent = summary.attempt;
     document.getElementById("health-detail-copy").textContent = projected?.message || state.status.lastBackupMessage || summary.message;
   }
-  const cloudLevel = state.status.cloud?.level || "info";
-  const cloudChecked = Boolean(state.status.cloud?.checkedAt);
-  const cloudConfigurationFound = cloudChecked && cloudLevel === "info" && state.status.cloud?.verificationScope === "local-configuration";
-  const cloudProblem = cloudChecked && (cloudLevel === "warning" || cloudLevel === "error");
 
   el.backupStatusCard.classList.remove("status-good", "status-warning", "status-error");
   el.backupStatusCard.classList.add(`status-${summary.tone}`);
@@ -2561,20 +2560,7 @@ function renderStatus() {
   if (projected && state.activeOperation) refreshBackupProgress();
   el.lastBackup.textContent = summary.last || formatDate(state.status.lastBackupAt);
   el.lastBackupDetail.textContent = el.lastBackup.textContent;
-  el.cloudSummary.textContent = state.status.cloud?.summary || "Cloud check has not been run yet.";
-  el.cloudSummary.classList.toggle("warning-copy", state.status.cloud?.level === "warning");
-  el.cloudSummary.classList.toggle("error-copy", state.status.cloud?.level === "error");
-  el.cloudHealthIndicator.classList.remove("health-indicator-neutral", "health-indicator-success", "health-indicator-error");
-  el.cloudHealthIndicator.classList.add(
-    cloudProblem ? "health-indicator-error" : "health-indicator-neutral"
-  );
-  el.cloudHealthLabel.textContent = cloudConfigurationFound
-    ? "OneDrive configuration found"
-    : cloudProblem
-      ? "Cloud configuration needs attention"
-      : cloudChecked
-        ? "Cloud configuration reviewed"
-        : "Cloud health not checked yet";
+  renderOneDriveSetup();
   const snapshots = state.status.recentSnapshots || [];
   el.snapshotCount.textContent = String(snapshots.length);
 
@@ -3409,25 +3395,7 @@ async function invokeAction(path, options = {}) {
     renderMeta();
 
     if (path === "/api/check-cloud") {
-      showResultModal({
-        title: state.status.cloud?.level === "warning" || state.status.cloud?.level === "error"
-          ? "Cloud Configuration Needs Attention"
-          : "OneDrive Configuration Reviewed",
-        message: summarizeActionMessage(state.status.cloud?.summary || "Cloud check completed."),
-        list: state.status.cloud?.recommendations || [],
-        secondaryAction: window.onebiteDesktop?.openOneDrive
-          ? {
-              label: "Open OneDrive",
-              onClick: async () => {
-                const result = await window.onebiteDesktop.openOneDrive();
-                if (!result.ok) {
-                  throw new Error(result.message);
-                }
-                el.resultModalMessage.textContent = result.message;
-              }
-            }
-          : null
-      });
+      renderOneDriveSetup(true);
       return;
     }
 
@@ -3471,15 +3439,18 @@ async function invokeAction(path, options = {}) {
     maybeShowDriveInsightPrompt();
   } catch (error) {
     if (state.config.destination.id !== actionDestinationId) return;
+    if (path === "/api/check-cloud") {
+      const prior = state.status.cloud;
+      state.status.cloud = { outcome: "failed", previous: prior?.outcome === "failed" ? prior.previous : prior };
+      renderOneDriveSetup(true);
+      return;
+    }
     el.backupStatusCard.classList.remove("status-good", "status-warning");
     el.backupStatusCard.classList.add("status-error");
     el.protectionState.textContent = "Action Failed";
     const diagnostic = String(error?.message || error || "");
     el.protectionMessage.textContent = path === "/api/run-backup" ? backupErrorSummary(diagnostic) : diagnostic;
 
-    if (path === "/api/check-cloud") {
-      el.cloudSummary.textContent = error.message;
-    }
 
     if (path === "/api/install-automation") {
       showResultModal({
@@ -3839,13 +3810,45 @@ el.runBackup.addEventListener("click", () => {
     el.protectionMessage.textContent = error.message;
   });
 });
-el.runCloudCheck.addEventListener("click", () => {
-  invokeAction("/api/check-cloud").catch((error) => {
-    el.protectionState.textContent = "Action Failed";
-    el.protectionMessage.textContent = error.message;
-    el.cloudSummary.textContent = error.message;
-  });
-});
+function checkOneDriveSetup() {
+  return invokeAction("/api/check-cloud", { skipSave: true });
+}
+
+async function openOneDrive() {
+  try {
+    if ((await window.onebiteDesktop.openOneDrive())?.ok) return;
+  } catch {
+    // Shell failures may contain local paths. Do not display their details.
+  }
+  showResultModal({ title: "Could not open OneDrive", message: "Try the Windows Start menu or get help." });
+}
+
+function renderOneDriveSetup(dialog = false) {
+  const cloud = state.status.cloud;
+  const { title, message, checkedLabel, action, tone } = window.DataSafeBackupView.projectOneDriveSetup(cloud);
+  const canOpen = Boolean(checkedLabel && tone !== "error" && cloud.installation !== "absent" && window.onebiteDesktop?.openOneDrive);
+  el.cloudHealthLabel.textContent = title;
+  el.cloudSummary.textContent = message;
+  el.cloudSummary.classList.toggle("warning-copy", tone === "warning");
+  el.cloudSummary.classList.toggle("error-copy", tone === "error");
+  el.cloudHealthIndicator.className = "health-indicator health-indicator-" + (tone === "warning" ? "error" : tone);
+  el.cloudChecked.textContent = checkedLabel;
+  el.cloudChecked.hidden = !checkedLabel;
+  el.cloudAction.textContent = action;
+  el.cloudOpen.hidden = !canOpen;
+  if (dialog) {
+    showResultModal({
+      title, message, list: [checkedLabel, action].filter(Boolean),
+      secondaryAction: tone === "error" || tone === "neutral"
+        ? { label: "Retry", onClick: () => { closeResultModal(); return checkOneDriveSetup(); } }
+        : canOpen ? { label: "Open OneDrive", onClick: openOneDrive } : null
+    });
+  }
+}
+
+el.runCloudCheck.addEventListener("click", checkOneDriveSetup);
+el.cloudOpen.addEventListener("click", openOneDrive);
+document.getElementById("cloud-help").addEventListener("click", openHealthHelp);
 el.installAutomation.addEventListener("click", () => {
   invokeAction("/api/install-automation").catch((error) => {
     el.protectionState.textContent = "Action Failed";

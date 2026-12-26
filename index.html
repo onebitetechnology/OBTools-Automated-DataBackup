@@ -146,22 +146,22 @@
             <section class="panel cloud-recovery-panel">
               <div class="panel-head">
                 <div>
-                  <h2>Cloud health</h2>
-                  <p class="section-note">Check your cloud sync status.</p>
+                  <h2>OneDrive setup</h2>
+                  <p class="section-note">Local setup only. Uploads are not verified.</p>
                 </div>
               </div>
               <div class="cloud-content">
                 <div class="cloud-health-head">
                   <span id="cloud-health-indicator" class="health-indicator health-indicator-neutral" aria-hidden="true"></span>
-                  <p id="cloud-health-label" class="health-label">Cloud health not checked yet</p>
+                  <p id="cloud-health-label" class="health-label">Setup not checked</p>
                 </div>
-                <p id="cloud-summary" class="metric-note">Cloud check has not been run yet.</p>
-                <div class="configuration-row">
-                  <span>Retention</span>
-                  <strong id="settings-retention-summary">3 days</strong>
-                </div>
+                <p id="cloud-summary" class="metric-note" aria-live="polite"></p>
+                <p id="cloud-checked" class="metric-note" hidden></p>
+                <p id="cloud-action" class="metric-note"></p>
                 <div class="side-actions">
-                  <button id="run-cloud-check" class="secondary" type="button">Check cloud sync</button>
+                  <button id="run-cloud-check" class="secondary" type="button">Check OneDrive setup</button>
+                  <button id="cloud-open" class="secondary" type="button" hidden>Open OneDrive</button>
+                  <button id="cloud-help" class="secondary" type="button">Get help</button>
                 </div>
               </div>
             </section>
@@ -305,6 +305,10 @@
               </section>
 
               <section class="settings-section settings-page" id="retention-section" data-nav-label="Retention" data-nav-copy="Daily, monthly, and yearly snapshot history rules.">
+                <div class="configuration-row">
+                  <span>Retention</span>
+                  <strong id="settings-retention-summary"></strong>
+                </div>
                 <p id="incremental-retention-note" class="hint" hidden>Automatic retention is unavailable for incremental beta. The disabled values below are saved Legacy choices, not incremental retention rules.</p>
                 <div class="settings-panel-hero">
                   <h3>Retention</h3>

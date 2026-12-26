@@ -249,5 +249,54 @@
       limitations: "Verify, assisted restore and automatic retention are unavailable for incremental beta. Browse ordinary files to recover them; full point-in-time restore, migration and deletion approval are not included."
     };
   }
-  return { projectBackupView, projectBackupProgress, formatBackupBytes, projectHealth, driveConnected };
+  function projectOneDriveSetup(cloud, now = Date.now()) {
+    const failed = cloud?.outcome === "failed";
+    const data = failed ? cloud.previous : cloud;
+    const time = typeof data?.checkedAt === "string" ? Date.parse(data.checkedAt) : NaN;
+    const valid = data?.outcome === "checked" && data.provider === "OneDrive" &&
+      data.verificationScope === "local-configuration" && typeof data.requestId === "string" &&
+      /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(data.requestId) &&
+      Number.isFinite(time) && time >= 0 && time <= now && new Date(time).toISOString() === data.checkedAt &&
+      ["user", "machine", "absent"].includes(data.installation) &&
+      typeof data.accountConfigured === "boolean" && typeof data.running === "boolean" &&
+      [data.desktop, data.documents].every(value => ["inside", "outside", "unknown"].includes(value));
+    if (!valid && !failed) return {
+      title: "Setup not checked", message: "Review OneDrive on this PC. This does not verify uploads.",
+      checkedLabel: "", action: "Select Check OneDrive setup to get a fresh result.", tone: "neutral"
+    };
+
+    let message = "No previous check is available.";
+    let action = "To check upload progress, select the OneDrive cloud icon near the Windows clock.";
+    let tone = "success";
+    if (valid) {
+      tone = "warning";
+      if (data.installation === "absent") {
+        message = data.running ? "OneDrive is running, but its installation could not be located." : "No OneDrive installation was found.";
+        action = "Check the OneDrive installation or get help.";
+      } else if (!data.running) {
+        message = "OneDrive is installed but was not running.";
+        action = "Start OneDrive, then check setup again.";
+      } else if (!data.accountConfigured) {
+        message = "OneDrive is running, but no configured account was detected.";
+        action = "Check your account via the OneDrive cloud icon near the Windows clock.";
+      } else if (data.desktop !== "inside" || data.documents !== "inside") {
+        const folders = [];
+        if (data.desktop !== "inside") folders.push("Desktop");
+        if (data.documents !== "inside") folders.push("Documents");
+        message = "OneDrive is running, but not all folder locations could be confirmed inside OneDrive.";
+        action = "Check " + folders.join(" and ") + " using the OneDrive cloud icon near the Windows clock.";
+      } else {
+        tone = "success";
+        message = "OneDrive is running. Desktop and Documents are in OneDrive.";
+      }
+    }
+    const date = valid ? new Date(time).toLocaleString() : "";
+    if (failed) return {
+      title: "OneDrive setup could not be checked", message: valid ? "Earlier result: " + message : message,
+      checkedLabel: valid ? "Previous check: " + date : "", action: "Retry the check or get help.", tone: "error"
+    };
+    return { title: tone === "success" ? "OneDrive setup checked" : "Review OneDrive setup",
+      message, checkedLabel: "Checked: " + date, action, tone };
+  }
+  return { projectBackupView, projectBackupProgress, formatBackupBytes, projectHealth, driveConnected, projectOneDriveSetup };
 });

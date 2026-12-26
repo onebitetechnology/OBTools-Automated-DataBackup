@@ -335,6 +335,23 @@ test('generic saves cannot authorize scheduling and health IPC omits private evi
   assert.doesNotMatch(JSON.stringify(review),/SECRET/);
 });
 
+test('explicit OneDrive open uses installed machine client, never folder fallback or shell diagnostics',async t=>{
+  const h=harness(t);
+  for (const key of ['USERPROFILE','LOCALAPPDATA','ProgramFiles','ProgramW6432','ProgramFiles(x86)']) h.context.process.env[key]=h.root;
+  fs.mkdirSync(path.join(h.root,'OneDrive'));
+  assert.equal((await h.invoke('cloud:open-onedrive')).ok,false);
+  assert.deepEqual(h.opens,[]);
+  const exe=path.join(h.root,'Microsoft OneDrive','OneDrive.exe');
+  fs.mkdirSync(path.dirname(exe));
+  fs.writeFileSync(exe,'');
+  assert.equal((await h.invoke('cloud:open-onedrive')).ok,true);
+  assert.deepEqual(h.opens,[exe]);
+  vm.runInContext('shell.openPath=async()=>"PRIVATE"',h.context);
+  const failed=await h.invoke('cloud:open-onedrive');
+  assert.equal(failed.ok,false);
+  assert.doesNotMatch(JSON.stringify(failed),/PRIVATE/);
+});
+
 function cloudMarker(requestId, overrides = {}) {
   return '__OB_RESULT__:' + JSON.stringify({
     outcome:'checked', requestId, provider:'OneDrive', verificationScope:'local-configuration',
