@@ -68,6 +68,13 @@ function harness(t, v2 = true) {
     const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
     queueMicrotask(async () => {
       if (held?.script === script) { held.started(); await held.gate; }
+      if (script === 'check-cloud-health.ps1' && context.cloudReply) {
+        const { stdout, stderr = '', code = 0 } = context.cloudReply(args[args.indexOf('-RequestId') + 1]);
+        child.stdout.emit('data', Buffer.from(stdout));
+        child.stderr.emit('data', Buffer.from(stderr));
+        child.emit('close', code);
+        return;
+      }
       let data, code = 0;
       if (script === 'manage-beta-test-tasks.ps1') data = { confirmedPaused: action === 'Pause', tasks: [], warnings: [] };
       else if (action === 'InspectReplacement') data = { label:'USB', segment:'Catalog PC', fileSystem:'NTFS',
@@ -326,6 +333,75 @@ test('generic saves cannot authorize scheduling and health IPC omits private evi
   const review=await h.invoke('health:review');
   assert.deepEqual(Array.from(review.sources),['A']);
   assert.doesNotMatch(JSON.stringify(review),/SECRET/);
+});
+
+function cloudMarker(requestId, overrides = {}) {
+  return '__OB_RESULT__:' + JSON.stringify({
+    outcome:'checked', requestId, provider:'OneDrive', verificationScope:'local-configuration',
+    checkedAt:new Date().toISOString(), installation:'machine', accountConfigured:true,
+    running:true, desktop:'inside', documents:'inside', ...overrides
+  });
+}
+
+test('skippedExitZero and invalid OneDrive responses never record success or expose diagnostics', async t => {
+  const h = harness(t);
+  const file = path.join(h.root,'status.json');
+  h.context.logs = [];
+  vm.runInContext('writeLauncherLog = writeRuntimeLog = line => logs.push(line)', h.context);
+  for (const reply of [
+    () => ({stdout:'__OB_RESULT__:{"outcome":"skipped","backupFormatVersion":2,"entryPoint":"check-cloud-health","reason":"manual-only-beta"}\n'}),
+    () => ({stdout:''}),
+    () => ({stdout:'__OB_RESULT__:{SECRET'}),
+    () => ({stdout:cloudMarker(crypto.randomUUID())}),
+    id => ({stdout:cloudMarker(id,{checkedAt:'2001-01-01T00:00:00.000Z'})}),
+    id => ({stdout:cloudMarker(id,{checkedAt:'2099-01-01T00:00:00.000Z'})}),
+    id => ({stdout:cloudMarker(id,{running:'true'})}),
+    id => ({stdout:cloudMarker(id,{provider:'Other'})}),
+    id => ({stdout:cloudMarker(id,{verificationScope:'uploads'})}),
+    id => ({stdout:cloudMarker(id,{desktop:'SECRET'})}),
+    id => ({stdout:cloudMarker(id,{recommendations:['SECRET']})}),
+    id => ({stdout:cloudMarker(id)+'\n'+cloudMarker(id)}),
+    id => ({stdout:cloudMarker(id),stderr:'SECRET',code:1}),
+    id => ({stdout:'__OB_PROGRESS__:{"message":"SECRET"}\n'+cloudMarker(id)})
+  ]) {
+    fs.writeFileSync(file,JSON.stringify({cloud:{checkedAt:'old',summary:'SECRET'},backup:'keep'}));
+    h.context.cloudReply = reply;
+    const response = await h.invoke('cloud:check');
+    const saved = JSON.parse(fs.readFileSync(file));
+    assert.equal(saved.cloud.outcome,'failed');
+    assert.equal(saved.cloud.checkedAt,undefined);
+    assert.equal(saved.cloud.previous,null);
+    assert.equal(saved.backup,'keep');
+    assert.doesNotMatch(JSON.stringify([saved,response,h.events,h.context.logs]),/SECRET|Exited with/);
+  }
+  fs.writeFileSync(file,JSON.stringify({cloud:{outcome:'checked',checkedAt:{toString:'SECRET'}}}));
+  assert.equal((await h.invoke('cloud:check')).status.cloud.previous,null);
+});
+
+test('OneDrive check merges only cloud into latest status and retains prior evidence on failure', async t => {
+  const h = harness(t);
+  const file = path.join(h.root,'status.json');
+  const hold = h.hold('check-cloud-health.ps1');
+  h.context.cloudReply = id => ({stdout:cloudMarker(id)+'\r\n'});
+  const pending = h.invoke('cloud:check');
+  await hold.started;
+  const concurrent = {appBackups:{[id]:{lastClean:{transactionId:'new'}}},other:123};
+  fs.writeFileSync(file,JSON.stringify(concurrent));
+  hold.release();
+  const {status:{cloud}} = await pending;
+  assert.equal(cloud.outcome,'checked');
+  assert.ok(h.calls[0].args.includes('-InteractiveCheck'));
+  assert.equal(cloud.installation,'machine');
+  assert.ok(Date.parse(cloud.checkedAt));
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)),{...concurrent,cloud:JSON.parse(JSON.stringify(cloud))});
+  h.context.cloudReply = () => ({stdout:''});
+  for (const platform of ['win32','darwin']) {
+    h.context.process.platform = platform;
+    const failed = (await h.invoke('cloud:check')).status.cloud;
+    assert.equal(failed.outcome,'failed');
+    assert.equal(failed.previous.checkedAt,cloud.checkedAt);
+    assert.equal(failed.previous.desktop,'inside');
+  }
 });
 
 test('controller evidence stays private in state, watcher and action responses', async t => {

@@ -1,9 +1,15 @@
+[CmdletBinding(DefaultParameterSetName='Background')]
 param(
   [Parameter(Mandatory = $true)]
   [string]$ConfigPath,
   [Parameter(Mandatory = $true)]
   [string]$StatusPath,
-  [switch]$Notify
+  [Parameter(ParameterSetName='Background')]
+  [switch]$Notify,
+  [Parameter(ParameterSetName='Interactive',Mandatory=$true)]
+  [switch]$InteractiveCheck,
+  [Parameter(ParameterSetName='Interactive',Mandatory=$true)]
+  [guid]$RequestId
 )
 
 Set-StrictMode -Version Latest
@@ -107,7 +113,7 @@ function Get-OneDriveAccounts {
       Email = $email
       DisplayName = $displayName
       Folder = $folder
-      FolderExists = Test-ExistingPath $folder
+      HasIdentity = (![string]::IsNullOrWhiteSpace($email) -or ![string]::IsNullOrWhiteSpace($cid))
     })
   }
 
@@ -115,23 +121,30 @@ function Get-OneDriveAccounts {
   return $accounts.ToArray()
 }
 
+function Get-LocalDirectory([string]$Path) {
+  $expanded = [Environment]::ExpandEnvironmentVariables($Path)
+  if ($expanded -notmatch '^[A-Za-z]:[\\/]') { return '' }
+  try {
+    $full = [IO.Path]::GetFullPath($expanded).TrimEnd('\')
+    if (($full.Length -gt 2) -and ([IO.Directory]::Exists($full))) { return $full }
+  } catch { return '' }
+  return ''
+}
+
 function Get-OneDriveSyncRoots($Accounts) {
-  $roots = New-Object System.Collections.Generic.List[string]
+  $roots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
   foreach ($envName in @("OneDrive", "OneDriveConsumer", "OneDriveCommercial")) {
-    $value = [Environment]::GetEnvironmentVariable($envName, "User")
-    if (Test-ExistingPath $value -and -not $roots.Contains($value)) {
-      $roots.Add($value)
-    }
+    $value = Get-LocalDirectory (Get-RegistryValue 'HKCU:\Environment' $envName)
+    if ($value) { [void]$roots.Add($value) }
   }
 
   foreach ($account in @($Accounts)) {
-    if (Test-ExistingPath $account.Folder -and -not $roots.Contains($account.Folder)) {
-      $roots.Add($account.Folder)
-    }
+    $folder = Get-LocalDirectory $account.Folder
+    if ($folder) { [void]$roots.Add($folder) }
   }
 
-  return @($roots)
+  return $roots
 }
 
 function Get-KnownFolderPath([string]$RegistryName, [string]$FallbackFolderName) {
@@ -154,6 +167,41 @@ function Get-KnownFolderPath([string]$RegistryName, [string]$FallbackFolderName)
   }
 
   return Join-Path $env:USERPROFILE $FallbackFolderName
+}
+
+function Get-OneDriveInstallation {
+  if ($env:LOCALAPPDATA -and [IO.File]::Exists("$env:LOCALAPPDATA\Microsoft\OneDrive\OneDrive.exe")) { return 'user' }
+  foreach ($name in @('ProgramFiles','ProgramW6432','ProgramFiles(x86)')) {
+    $base = [Environment]::GetEnvironmentVariable($name)
+    if ($base -and [IO.File]::Exists("$base\Microsoft OneDrive\OneDrive.exe")) { return 'machine' }
+  }
+  return 'absent'
+}
+
+function Get-FolderLocation($Path, $Roots) {
+  $directory = Get-LocalDirectory $Path
+  if (!$directory -or !$Roots.Count) { return 'unknown' }
+  if (Test-PathInsideRoot $directory $Roots) { return 'inside' }
+  return 'outside'
+}
+
+if ($InteractiveCheck) {
+  $accounts = @(Get-OneDriveAccounts)
+  $roots = @(Get-OneDriveSyncRoots $accounts)
+  $result = [ordered]@{
+    outcome = 'checked'
+    requestId = $RequestId.ToString()
+    provider = 'OneDrive'
+    verificationScope = 'local-configuration'
+    installation = Get-OneDriveInstallation
+    accountConfigured = [bool]($accounts | Where-Object { $_.HasIdentity })
+    running = [bool](Get-Process OneDrive -ErrorAction SilentlyContinue)
+    desktop = Get-FolderLocation (Get-KnownFolderPath 'Desktop' 'Desktop') $roots
+    documents = Get-FolderLocation (Get-KnownFolderPath 'Personal' 'Documents') $roots
+    checkedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+  }
+  Write-Output ('__OB_RESULT__:' + (ConvertTo-Json $result -Compress))
+  return
 }
 
 $config = Read-Json $ConfigPath

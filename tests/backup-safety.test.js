@@ -593,28 +593,12 @@ test("cloud checks identify local configuration rather than verified provider ba
     return;
   }
 
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "datasafe-cloud-scope-"));
-  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const configPath = path.join(root, "config.json");
-  const statusPath = path.join(root, "status.json");
-  writeJson(configPath, {});
-  writeJson(statusPath, {});
-
   const result = spawnSync(powerShell, [
-    "-NoProfile",
-    "-ExecutionPolicy", "Bypass",
-    "-File",
-    path.join(__dirname, "..", "windows", "check-cloud-health.ps1"),
-    "-ConfigPath",
-    configPath,
-    "-StatusPath",
-    statusPath
+    "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+    path.join(__dirname, "windows", "Run-OneDriveSetupTests.ps1")
   ], { encoding: "utf8" });
-
-  assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
-  const status = JSON.parse(fs.readFileSync(statusPath, "utf8"));
-  assert.equal(status.cloud.verificationScope, "local-configuration");
-  assert.match(status.cloud.summary, /does not verify cloud uploads, quota, or provider errors/i);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /manualBetaProbe: \d+ checks passed/);
 });
 
 test("scheduled-task registration uses a hidden windowless launcher for every worker", () => {

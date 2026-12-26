@@ -2921,28 +2921,84 @@ ipcMain.handle("backup:run", (_event, options = {}) => withMainBackupOperation(a
   };
 }));
 
-ipcMain.handle("cloud:check", () => withMainBackupOperation(async () => {
-  writeLauncherLog("IPC cloud:check received.");
-  writeRuntimeLog("Cloud sync check requested.");
-  const result = await runPowerShell("check-cloud-health.ps1");
-  writeLauncherLog(`IPC cloud:check completed. ok=${result.ok} message=${result.message}`);
-  writeRuntimeLog(`Cloud sync check completed. ok=${result.ok} message=${result.message}`);
-  const { statusPath } = dataPaths();
-  const previousCloud = readJson(statusPath).cloud || {};
-  const status = mergeStatus({
-    cloud: {
-      ...previousCloud,
-      checkedAt: new Date().toISOString(),
-      level: result.ok ? (previousCloud.level || "info") : "error",
-      summary: result.message || (result.ok ? "Cloud configuration check completed." : "Cloud configuration check could not run."),
-      verificationScope: result.ok ? (previousCloud.verificationScope || "local-configuration") : "local-configuration"
-    }
-  });
-  updateTrayStatus({ notify: true });
+function checkedOneDrive(data, requestId, startedAt = 0) {
+  if (typeof data?.checkedAt !== "string" || typeof requestId !== "string") return null;
+  const time = Date.parse(data?.checkedAt);
+  const locations = ["inside", "outside", "unknown"];
+  if (data?.outcome !== "checked" || data.requestId !== requestId ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(requestId) ||
+      data.provider !== "OneDrive" || data.verificationScope !== "local-configuration" ||
+      !Number.isFinite(time) || new Date(time).toISOString() !== data.checkedAt ||
+      time < startedAt || time > Date.now() ||
+      !["machine", "user", "absent"].includes(data.installation) ||
+      typeof data.accountConfigured !== "boolean" || typeof data.running !== "boolean" ||
+      !locations.includes(data.desktop) || !locations.includes(data.documents)) return null;
+
+  const { outcome, provider, verificationScope, checkedAt, installation,
+    accountConfigured, running, desktop, documents } = data;
+  const ready = installation !== "absent" && accountConfigured && running &&
+    desktop === "inside" && documents === "inside";
   return {
-    status: publicStatus(status),
-    meta: appMeta()
+    outcome, requestId, provider, verificationScope, checkedAt, installation,
+    accountConfigured, running, desktop, documents,
+    level: ready ? "info" : "warning",
+    summary: ready ? "OneDrive is running. Desktop and Documents are in OneDrive." : "Check OneDrive setup on this PC.",
+    recommendations: ["Select the OneDrive cloud icon near the Windows clock to check upload progress."]
   };
+}
+
+// Keep this read-only protocol out of the generic launcher's diagnostic logs,
+// progress channel, preview simulation and last-result-wins parsing.
+function probeOneDrive() {
+  if (process.platform !== "win32") return null;
+  const requestId = crypto.randomUUID();
+  const startedAt = Date.now();
+  const { configPath, statusPath } = dataPaths();
+  const exe = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return new Promise(resolve => {
+    const child = spawn(exe, [
+      "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+      "-File", path.join(WINDOWS_DIR, "check-cloud-health.ps1"),
+      "-ConfigPath", configPath, "-StatusPath", statusPath, "-InteractiveCheck", "-RequestId", requestId
+    ], { cwd: SHELL_WORK_DIR, windowsHide: true, timeout: 30000 });
+    let stdout = "";
+    let invalid = false;
+    child.on("error", () => resolve(null));
+    child.stderr.on("data", chunk => { if (chunk.length) invalid = true; });
+    child.stdout.on("data", chunk => {
+      if (stdout.length + chunk.length > 4096) invalid = true;
+      if (!invalid) stdout += chunk.toString();
+    });
+    child.on("close", code => {
+      const match = /^__OB_RESULT__:(.+)$/.exec(stdout.trim());
+      if (invalid || code !== 0 || !match) return resolve(null);
+      try {
+        const data = JSON.parse(match[1]);
+        resolve(Object.keys(data).length === 10 ? checkedOneDrive(data, requestId, startedAt) : null);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+
+ipcMain.handle("cloud:check", () => withMainBackupOperation(async () => {
+  let cloud;
+  try { cloud = await probeOneDrive(); } catch { cloud = null; }
+  if (!cloud) {
+    const prior = readJson(dataPaths().statusPath).cloud;
+    const previous = prior?.outcome === "failed" ? prior.previous : prior;
+    cloud = {
+      outcome: "failed",
+      previous: checkedOneDrive(previous, previous?.requestId),
+      level: "error",
+      summary: "OneDrive setup could not be checked.",
+      recommendations: ["Try again or get help."]
+    };
+  }
+  const status = mergeStatus({ cloud });
+  updateTrayStatus({ notify: true });
+  return { status: publicStatus(status), meta: appMeta() };
 }));
 
 ipcMain.handle("automation:install", () => withMainBackupOperation(async () => {
