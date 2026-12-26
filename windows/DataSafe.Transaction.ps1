@@ -1712,7 +1712,12 @@ function Invoke-DataSafeTransaction($Transaction, [scriptblock]$AfterOperation =
       (ConvertTo-Json $actual -Depth 8 -Compress) -cne (ConvertTo-Json $pointer -Depth 8 -Compress)) { throw 'DataSafe pointer changed outside the transaction.' }
   Write-DataSafeAtomicJson (Join-Path $repo.MetadataRoot 'current-manifest.json') $pointer
   Send-DataSafeTransactionBoundary $owner $null 'pointer' $AfterOperation
-  Assert-DataSafeTransactionCommit $owner
+  # Only a live applying -> committed transition necessarily rechecks the
+  # pointer, manifest and tree in the setter. Never rely on a terminal no-op
+  # after a callback, or drop the independent recovery check.
+  if ($Recovering -or $Transaction.state -cne 'applying') {
+    Assert-DataSafeTransactionCommit $owner
+  }
   Set-DataSafeTransactionState $Transaction committed
   Send-DataSafeTransactionBoundary $owner $null 'committed' $AfterOperation
   return Complete-DataSafeTransactionResult $owner

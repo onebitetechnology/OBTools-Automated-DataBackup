@@ -155,6 +155,54 @@ function New-ParentIntentFixture([string]$Phase) {
   return $f
 }
 try {
+  foreach ($boundary in 'metadata','pointer') {
+    Test-Case "final-save corruption at $boundary cannot commit" {
+      $f=New-Fixture
+      $target=$f.Tx.operations[0].currentPath
+      Assert-Throws {
+        Invoke-DataSafeTransaction $f.Tx {
+          param($event)
+          if ($event.Phase -ceq $boundary) {
+            $time=[IO.File]::GetLastWriteTimeUtc($target)
+            Write-File $target 'round-three-payloae'
+            [IO.File]::SetLastWriteTimeUtc($target,$time)
+          }
+        }
+      } 'current tree hash/type/metadata verification failed'
+      Close-TestOwners
+      Assert-True ((Test-DataSafeFile $f.Pointer) -eq ($boundary -eq 'pointer')) 'Wrong corruption publication boundary.'
+      Assert-True ((Read-DataSafeTransaction $f.Path).state -ceq 'applying') 'Corruption published a terminal journal.'
+      if ($boundary -eq 'pointer') {
+        Assert-Throws { Recover-DataSafeTransaction $f.Repo $f.Path } 'current tree hash/type/metadata verification failed'
+      }
+    }
+  }
+  Test-Case 'final-save terminal callback cannot hide subsequent corruption behind an idempotent setter' {
+    $f=New-Fixture
+    Assert-Throws {
+      Invoke-DataSafeTransaction $f.Tx {
+        param($event)
+        if ($event.Phase -ceq 'pointer') {
+          Set-DataSafeTransactionState $f.Tx committed
+          Write-File $f.Tx.operations[0].currentPath 'damaged'
+        }
+      }
+    } 'current tree hash/type/metadata verification failed'
+    Assert-True ((Read-DataSafeTransaction $f.Path).state -ceq 'committed') 'Terminal callback did not run.'
+  }
+  foreach ($boundary in 'manifest','pointer') {
+    Test-Case "final-save interruption at $boundary recovers verified bytes" {
+      $f=New-Fixture
+      Assert-Throws {
+        Invoke-DataSafeTransaction $f.Tx { param($event) if ($event.Phase -ceq $boundary) { throw 'final-save stop' } }
+      } 'final-save stop'
+      Close-TestOwners
+      Assert-True ((Test-DataSafeFile $f.Pointer) -eq ($boundary -eq 'pointer')) 'Wrong interruption publication boundary.'
+      Assert-True ((Recover-DataSafeTransaction $f.Repo $f.Path).FinalState -ceq 'committed') 'Interrupted transaction did not recover.'
+      $null=Assert-DataSafeCurrentPointer $f.Repo (Read-DataSafeCurrentPointer $f.Repo) $f.Old
+      Assert-DataSafeTransactionTree $f.Repo $f.Old -Metadata
+    }
+  }
   foreach ($state in @('applying','committed')) {
     Test-Case "post-pointer legacy v2 $state keeps its lease through upgrade and cleanup" { Invoke-LegacyRecoveryCase $state }
     foreach ($timing in @('before','after')) {

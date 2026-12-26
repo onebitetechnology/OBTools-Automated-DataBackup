@@ -1,6 +1,7 @@
+param([string]$WindowsRoot = (Join-Path $PSScriptRoot '../../windows'))
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
-. (Join-Path $PSScriptRoot '../../windows/DataSafe.Transaction.ps1')
+. (Join-Path $WindowsRoot 'DataSafe.Transaction.ps1')
 . (Join-Path $PSScriptRoot 'AppIntegrationTestHelpers.ps1')
 
 function Assert-ApplyMetrics($rows,$Measured,$Interrupt,$BrokenReport) {
@@ -17,10 +18,11 @@ function Assert-ApplyMetrics($rows,$Measured,$Interrupt,$BrokenReport) {
     if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 0 -or ($key -like '*Count' -and !$value -and !($Interrupt -and $key -eq 'commitCheckCount'))) { throw "Invalid $key." }
   }
   Write-Host $apply[0]
+  if (!$Interrupt -and $data.commitCheckCount -ne 1) { throw "Expected one post-pointer commit check; got $($data.commitCheckCount)." }
 }
 
 function Test-FinalSave([switch]$Measured,[switch]$Interrupt,[switch]$BrokenReport) {
-  $f=New-AppFixture
+  $f=New-AppFixture $WindowsRoot
   try {
     Write-DataSafeJson $f.StatusPath ([PSCustomObject]@{lastBackupAt=$null;lastBackupAttemptAt=$null;lastBackupResult=$null;lastBackupMessage='';destinationStatus='Unknown';recentSnapshots=@()})
     $module=Join-Path $f.Bin 'DataSafe.AppIntegration.ps1'
