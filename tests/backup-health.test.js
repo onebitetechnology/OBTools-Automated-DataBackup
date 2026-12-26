@@ -23,6 +23,13 @@ function fixture(now = due) {
         computerId: 'pc', folderName: 'repo', state: 'committed', currentTransactionId: 'tx', currentManifestId: 'm' }] } };
 }
 
+test('replacement cutoff wins even when a due enrollment is still present',()=>{
+  const input=fixture();
+  input.replacement={previousId:'disk'};
+  assert.equal(nextAction(input).action,'wait');
+  assert.equal(assessHealth(input).dueAt,null);
+});
+
 function staleEnrollmentOnly() {
   const input = fixture();
   input.enrollment.volumeUniqueId = 'previous-volume';

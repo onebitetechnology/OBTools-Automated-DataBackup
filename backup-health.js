@@ -143,7 +143,7 @@ function evaluate(input) {
   const status = legacyStatusMatches(raw, id) ? raw : {};
   const journal = input.journal || {};
   const incremental = getBackupFormat(config) === 2;
-  const automatic = incremental && enrollment?.enabled === true;
+  const automatic = incremental && !input.replacement && enrollment?.enabled === true;
   const issues = new Set();
   const clean = incremental ? (validVerification(input) ? timestamp(lastClean?.verifiedAt, now) : null) :
     timestamp(status.lastBackupResult === 'success' ? status.lastBackupAt : raw.legacyCleanAt?.[id], now, true);

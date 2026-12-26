@@ -22,6 +22,14 @@ function scheduleOf(value) {
 
 function validState(value) {
   const { enrollment:e, journal:j } = value || {};
+  if (value?.version === 2) {
+    const r = value.replacement;
+    return !e && !j && utc(r?.startedAt) && text(r.previousId) && text(r.destinationId) &&
+      text(r.volumeUniqueId) && text(r.previousVolumeUniqueId) && r.previousId !== r.destinationId &&
+      (r.proposal === null || (scheduleOf(r.proposal.schedule) && typeof r.proposal.reminders === 'boolean' &&
+        ['computerId','sourceFingerprint'].every(k=>text(r.proposal[k])))) && value.checksum === hash(r);
+  }
+  if (value?.replacement !== undefined) return false;
   if (value?.version !== 1 || !Array.isArray(j?.receipts) || !j.receipts.every(text)) return false;
   if (e === null) return same(j, { receipts:[] });
   // Detect partial/corrupt records, including dropped pending or retry fields.
@@ -73,7 +81,7 @@ function createBackupController(ports) {
     let saved;
     try { saved = await store.read(); } catch { saved = false; }
     const invalid = saved !== null && !validState(saved);
-    const { enrollment=null, journal={receipts:[]} } = invalid ? {} : saved || {};
+    const { enrollment=null, journal={receipts:[]}, replacement=null } = invalid ? {} : saved || {};
     const config = await ports.readConfig();
     const state = projection ?? await service.getState({refresh:true,strictFresh:true});
     if (!same(config,await ports.readConfig())) throw Error('Backup selection changed.');
@@ -89,7 +97,7 @@ function createBackupController(ports) {
       }
     }
     const cleanupNeeded = !invalid && !enrollment && saved?.cleanupNeeded === true;
-    const input = { ...state, config, status:await ports.readStatus(), now:now(), enrollment, journal, taskState, invalid, cleanupNeeded };
+    const input = { ...state, config, status:await ports.readStatus(), now:now(), enrollment, journal, taskState, invalid, cleanupNeeded, replacement };
     if (enrollment) {
       const destinationChanged = hash(config.destination)!==enrollment.destinationHash;
       const notReady = state.catalog?.state==='committed' && !ready(input);
@@ -100,6 +108,57 @@ function createBackupController(ports) {
     }
     return input;
   }
+  async function writeChecked(state) {
+    await store.write(state);
+    if (!same(state,await store.read())) throw Error('Automatic backup settings were not saved.');
+  }
+
+  async function confirmReplacement(id) {
+    approval=null;
+    const prior=await store.read();
+    if (prior !== null && (!validState(prior) || prior.journal?.pending || prior.cleanupNeeded)) {
+      throw Error('Resolve automatic backup issues before replacing the drive.');
+    }
+    return service.commitReplacement(id,async (config,destination)=>{
+      if (!same(prior,await store.read())) throw Error('Automation changed during review.');
+      const e=prior?.enrollment;
+      const proposal=typeof e?.reminders==='boolean' ? {
+        schedule:scheduleOf(e.schedule), reminders:e.reminders, computerId:e.computerId, sourceFingerprint:e.sourceFingerprint
+      } : prior?.replacement?.proposal ?? null;
+      const replacement={proposal,previousId:config.destination.id,previousVolumeUniqueId:config.destination.volumeUniqueId,
+        previousOperationId:(await ports.readStatus()).appBackups?.[config.destination.id]?.lastClean?.operationId ?? null,
+        destinationId:destination.id,volumeUniqueId:destination.volumeUniqueId,startedAt:destination.manualBetaConfirmedAt};
+      // No executable enrollment in this state, even if the config write never lands.
+      const state={version:2,replacement,checksum:hash(replacement)};
+      if (!validState(state)) throw Error('Cannot confirm replacement.');
+      await writeChecked(state);
+    });
+  }
+
+  function replacementInfo(input) {
+    const {replacement:r,config,lastAttempt:a,lastClean:c,lastCommitted:v,enrollment}=input;
+    if (!r && !assessHealth(input).scheduleMismatchOnly) return null;
+    const proposal=r ? r.proposal : enrollment;
+    const d=config.destination;
+    const durable=input.status?.appBackups?.[d.id];
+    const selected=!r || (d.id===r.destinationId && d.volumeUniqueId===r.volumeUniqueId) ||
+      (d.id===r.previousId && d.volumeUniqueId===r.previousVolumeUniqueId && c?.operationId!==r.previousOperationId);
+    const checked=Date.parse(input.catalog?.checkedAtUtc);
+    const verified=Boolean(selected && !input.activeOperation && !input.journal.pending && ready(input) &&
+      input.catalog.backupFormatVersion===2 && input.catalog.lastKnown===false &&
+      checked>=Date.parse(c.verifiedAt) && checked<=input.now &&
+      a?.freshScan===true && !Object.hasOwn(a,'scheduledBinding') && a.operationId===c.operationId &&
+      ['committed','verified-unchanged'].includes(a.outcome) && utc(a.attemptedAt) &&
+      (!r || a.attemptedAt>=r.startedAt) && a.attemptedAt<=c.verifiedAt && a.verifiedAt===c.verifiedAt &&
+      a.destinationId===d.id && a.transactionId===c.transactionId && v?.transactionId===c.transactionId &&
+      v.destinationId===d.id && v.committedAt===c.committedAt && same(durable?.lastAttempt,a) &&
+      same(durable?.lastClean,c) && same(durable?.lastCommitted,v));
+    const canReuse=verified && typeof proposal?.reminders==='boolean' &&
+      proposal.computerId===c.computerId && proposal.sourceFingerprint===c.sourceFingerprint;
+    return {pending:true,previousId:r?.previousId ?? enrollment?.destinationId,
+      destinationId:r?.destinationId ?? d.id,ready:verified,canReuse};
+  }
+
   function health(input) {
     const {notificationKey,notificationReceipts,...summary} = assessHealth(input);
     if (input.invalid) {
@@ -113,16 +172,25 @@ function createBackupController(ports) {
       summary.issues.unshift('cleanup');
       Object.assign(summary,{level:'warning', title, action, message:title + '. ' + action});
     }
+    const replacement=replacementInfo(input);
+    if (replacement) {
+      summary.replacement=replacement;
+      if (input.replacement && !input.activeOperation) {
+        const title='Automatic backups are paused';
+        const action=replacement.ready ? 'Review the schedule in Settings.' : 'Complete a manual backup or switch back to your previous drive.';
+        Object.assign(summary,{level:'warning',title,action,message:title+'. '+action});
+      }
+    }
     return {...summary, cleanupNeeded:input.cleanupNeeded, enabled:Boolean(input.enrollment), schedule:scheduleOf(input.enrollment?.schedule),
       reminders:(input.enrollment?.reminders ?? input.config.reminders?.enabled) === true};
   }
   function evidence(input) {
-    if (input.activeOperation || input.journal.pending || !ready(input) ||
+    if (input.activeOperation || input.journal.pending || !ready(input) || replacementInfo(input)?.ready===false ||
         input.lastAttempt?.operationId !== input.lastClean.operationId ||
         !['committed','verified-unchanged'].includes(input.lastAttempt.outcome)) {
       throw Error('Run a verified manual backup before enabling automatic backups.');
     }
-    return hash([input.config,input.lastClean]);
+    return hash([input.config,input.lastClean,input.lastAttempt,input.lastCommitted,input.replacement,input.enrollment]);
   }
   async function review() {
     approval = null;
@@ -131,24 +199,51 @@ function createBackupController(ports) {
     return { reviewId:approval.reviewId, jobs:input.config.jobs.filter(j=>j.enabled),
       destination:input.config.destination, verifiedAt:input.lastClean.verifiedAt };
   }
-  async function enable(id, requested) {
+  async function reviewReplacementSchedule() {
+    approval=null;
+    const input=await read();
+    if (!replacementInfo(input)?.canReuse) throw Error('Complete a manual backup or set up a new schedule.');
+    const proposal=input.replacement?.proposal ?? input.enrollment;
+    const schedule={...scheduleOf(proposal.schedule),reminders:proposal.reminders};
+    const {destination,jobs}=input.config;
+    approval={reviewId:randomUUID(),evidence:evidence(input),at:now(),schedule};
+    return {reviewId:approval.reviewId,schedule:{...schedule},verifiedAt:input.lastClean.verifiedAt,
+      drive:(destination.driveLetter+': '+(destination.label || '')).trim(),
+      sources:jobs.filter(j=>j.enabled).map(j=>String(j.path || j.name || 'Unnamed item'))};
+  }
+  async function resolveReplacement(id,choice,requested) {
+    const token=approval;
+    if (!token?.schedule || token.reviewId!==id || !['reuse','edit','off'].includes(choice) ||
+        (choice==='edit' ? typeof requested?.reminders!=='boolean' : requested!=null)) {
+      approval=null;
+      throw Error('Review the schedule again.');
+    }
+    if (choice!=='off') return enable(id,choice==='reuse' ? token.schedule : requested,true);
+    approval=null;
+    const input=await read();
+    if (now()<token.at || now()-token.at>600000 || !replacementInfo(input)?.canReuse ||
+        token.evidence!==evidence(input)) throw Error('Review the schedule again.');
+    return disable();
+  }
+  async function enable(id, requested, replacement=false) {
     const token = approval;
     approval = null;
     const schedule = scheduleOf(requested);
     const validate = input => {
-      if (!token || token.reviewId!==id || !schedule || now()<token.at || now()-token.at>600000 ||
+      if (!token || Boolean(token.schedule)!==replacement || token.reviewId!==id || !schedule || now()<token.at || now()-token.at>600000 ||
+          (replacement && !replacementInfo(input)?.canReuse) ||
           evidence(input)!==token.evidence) throw Error('Review your backup choices again.');
     };
     validate(await read());
     await tasks.install();
+    if ((await inspect())?.verified!==true) throw Error('Windows task could not be verified.');
     const input = await read();
     validate(input);
-    if ((await inspect())?.verified!==true) throw Error('Windows task could not be verified.');
     const enrollment = { enabled:true, schedule, enrolledAt:new Date(now()).toISOString(), destinationHash:hash(input.config.destination) };
     enrollment.reminders = (requested.reminders ?? input.config.reminders?.enabled) === true;
     for (const k of fields) enrollment[k]=input.lastClean[k];
     const previous = input.enrollment;
-    const unchanged = previous && fields.every(k => previous[k] === enrollment[k]) &&
+    const unchanged = !replacement && previous && fields.every(k => previous[k] === enrollment[k]) &&
       same(previous.schedule,schedule);
     if (unchanged) enrollment.enrolledAt = previous.enrolledAt;
     await save(enrollment,unchanged ? input.journal : {receipts:[]});
@@ -159,9 +254,9 @@ function createBackupController(ports) {
     const revoked = {version:1,enrollment:null,journal:{receipts:[]}};
     // Also covers a crash between revocation and confirmed removal. The
     // Windows port treats an already absent checker as successful removal.
-    await store.write({...revoked,cleanupNeeded:true});
+    await writeChecked({...revoked,cleanupNeeded:true});
     await tasks.remove();
-    await store.write(revoked);
+    await writeChecked(revoked);
     return getHealth();
   }
 
@@ -183,7 +278,7 @@ function createBackupController(ports) {
   }
   async function save(enrollment,journal) {
     const saved = {version:1,enrollment,journal,checksum:hash([enrollment,journal])};
-    await store.write(saved);
+    await writeChecked(saved);
     return saved;
   }
   async function settle(input, live) {
@@ -255,6 +350,8 @@ function createBackupController(ports) {
   }
   async function getHealth(projection) { return health(await read(projection)); }
   return {review:()=>serial(review), enable:(id,s)=>serial(()=>enable(id,s)), disable:()=>serial(disable),
+    confirmReplacement:id=>serial(()=>confirmReplacement(id)),reviewReplacementSchedule:()=>serial(reviewReplacementSchedule),
+    resolveReplacement:(id,choice,s)=>serial(()=>resolveReplacement(id,choice,s)),
     tick:()=>serial(tick), getHealth, authorizeScheduled};
 }
 

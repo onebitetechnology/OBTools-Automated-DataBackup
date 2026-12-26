@@ -49,6 +49,160 @@ function fixture() {
   return f;
 }
 
+async function replacing() {
+  const f=fixture();
+  f.config.destination.driveLetter='X';
+  f.original=structuredClone(f.config.destination);
+  f.ports.taskControl=()=>({confirmedPaused:true,tasks:[],warnings:[]});
+  f.ports.writeConfig=c=>Object.assign(f.config,structuredClone(c));
+  f.ports.getVolumeIdentity=()=>({connected:true,volumeUniqueId:f.volume});
+  f.ports.inspectReplacement=c=>({
+    volumeUniqueId:f.volume, label:'USB', segment:'PC', fileSystem:'NTFS',
+    capacityBytes:1e10,freeBytes:8e9,requiredBytes:6e9,sourceDigest:'a'.repeat(64),
+    catalog:{...f.catalog,schema:'datasafe.app-catalog',formatVersion:1,state:'empty',repositories:[],
+      destinationId:c.destination.id,checkedAtUtc:new Date(f.now).toISOString()}
+  });
+  f.ports.catalogReader.refresh=c=>({...structuredClone(f.catalog),destinationId:c.destination.id,
+    checkedAtUtc:new Date(f.now).toISOString(),backupFormatVersion:2,volumeMatch:c.destination.volumeUniqueId===f.volume});
+  f.volume='volume';
+  await f.due();
+  f.volume='new';
+  f.preview=async()=> (await f.ports.service.previewReplacement('X')).reviewId;
+  f.confirm=async()=>f.c.confirmReplacement(await f.preview());
+  f.manual=async()=>{ f.now+=1000; await f.ports.service.runBackup(); };
+  return f;
+}
+
+for(const issue of ['swap','pause','task recreated','pending','stale','lost store']) {
+  test('replacementCutoff rejects '+issue+' before selection',async()=>{
+    const f=await replacing();
+    const id=await f.preview();
+    if(issue==='swap') f.ports.taskControl=()=>{ f.volume='other'; return {confirmedPaused:true}; };
+    if(issue==='pause') f.ports.taskControl=()=>({confirmedPaused:false});
+    if(issue==='task recreated') f.ports.taskControl=action=>action==='Pause' ? {confirmedPaused:true} :
+      {tasks:[{absent:false,running:true}],warnings:[]};
+    if(issue==='stale') f.now+=610000;
+    const write=f.ports.store.write;
+    if(issue==='lost store') f.ports.store.write=()=>{};
+    if(issue==='pending'){
+      const {journal,enrollment}=f.state;
+      Object.assign(journal,{attempts:1,slotId:'2026-02-01T10:00',pending:{operationId:'op',priorTransactionId:'old',
+        priorManifestId:'hash',configHash:'x',startedAt:new Date(f.now).toISOString()}});
+      f.state.checksum=createHash('sha256').update(JSON.stringify([enrollment,journal])).digest('hex');
+    }
+    await assert.rejects(f.c.confirmReplacement(id));
+    f.ports.store.write=write;
+    assert.deepEqual(f.config.destination,f.original);
+    await f.c.tick();
+    assert.equal(f.calls.length,0);
+  });
+}
+
+test('replacementCutoff survives a crash between stores and explicit retry',async()=>{
+  const f=await replacing();
+  const write=f.ports.writeConfig;
+  f.ports.writeConfig=()=>{throw Error('disk');};
+  await assert.rejects(f.confirm());
+  f.restart();
+  f.volume='volume';
+  assert.equal((await f.c.tick()).replacement.ready,false);
+  assert.equal(f.calls.length,0);
+  f.ports.writeConfig=write;
+  f.volume='new';
+  await f.confirm();
+  await f.manual();
+  assert.deepEqual((await f.c.reviewReplacementSchedule()).schedule,{...schedule,reminders:true});
+});
+
+test('replacementCutoff persists across first failure, dismissal, switch-back and stale consent',async()=>{
+  const f=await replacing();
+  await f.confirm();
+  assert.ok(f.config.destination.manualBetaConfirmedAt);
+  assert.deepEqual(f.config.knownDestinations.find(d=>d.id===f.original.id),f.original);
+  f.code='failed';
+  await f.manual();
+  f.restart();
+  await assert.rejects(f.c.reviewReplacementSchedule());
+  f.code=null;
+  await f.manual();
+  f.restart();
+  f.now+=86400000;
+  assert.equal((await f.c.tick()).replacement.canReuse,true);
+  const review=await f.c.reviewReplacementSchedule();
+  f.volume='volume';
+  await f.ports.service.saveConfig({...f.config,destination:f.original});
+  await assert.rejects(f.c.resolveReplacement(review.reviewId,'reuse'));
+  assert.equal((await f.c.tick()).enabled,false);
+  assert.equal(f.calls.filter(([r])=>r.scheduledAppRun).length,0);
+  await f.manual();
+  const weekly={frequency:'weekly',dayOfWeek:'Tuesday',time:'08:45',reminders:false};
+  const result=await f.c.resolveReplacement((await f.c.reviewReplacementSchedule()).reviewId,'edit',weekly);
+  assert.equal(result.reminders,false);
+  assert.equal(result.schedule.dayOfWeek,'Tuesday');
+  assert.equal(result.slotId,null);
+});
+
+test('replacement with no proposal allows normal setup only after a fresh manual backup',async()=>{
+  const f=await replacing();
+  f.state=null;
+  await f.confirm();
+  await assert.rejects(f.c.review());
+  await f.manual();
+  assert.equal((await f.c.tick()).replacement.canReuse,false);
+  await assert.rejects(f.c.reviewReplacementSchedule());
+  await f.c.enable((await f.c.review()).reviewId,schedule);
+  assert.equal((await f.c.tick()).enabled,true);
+});
+
+test('replacement rejects stale committed catalog and preserves weekly reminders until explicit Off',async()=>{
+  const f=await replacing();
+  const weekly={frequency:'weekly',dayOfWeek:'Saturday',time:'09:14',reminders:false};
+  f.volume='volume';
+  await f.c.enable((await f.c.review()).reviewId,weekly);
+  f.volume='new';
+  await f.confirm();
+  await f.manual();
+  const refresh=f.ports.catalogReader.refresh;
+  f.ports.catalogReader.refresh=c=>({...refresh(c),checkedAtUtc:new Date(f.now-5000).toISOString()});
+  await assert.rejects(f.c.reviewReplacementSchedule());
+  f.ports.catalogReader.refresh=refresh;
+  const review=await f.c.reviewReplacementSchedule();
+  assert.deepEqual(review.schedule,weekly);
+  const result=await f.c.resolveReplacement(review.reviewId,'off');
+  assert.equal(result.enabled,false);
+  assert.equal(result.replacement,undefined);
+  assert.equal(result.cleanupNeeded,false);
+});
+
+test('selection mutation during Windows task inspection cannot override pending state',async()=>{
+  const f=await replacing();
+  await f.confirm();
+  await f.manual();
+  const {reviewId}=await f.c.reviewReplacementSchedule();
+  f.ports.tasks.inspect=()=>{f.config.jobs[0].path='B'; return {verified:true};};
+  await assert.rejects(f.c.resolveReplacement(reviewId,'reuse'));
+  assert.equal((await f.c.tick()).enabled,false);
+});
+
+test('replacement choices recheck durable evidence, task verification and cleanup',async()=>{
+  const f=await replacing();
+  await f.confirm();
+  await f.manual();
+  const review=()=>f.c.reviewReplacementSchedule();
+  const id=(await review()).reviewId;
+  const attempt=f.status.appBackups[f.config.destination.id].lastAttempt;
+  attempt.scheduledBinding='scheduled';
+  await assert.rejects(f.c.resolveReplacement(id,'reuse'));
+  delete attempt.scheduledBinding;
+  f.verified=false;
+  await assert.rejects(f.c.resolveReplacement((await review()).reviewId,'reuse'));
+  assert.equal((await f.c.tick()).enabled,false);
+  f.ports.tasks.remove=()=>{throw Error('remove');};
+  await assert.rejects(f.c.resolveReplacement((await review()).reviewId,'off'));
+  f.restart();
+  assert.equal((await f.c.tick()).cleanupNeeded,true);
+});
+
 async function unchanged() {
   const f=fixture();
   const saved=f.status.appBackups[f.config.destination.id];
@@ -88,6 +242,22 @@ for (const oldVolume of [true,false]) {
     assert.ok(!(await f.c.getHealth()).scheduleMismatchOnly);
   });
 }
+
+test('pilot stale enrollment offers previous time only after manual check, without old catch-up',async()=>{
+  const f=await unchanged();
+  const {enrollment,journal}=f.state;
+  enrollment.destinationHash='old';
+  f.state.checksum=createHash('sha256').update(JSON.stringify([enrollment,journal])).digest('hex');
+  await f.ports.service.runBackup();
+  f.now+=86400000;
+  const review=await f.c.reviewReplacementSchedule();
+  assert.deepEqual(review.schedule,{...schedule,reminders:true});
+  const result=await f.c.resolveReplacement(review.reviewId,'reuse');
+  assert.equal(result.enabled,true);
+  assert.equal(result.slotId,null);
+  await f.c.tick();
+  assert.equal(f.calls.length,1);
+});
 
 async function interruptedSettlement() {
   const f=await unchanged();

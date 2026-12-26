@@ -74,7 +74,7 @@ function harness(t, v2 = true) {
         capacityBytes:1e10, freeBytes:8e9, requiredBytes:6e9, sourceDigest:'d'.repeat(64), volumeUniqueId:'volume-B',
         catalog:{schema:'datasafe.app-catalog', formatVersion:1, destinationId:c.destination.id, connection:'connected',
           volumeMatch:true, lastKnown:false, state:'empty', checkedAtUtc:new Date().toISOString(), repositories:[], warnings:[]} };
-      else if (action === 'InspectVolume') data = { connected: true, volumeUniqueId: 'volume-A' };
+      else if (action === 'InspectVolume') data = { connected: true, volumeUniqueId: context.volume || 'volume-A' };
       else if (action === 'ResolveLocation') { data = resolveError ? { error: resolveError } : { destinationId: c.destination.id, computerId: 'pc', locationId: 'latest', path: path.join(root, 'resolved-private') }; code = resolveError ? 1 : 0; }
       else if (script === 'inspect-backup-catalog.ps1') data = { schema: 'datasafe.app-catalog', formatVersion: 1, destinationId: c.destination.id, backupFormatVersion: 2, connection: 'connected', volumeMatch: true, state: 'committed', currentComputerId: 'pc', lastKnown: false, checkedAtUtc: '2026-10-19T00:00:00Z', repositories: [{ computerId: 'pc', ownedByCurrentComputer: true, state: 'committed', currentManifestId: 'sha256:old', currentTransactionId: 'old', committedAt: null, backupCreatedAt: '2026-10-18T00:00:00Z', locations: [{ locationId: 'latest', kind: 'latest', partial: false }], capabilities: { browse: true, manualBackup: true, legacyRestore: false, manualVerify: false, automaticRetention: false } }], legacySnapshots: [], warnings: [], latestCommittedAt: null };
       else if (script === 'backup-engine.ps1') {
@@ -136,6 +136,19 @@ test('replacement host snapshots only the chosen drive root, never a legacy subf
   assert.equal(call.config.destination.driveLetter,'Y');
   assert.equal(call.config.destination.mode,'driveLetter');
   assert.deepEqual(h.readConfig(),h.config);
+});
+
+test('dashboard exposes pending replacement without private enrollment evidence',async t=>{
+  const h=harness(t);
+  h.context.volume='volume-B';
+  await vm.runInContext("backupService.previewReplacement('Y').then(r=>backupController.confirmReplacement(r.reviewId))",h.context);
+  const before=h.readConfig().destination;
+  const {health}=await h.invoke('state:get');
+  assert.equal(JSON.stringify(h.readConfig().destination),JSON.stringify(before));
+  assert.equal(health.replacement.pending,true);
+  assert.equal(health.replacement.previousId,id);
+  assert.equal(health.replacement.ready,false);
+  assert.doesNotMatch(JSON.stringify(health),/volume-B|destinationHash|sourceFingerprint/);
 });
 
 test('live adapter logs only aggregate timing fields and hides private verification evidence',async t=>{

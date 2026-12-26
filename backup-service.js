@@ -420,6 +420,60 @@ function createBackupService(ports) {
     });
   }
 
+  async function persistSelection(config, proposed) {
+    await assertVolume(proposed);
+    if (!same(config, await ports.readConfig())) throw Error('Backup selection changed.');
+    await ports.writeConfig(proposed);
+    if (!same(proposed, await ports.readConfig())) throw Error('Backup selection was not saved.');
+    return getState({refresh:true});
+  }
+
+  function selectKnownReplacement(knownId, letter) {
+    return serialize(async () => {
+      const config = await ports.readConfig();
+      const known = knownRecords(config);
+      const record = known.get(knownId);
+      if (getBackupFormat(config) !== 2 || record?.backupFormatVersion !== 2 ||
+          typeof letter !== 'string' || !/^[a-z]:?$/i.test(letter)) throw Error('Review the remembered drive again.');
+      compatibleSources(config);
+      const driveLetter = letter[0].toUpperCase();
+      const {view} = await inspectReplacement(config, driveLetter, ports.newId());
+      if (view.disposition !== 'known' || view.knownId !== knownId) throw Error('Remembered drive changed.');
+      const moved = {...record,mode:'driveLetter',driveLetter,selectedPath:driveLetter+':\\'};
+      const destination = ports.normalizeReplacement?.(moved,config) ?? moved;
+      known.set(knownId,destination);
+      const proposed = {...config,destination,knownDestinations:[...known.values()]};
+      const fresh = await ports.catalogReader.refresh(proposed,{force:true});
+      if (!canRun(fresh) || fresh.destinationId !== knownId || fresh.warnings?.length ||
+          (fresh.repositories.length && !ownedRepository(fresh))) throw Error('Cannot confirm remembered backup.');
+      pauseAutomation(proposed);
+      return persistSelection(config,proposed);
+    });
+  }
+
+  function commitReplacement(reviewId, block) {
+    return withReplacementReview(reviewId, async ({config,destination,revalidate}) => {
+      if (getBackupFormat(config) !== 2) throw Error('Select an incremental destination first.');
+      const pause = await ports.taskControl('Pause', config, true);
+      if (pause?.confirmedPaused !== true) throw Error('Automation pause is incomplete.');
+      await revalidate();
+      // Revalidation can scan every source. A legacy task could have been
+      // recreated while that work was in progress.
+      const check = await ports.taskControl('Inspect',config,false);
+      if (!Array.isArray(check?.tasks) || check.tasks.some(t=>t?.absent!==true || t.queryError || t.running) ||
+          !Array.isArray(check.warnings) || check.warnings.length) throw Error('Automation changed during setup.');
+      destination.manualBetaConfirmedAt = ports.now().toISOString();
+      const known = knownRecords(config);
+      const selected = ports.normalizeReplacement?.(destination,config) ?? normalizeBackupDestination(destination);
+      known.set(destination.id,selected);
+      const proposed = {...config,destination:selected,knownDestinations:[...known.values()]};
+      pauseAutomation(proposed);
+      await assertVolume(proposed);
+      await block(config,destination);
+      return persistSelection(config,proposed);
+    });
+  }
+
   async function enrollIncrementalTest(request = {}) {
     return serialize(async () => {
       const config = await ports.readConfig();
@@ -612,9 +666,9 @@ function createBackupService(ports) {
           ['source', 'failed', 'warning', 'busy', 'blocked', 'access', 'low-space', 'transient'].includes(data.failureCode) ? data.failureCode : 'failed';
         const fresh = await refreshCatalog(config, true);
         if (!await selected(config)) return getState();
+        delete result.scheduledBinding;
+        if (scheduled) result.scheduledBinding = scheduled.enrollment.scheduledBinding;
         if (result.outcome === 'verified-unchanged') {
-          delete result.scheduledBinding;
-          if (scheduled) result.scheduledBinding = scheduled.enrollment.scheduledBinding;
           history = undefined;
           const evidence = response.ok === true && validateUnchangedEvidence(data, baseline, before, fresh, config, operation);
           if (!evidence) throw new Error('Unchanged backup verification was not confirmed.');
@@ -686,7 +740,8 @@ function createBackupService(ports) {
       return { opened: !error, message: error ? 'Could not open the validated backup location.' : 'Backup location opened.' };
     } catch (_error) { return { opened: false, message: 'Backup location could not be validated. Refresh the selected destination and try again.' }; }
   }
-  return { getState, previewReplacement, withReplacementReview, enrollIncrementalTest, runBackup, runScheduled, openLocation, saveConfig };
+  return { getState, previewReplacement, withReplacementReview, commitReplacement, selectKnownReplacement,
+    enrollIncrementalTest, runBackup, runScheduled, openLocation, saveConfig };
 }
 
 module.exports = { createBackupService, sourceFingerprint, matchesVerification };

@@ -84,6 +84,23 @@ test('previewDoesNotEnroll: duplicate labels never select a remembered drive by 
   assert.equal(writes.length,0);
 });
 
+test('known replacement rechecks the volume before explicitly changing letters without rebinding',async()=>{
+  const f=fixture(true), service=f.service();
+  f.ports.inspectReplacement=c=>({
+    label:'USB', segment:'PC', fileSystem:'NTFS', volumeUniqueId:'volume-A', capacityBytes:1e10,
+    freeBytes:8e9,requiredBytes:6e9,sourceDigest:'a'.repeat(64),
+    catalog:{...f.makeCatalog(c),repositories:f.makeCatalog(f.config).repositories}
+  });
+  const review=await service.previewReplacement('G');
+  f.ports.getVolumeIdentity=()=>({connected:true,volumeUniqueId:'swap'});
+  await assert.rejects(service.selectKnownReplacement(review.knownId,'G'));
+  assert.equal(f.config.destination.driveLetter,'F');
+  f.ports.getVolumeIdentity=()=>({connected:true,volumeUniqueId:'volume-A'});
+  await service.selectKnownReplacement(review.knownId,'G');
+  assert.deepEqual(f.config.destination,{...beta,driveLetter:'G',selectedPath:'G:\\',mode:'driveLetter'});
+  assert.equal(f.workerCalls.length,0);
+});
+
 test('replacement authority expires, is single-use and rechecks source, config, catalog and same-letter swaps', async () => {
   const f = fixture(true), service = f.service();
   let volumeUniqueId='new', sourceDigest='b'.repeat(64), computer='pc', time=Date.parse(timestamp), fileSystem='NTFS';
