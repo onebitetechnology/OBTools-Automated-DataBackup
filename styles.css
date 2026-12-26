@@ -1693,6 +1693,15 @@ select:focus {
   margin: 0;
 }
 
+#replacement-guide[hidden], #replacement-dialog [hidden], #replacement-guide [hidden] { display: none; }
+.replacement-actions { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 1rem; }
+.replacement-actions button { white-space: normal; }
+#replacement-picker { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
+#replacement-details { white-space: pre-line; line-height: 1.55; }
+#replacement-guide { overflow-wrap: anywhere; }
+#replacement-dialog::backdrop { background: rgba(0, 6, 22, .75); }
+#replacement-dialog :focus-visible { outline: 3px solid var(--brand); outline-offset: 3px; }
+#replacement-dialog,
 #support-dialog {
   width: min(36rem, 90vw);
   background: var(--panel-strong);

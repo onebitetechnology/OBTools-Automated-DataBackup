@@ -3,6 +3,12 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("onebiteDesktop", {
   getState: () => ipcRenderer.invoke("state:get"),
   getHealth: () => ipcRenderer.invoke("health:get"),
+  previewReplacement: letter => ipcRenderer.invoke("replacement:preview", letter),
+  confirmReplacement: ({reviewId, confirmedDestination, confirmedLimitations}) =>
+    ipcRenderer.invoke("replacement:confirm", {reviewId, confirmedDestination, confirmedLimitations}),
+  selectKnownReplacement: ({knownId, letter}) => ipcRenderer.invoke("replacement:known", {knownId, letter}),
+  reviewReplacementSchedule: () => ipcRenderer.invoke("replacement:schedule"),
+  resolveReplacement: ({reviewId, choice, schedule}) => ipcRenderer.invoke("replacement:resolve", {reviewId, choice, schedule}),
   reviewAutomatic: () => ipcRenderer.invoke("health:review"),
   enableAutomatic: ({reviewId, schedule}) => ipcRenderer.invoke("health:enable", {reviewId, schedule}),
   disableAutomatic: () => ipcRenderer.invoke("health:disable"),

@@ -122,6 +122,27 @@ function harness(t, v2 = true) {
     hold(script) { let started, release; const start = new Promise(r => { started = r; }); held = { script, started, gate: new Promise(r => { release = r; }) }; return { started: start, release }; },
     set resolveError(v) { resolveError = v; }, invoke: (name, payload) => { assert.ok(handlers.has(name), `Missing ${name}`); context.ipcPayload = payload; const localPayload = payload === undefined ? undefined : vm.runInContext('JSON.parse(JSON.stringify(ipcPayload))', context); return handlers.get(name)({}, localPayload); }, readConfig: () => JSON.parse(fs.readFileSync(configPath, 'utf8')) };
 }
+test('replacement IPC binds confirmation to review and both safeguards, never starts backup',async t=>{
+  const h=harness(t);
+  h.context.volume='volume-B';
+  await assert.rejects(h.invoke('replacement:preview','X:/folder'));
+  await assert.rejects(harness(t,false).invoke('replacement:preview','Y'));
+  const preview=await h.invoke('replacement:preview','Y');
+  assert.equal(preview.disposition,'new');
+  const request={reviewId:preview.reviewId,confirmedDestination:true,confirmedLimitations:true};
+  for(const key of ['confirmedDestination','confirmedLimitations']){
+    await assert.rejects(h.invoke('replacement:confirm',{...request,[key]:false}));
+  }
+  assert.deepEqual(h.readConfig(),h.config);
+  const selected=await h.invoke('replacement:confirm',request);
+  assert.equal(selected.config.destination.driveLetter,'Y');
+  assert.equal(selected.health.replacement.pending,true);
+  assert.ok(!h.calls.some(c=>c.script==='backup-engine.ps1'));
+  await assert.rejects(h.invoke('replacement:known',{knownId:id,letter:'Y'}),/check the drive/i);
+  await assert.rejects(h.invoke('replacement:schedule'),/review/i);
+  await assert.rejects(h.invoke('replacement:resolve',{reviewId:preview.reviewId,choice:'reuse',schedule:{}}),/review/i);
+});
+
 test('replacement host snapshots only the chosen drive root, never a legacy subfolder',async t=>{
   const h = harness(t);
   await assert.rejects(vm.runInContext("backupService.previewReplacement('Y:/other')", h.context));

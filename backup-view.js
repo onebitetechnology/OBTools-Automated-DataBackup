@@ -205,6 +205,8 @@
     return {
       backupFormatVersion, title, message, tone, backupTimeLabel, repositories, unchanged, justNowUntil, checkedLabel,
       layout,
+      replacementStep: !v2 ? null : !connected ? "reconnect" : health?.replacement?.canReuse ? "schedule"
+        : health?.replacement?.pending ? (health.replacement.ready ? "settings" : "manual") : null,
       countStatus: offline ? "Drive disconnected" : current && !connected ? "Unavailable" : "",
       snapshotCount: v2 ? (saved ? 1 : 0) : (current?.legacySnapshots || []).length,
       canEnroll: !v2 && !enrollmentIssue,

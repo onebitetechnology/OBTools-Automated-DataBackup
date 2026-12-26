@@ -448,6 +448,147 @@ function renderer(payload = fixture(), desktop = true) {
   }
   return { context, node, calls, subscriptions, api, payload, run: source => vm.runInContext(source, context) };
 }
+function replacementJourney(ready=false) {
+  const f=fixture();
+  f.catalog.volumeMatch=ready;
+  if(ready) f.health={enabled:true,level:'warning',issues:['setup'],replacement:{ready:true,canReuse:true,pending:true}};
+  const h=renderer(f);
+  h.api.previewReplacement=async letter=>({drive:letter+': USB',folder:'Y:/Latest Backup',sources:['Sample'],
+    freeBytes:8e9,capacityBytes:10e9,requiredBytes:6e9,disposition:'new',reviewId:'token'});
+  h.api.confirmReplacement=async request=>{h.calls.push(['confirm',request]);return f;};
+  h.api.reviewReplacementSchedule=async()=>({drive:'X: Sample USB',sources:['C:/Docs'],reviewId:'schedule',
+    schedule:{frequency:'weekly',dayOfWeek:'Friday',time:'10:52',reminders:false}});
+  h.api.resolveReplacement=async request=>{h.calls.push(['resolve',request]);return {enabled:false,issues:[]};};
+  return {...h,r:id=>h.node('replacement-'+id)};
+}
+test('replacementJourney: mismatch, confirmation, cancel, source edit, stale response and help',async()=>{
+  const {r,node,calls,api,run}=replacementJourney(); await settle();
+  assert.equal(node('run-backup').disabled,true);
+  assert.equal(r('guide')?.hidden,false);
+  await r('setup').click();
+  r('letter').value='Y';
+  await r('preview').click();
+  assert.match(r('details').textContent,/Latest Backup.*Sample/s);
+  assert.equal(r('confirm').disabled,true);
+  await r('cancel').click();
+  assert.deepEqual(calls,[]);
+  await r('setup').click();
+  r('letter').value='Y';
+  await r('preview').click();
+  for(const key of ['destination','limitations']){
+    r(key).checked=true;
+    r(key).listeners.change();
+  }
+  assert.equal(r('confirm').disabled,false);
+  run('state.config.jobs.push({id:"edited"})');
+  await r('confirm').click();
+  assert.deepEqual(calls,[]);
+  run('state.config.jobs.pop()');
+  let release;
+  api.previewReplacement=()=>new Promise(done=>{release=done;});
+  const pending=r('preview').click(); await settle();
+  await r('cancel').click();
+  release({disposition:'new',reviewId:'late',sources:[]});
+  await pending;
+  assert.equal(r('dialog').open,false);
+  await r('help').click();
+  assert.equal(node('support-dialog').open,true);
+});
+test('replacementJourney: known drive return, recovery and blocked previews cannot enroll',async()=>{
+  const {r,calls,api}=replacementJourney(); await settle();
+  assert.equal(r('setup')?.hidden,false);
+  await r('setup').click();
+  r('letter').value='Y';
+  for(const disposition of ['blocked','recover','known']){
+    api.previewReplacement=async()=>({drive:'Y: Sample USB',folder:'Y:/Latest Backup',sources:['Docs'],disposition,knownId:destinationId});
+    await r('preview').click();
+    assert.equal(r('confirm').hidden,true);
+    assert.equal(r('recover').hidden,disposition!=='recover');
+    assert.equal(r('known').hidden,disposition!=='known');
+  }
+  api.selectKnownReplacement=async request=>{calls.push(['known',request.letter,request.knownId]);throw Error('PRIVATE');};
+  await r('known').click();
+  assert.deepEqual(calls,[['known','Y',destinationId]]);
+  assert.doesNotMatch(r('details').textContent,/PRIVATE/);
+});
+test('replacementJourney: confirmed drive waits for first manual run; failure offers retry and switch back',async()=>{
+  const {r,calls,payload}=replacementJourney(); await settle();
+  assert.equal(r('setup')?.hidden,false);
+  await r('setup').click();
+  r('letter').value='Y'; await r('preview').click();
+  payload.catalog.volumeMatch=true;
+  payload.health={enabled:false,issues:[],replacement:{pending:true,ready:false,previousId:'old'}};
+  payload.lastAttempt={destinationId,backupFormatVersion:2,outcome:'failed'};
+  for(const key of ['destination','limitations']){r(key).checked=true;r(key).listeners.change();}
+  await r('confirm').click();
+  assert.deepEqual(calls.map(c=>c[0]),['confirm']);
+  assert.match(r('manual').textContent,/retry/i);
+  assert.equal(r('switch').hidden,false);
+});
+test('replacementJourney: switch back accepts only the previous remembered set',async()=>{
+  const {payload,r,run}=replacementJourney();
+  payload.catalog.volumeMatch=true;
+  payload.health={enabled:false,issues:[],replacement:{pending:true,ready:false,previousId:'old'}};
+  payload.config.knownDestinations.push({...payload.config.destination,id:'old'});
+  await settle();
+  await run('load()');
+  await r('switch').click();
+  assert.equal(r('letter').value,'X');
+  await r('preview').click();
+  assert.equal(r('confirm').hidden,true);
+  assert.equal(r('known').hidden,true);
+  assert.match(r('details').textContent,/previous/i);
+});
+
+test('replacementJourney: failed schedule review has a retry and never leaks worker details',async()=>{
+  const {r,api,calls}=replacementJourney(true); await settle();
+  const success=api.reviewReplacementSchedule;
+  api.reviewReplacementSchedule=async()=>{throw Error('PRIVATE');};
+  await r('schedule').click();
+  assert.doesNotMatch(r('details').textContent,/PRIVATE/);
+  assert.equal(r('retry')?.hidden,false);
+  api.reviewReplacementSchedule=success;
+  await r('retry').click();
+  assert.equal(r('reuse').hidden,false);
+  assert.deepEqual(calls,[]);
+});
+
+test('replacementJourney: a late selection response cannot replace a newer selection',async()=>{
+  const {r,run,api,payload}=replacementJourney(); await settle();
+  await r('setup').click();
+  r('letter').value='Y'; await r('preview').click();
+  for(const key of ['destination','limitations']){r(key).checked=true;r(key).listeners.change();}
+  let release;
+  api.confirmReplacement=()=>new Promise(done=>{release=done;});
+  const pending=r('confirm').click(); await settle();
+  run("state.config.destination.id='different'; clearBackupSelection()");
+  release(payload); await pending;
+  assert.equal(run('state.config.destination.id'),'different');
+});
+
+for(const choice of ['reuse','edit','off']) test('replacementJourney: pilot dismissal, reopen and explicit '+choice,async()=>{
+  const {r,calls,node}=replacementJourney(true); await settle();
+  assert.equal(r('schedule')?.hidden,false);
+  await r('schedule').click();
+  for(const detail of [/Friday/,/10:52 AM/,/off/i,/Sample USB/,/Docs/]) assert.match(r('details').textContent,detail);
+  await r('cancel').click();
+  assert.equal(r('schedule').hidden,false);
+  await r('schedule').click();
+  assert.deepEqual(calls,[]);
+  await r(choice).click();
+  if(choice==='edit'){
+    assert.deepEqual(calls,[]);
+    assert.equal(node('automatic-time').value,'10:52');
+    assert.equal(node('automatic-reminders').checked,false);
+    node('automatic-time').value='15:27';
+    await node('automatic-review').click();
+    assert.equal(calls[0][1].schedule.time,'15:27');
+  }
+  assert.equal(calls.length,1);
+  assert.equal(calls[0][1].choice,choice);
+  assert.equal(calls[0][1].reviewId,'schedule');
+});
+
 test('actual preload maps enrollment, refresh, opaque browse and unsubscribes progress/status', async () => {
   let api; const calls = [], listeners = new Map();
   const ipcRenderer = { invoke: async (...args) => { calls.push(args); return 'ok'; }, on: (channel, fn) => listeners.set(channel, fn), removeListener: (channel, fn) => { assert.equal(listeners.get(channel), fn); listeners.delete(channel); } };

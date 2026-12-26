@@ -511,7 +511,13 @@ function statusSignature(status) {
 }
 
 function publicStatus({appBackups, baseline, legacyCleanAt, legacyDestinationId, ...status}) {
-  return status;
+  const rememberedBackups = Object.entries(appBackups || {}).flatMap(([id, entry]) => {
+    const clean = entry?.lastClean;
+    if (clean?.destinationId !== id) return [];
+    const { folderName, computerId, verifiedAt } = clean;
+    return [{id, folderName, computerId, verifiedAt}];
+  });
+  return {...status, rememberedBackups};
 }
 
 function publishStatusChanged(status) {
@@ -2467,6 +2473,38 @@ app.on("window-all-closed", () => {
     app.quit();
   }
 });
+
+function replacementHandler(channel, action, failure) {
+  ipcMain.handle("replacement:" + channel, (_event, request) => withMainBackupOperation(async () => {
+    try {
+      const config = readJson(dataPaths().configPath);
+      if (getBackupFormat(config) !== 2) throw Error();
+      return await action(request, config);
+    } catch {
+      throw Error(failure);
+    }
+  }));
+}
+
+replacementHandler("preview", letter => {
+  if (typeof letter !== "string" || !/^[a-z]$/i.test(letter)) throw Error();
+  return backupService.previewReplacement(letter);
+}, "Check the drive and try again.");
+replacementHandler("confirm", async ({reviewId, confirmedDestination, confirmedLimitations}) => {
+  if (typeof reviewId !== "string" || !reviewId || confirmedDestination !== true || confirmedLimitations !== true) throw Error();
+  return appStateWithBackup(await backupController.confirmReplacement(reviewId));
+}, "Check the drive and review your choices again.");
+replacementHandler("known", async ({knownId, letter}) => {
+  if (typeof knownId !== "string" || !knownId || typeof letter !== "string" || !/^[a-z]$/i.test(letter)) throw Error();
+  return appStateWithBackup(await backupService.selectKnownReplacement(knownId, letter));
+}, "Check the drive and review the remembered backup again.");
+replacementHandler("schedule", () => backupController.reviewReplacementSchedule(),
+  "Review your drive and complete a verified manual backup.");
+replacementHandler("resolve", async ({reviewId, choice, schedule}, config) => {
+  if (typeof reviewId !== "string" || !reviewId || !["reuse","edit","off"].includes(choice) ||
+      (choice === "edit" ? typeof schedule?.reminders !== "boolean" : schedule !== undefined)) throw Error();
+  return displayHealth(config, await backupController.resolveReplacement(reviewId, choice, schedule));
+}, "Review your schedule again. If the Windows task cannot be verified, get help.");
 
 function healthHandler(channel, action, failure) {
   ipcMain.handle(channel, (_event, request) => withMainBackupOperation(async () => {

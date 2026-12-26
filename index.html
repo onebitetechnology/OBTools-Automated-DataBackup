@@ -53,6 +53,19 @@
           </div>
         </section>
 
+        <section class="panel" id="replacement-guide" aria-labelledby="replacement-heading" hidden>
+          <h2 id="replacement-heading" tabindex="-1">Backup drive</h2>
+          <p id="replacement-message" role="status"></p>
+          <div class="replacement-actions">
+            <button type="button" class="primary" id="replacement-reconnect">Reconnect original drive</button>
+            <button type="button" class="secondary" id="replacement-setup">Set up replacement drive</button>
+            <button type="button" class="primary" id="replacement-manual">Run first backup</button>
+            <button type="button" class="primary" id="replacement-schedule">Choose schedule</button>
+            <button type="button" class="secondary" id="replacement-switch">Switch back to previous drive</button>
+            <button type="button" class="secondary" id="replacement-help">Get help</button>
+          </div>
+        </section>
+
         <section class="operational-metrics" aria-label="Backup summary">
           <article class="operational-metric">
             <p class="metric-label">Last successful backup</p>
@@ -623,6 +636,31 @@
       </section>
     </div>
 
+    <dialog id="replacement-dialog" aria-labelledby="replacement-title">
+      <h2 id="replacement-title"></h2>
+      <div id="replacement-picker">
+        <label>Removable drive letter (for example, E)
+          <input id="replacement-letter" maxlength="1" autocomplete="off">
+        </label>
+        <button type="button" class="secondary" id="replacement-preview">Check drive</button>
+      </div>
+      <p id="replacement-details" role="status"></p>
+      <div id="replacement-consent" hidden>
+        <label class="checkbox"><input type="checkbox" id="replacement-destination"><span>I confirm this destination. Start with manual backups and stop the old Windows backup, reminder and check tasks.</span></label>
+        <label class="checkbox"><input type="checkbox" id="replacement-limitations"><span>I selected compatible sample sources for the incremental beta. Recovery saves separate copies. No automatic retention, migration, manual Verify or full point-in-time restore.</span></label>
+      </div>
+      <div class="replacement-actions">
+        <button type="button" class="primary" id="replacement-confirm">Confirm replacement</button>
+        <button type="button" class="primary" id="replacement-known">Use this remembered backup</button>
+        <button type="button" class="primary" id="replacement-recover">Restore files</button>
+        <button type="button" class="primary" id="replacement-retry">Retry schedule review</button>
+        <button type="button" class="primary" id="replacement-reuse">Continue with previous schedule (recommended)</button>
+        <button type="button" class="secondary" id="replacement-edit">Review or change schedule</button>
+        <button type="button" class="secondary" id="replacement-off">Keep automatic backups off</button>
+        <button type="button" class="secondary" id="replacement-dialog-help">Get help</button>
+        <button type="button" class="secondary" id="replacement-cancel">Cancel</button>
+      </div>
+    </dialog>
     <dialog id="recovery-dialog" aria-labelledby="recovery-heading"></dialog>
     <dialog id="support-dialog" aria-labelledby="support-title">
       <h2 id="support-title">Need help?</h2>

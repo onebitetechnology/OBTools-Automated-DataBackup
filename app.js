@@ -1990,6 +1990,239 @@ async function receiveBackupProgress(progress) {
 }
 
 const automatic = name => document.getElementById("automatic-" + name);
+const replacement = name => document.getElementById("replacement-" + name);
+const driveDialog = replacement("dialog");
+let driveReview;
+let scheduleEdit;
+let selectingDrive = false;
+let switchBackId = null;
+
+function rememberedDrive(record) {
+  if (!record) return "Previous drive";
+  const clean = state.status?.rememberedBackups?.find(item => item.id === record.id);
+  const parts = [record.label || "Unnamed drive", (record.driveLetter || "?").replace(/:$/, "") + ":",
+    record.backupFormatVersion === 2 ? "DataSafe Backups" : record.baseFolder];
+  if (clean) parts.push(clean.folderName, "PC: " + clean.computerId, "Verified " + formatDate(clean.verifiedAt));
+  else if (record.lastSnapshotAt) parts.push("Saved " + formatDate(record.lastSnapshotAt));
+  else parts.push("Set " + record.id.slice(-8));
+  return parts.filter(Boolean).join(" · ");
+}
+
+function renderReplacement(view, busy) {
+  const step = view.replacementStep;
+  replacement("guide").hidden = !step || !window.onebiteDesktop?.previewReplacement;
+  if (!step) return;
+  const pending = state.health?.replacement;
+  const returning = pending?.previousId === state.config.destination.id;
+  const reconnect = step === "reconnect";
+  replacement("heading").textContent = reconnect ? "Check your backup drive" :
+    step === "manual" ? "Verify this drive" : "Your new backup drive is ready";
+  replacement("message").textContent = reconnect
+    ? "Connect " + rememberedDrive(state.config.destination) + " and check again." + (pending ? " Automatic backups remain blocked." : "")
+    : step === "manual" ? "Automatic backups are blocked. Complete a verified manual backup before setting a schedule."
+    : "Automatic backups are blocked until you choose a schedule. You can still back up manually.";
+  replacement("reconnect").hidden = !reconnect;
+  replacement("reconnect").textContent = pending ? "Check selected drive again" : "Reconnect original drive";
+  replacement("setup").hidden = !reconnect && !returning;
+  replacement("manual").hidden = step !== "manual";
+  replacement("manual").textContent = state.lastAttempt ? "Retry manual backup" : "Run first backup";
+  replacement("schedule").hidden = !["schedule","settings"].includes(step);
+  replacement("schedule").textContent = step === "settings" ? "Set up automatic backups" : "Choose schedule";
+  replacement("switch").hidden = !pending?.previousId || returning;
+  for (const name of ["reconnect","setup","switch","manual","schedule"]) replacement(name).disabled = busy;
+  replacement("manual").disabled = busy || !view.canManualBackup;
+}
+
+function resetDriveReview(message = "") {
+  driveReview = null;
+  replacement("retry").hidden = true;
+  replacement("details").textContent = message;
+  for (const name of ["confirm","known","recover","consent","reuse","edit","off"]) replacement(name).hidden = true;
+  replacement("limitations").checked = replacement("destination").checked = false;
+  replacement("confirm").disabled = true;
+}
+
+function closeDriveDialog(event) {
+  event?.preventDefault?.();
+  if (selectingDrive) return;
+  resetDriveReview();
+  driveDialog.close();
+}
+
+function openDriveDialog(schedule, previous) {
+  if (driveDialog.open || state.activeOperation || state.actionInFlight) return;
+  const record = previous ? findKnownDestination(state.health?.replacement?.previousId) : null;
+  switchBackId = previous ? state.health.replacement.previousId : null;
+  resetDriveReview(previous ? "Reconnect " + rememberedDrive(record) + " and check its current letter." : "");
+  replacement("title").textContent = schedule ? "Your new backup drive is ready" :
+    previous ? "Switch back to your previous drive" : "Set up replacement drive";
+  replacement("picker").hidden = schedule;
+  replacement("letter").value = (record?.driveLetter || "").replace(/:$/, "");
+  replacement("cancel").textContent = schedule ? "Decide later" : "Cancel";
+  driveDialog.showModal();
+  replacement(schedule ? "cancel" : "letter").focus();
+  if (schedule) return reviewDrive(true);
+}
+
+function currentDriveReview(review) {
+  return review && review.revision === state.catalogRequest && !state.activeOperation &&
+    review.saved === savedSettings && savedSettings === JSON.stringify(collectConfig());
+}
+
+async function reviewDrive(schedule) {
+  const letter = replacement("letter").value.trim().toUpperCase();
+  if (!schedule && !/^[A-Z]$/.test(letter)) return resetDriveReview("Enter one drive letter, such as E.");
+  resetDriveReview(schedule ? "Checking your previous schedule…" : "Checking the drive and available space…");
+  const review = driveReview = {letter, revision:state.catalogRequest, saved:savedSettings};
+  const api = window.onebiteDesktop;
+  try {
+    const saved = await api.getState();
+    if (driveReview !== review) return;
+    if (!currentDriveReview(review) || enrollmentSelection(collectConfig()) !== enrollmentSelection(normalizeConfig(saved.config))) {
+      return resetDriveReview("Save your sources and drive choices, then try again.");
+    }
+    const result = schedule ? await api.reviewReplacementSchedule() : await api.previewReplacement(letter);
+    if (driveReview !== review) return;
+    if (!currentDriveReview(review)) return resetDriveReview("Your choices changed. Review them again.");
+    review.result = result;
+    const sources = "Sources: " + result.sources.join(", ");
+    if (schedule) {
+      const s = result.schedule;
+      const when = s.frequency === "weekly" ? "weekly on " + s.dayOfWeek : "daily";
+      replacement("details").textContent = "Continue " + when + " at " + formatTimeOfDay(s.time) +
+        " local time on " + result.drive + "?\nMissed backup reminders: " + (s.reminders ? "on" : "off") +
+        "\n" + sources + "\nWindows checks every 15 minutes while signed in, even after Quit. Missed backups can run later.";
+      for (const name of ["reuse","edit","off"]) replacement(name).hidden = false;
+      return;
+    }
+    const lines = [result.drive, result.folder, sources];
+    if (result.capacityBytes) lines.push(formatBytes(result.freeBytes) + " free of " + formatBytes(result.capacityBytes) +
+      " · First backup needs " + formatBytes(result.requiredBytes) + " including reserve.");
+    if (switchBackId && (result.disposition !== "known" || result.knownId !== switchBackId)) {
+      lines.push("This is not the previous backup. Check the drive letter and try again.");
+    } else if (result.disposition === "new" && result.reviewId) {
+      lines.push("A separate backup starts here. History stays on your old drive. Nothing is erased.",
+        "Confirming stops the old schedule, even if the first backup fails. Back up manually, then choose whether to schedule backups.");
+      replacement("consent").hidden = replacement("confirm").hidden = false;
+    } else if (result.disposition === "known" && result.knownId) {
+      lines.push("Remembered: " + rememberedDrive(findKnownDestination(result.knownId)),
+        "Select this existing backup without starting a backup. Check automatic backups in Settings.");
+      replacement("known").hidden = false;
+    } else if (result.disposition === "recover") {
+      lines.push("An existing backup was found. Restore separate copies or choose another drive.");
+      replacement("recover").hidden = false;
+    } else {
+      lines.push(result.freeBytes < result.requiredBytes ? "Not enough free space. Choose a larger drive." :
+        "Cannot confirm this drive. Check the letter and removable drive, then try again or get help.");
+    }
+    replacement("details").textContent = lines.filter(Boolean).join("\n");
+  } catch {
+    if (driveReview === review) {
+      resetDriveReview("Could not verify your choices. Check the drive, then try again or get help.");
+      replacement("retry").hidden = !schedule;
+    }
+  }
+}
+
+async function selectReviewedDrive(known) {
+  const review = driveReview;
+  if (selectingDrive || !review?.result) return;
+  const {reviewId, knownId, disposition} = review.result;
+  const confirmedDestination = replacement("destination").checked;
+  const confirmedLimitations = replacement("limitations").checked;
+  if (!currentDriveReview(review) || review.letter !== replacement("letter").value.trim().toUpperCase() ||
+      (known ? disposition !== "known" : disposition !== "new" || !confirmedDestination || !confirmedLimitations)) {
+    return resetDriveReview("Check the drive and saved sources again.");
+  }
+  selectingDrive = true;
+  setActionButtonsDisabled(true);
+  for (const name of ["letter","preview","cancel"]) replacement(name).disabled = true;
+  resetDriveReview("Checking the drive again and saving your choice…");
+  try {
+    const api = window.onebiteDesktop;
+    const payload = known ? await api.selectKnownReplacement({knownId,letter:review.letter}) :
+      await api.confirmReplacement({reviewId,confirmedDestination,confirmedLimitations});
+    if (savedSettings !== review.saved || JSON.stringify(collectConfig()) !== review.saved) {
+      return resetDriveReview("Your selection changed. Reopen DataSafe to check which drive was saved.");
+    }
+    clearBackupSelection();
+    state.config = normalizeConfig(payload.config);
+    state.status = normalizeStatus(payload.status);
+    applyBackupProjection(payload);
+    renderConfig({saved:true});
+    renderStatus();
+    driveDialog.close();
+    (replacement("guide").hidden ? el.backupStatusCard : replacement("heading")).focus();
+  } catch {
+    resetDriveReview("Selection not confirmed. Check the drive again or get help.");
+    await refreshBackupCatalog().catch(() => {});
+  } finally {
+    selectingDrive = false;
+    for (const name of ["letter","preview","cancel"]) replacement(name).disabled = false;
+    setActionButtonsDisabled(false);
+  }
+}
+
+replacement("setup").addEventListener("click", () => openDriveDialog(false, false));
+replacement("switch").addEventListener("click", () => openDriveDialog(false, true));
+replacement("preview").addEventListener("click", () => reviewDrive(false));
+replacement("retry").addEventListener("click", () => reviewDrive(true));
+replacement("letter").addEventListener("input", () => resetDriveReview());
+replacement("reconnect").addEventListener("click", () => refreshBackupCatalog().catch(() => {
+  replacement("message").textContent = "Drive check failed. Try again or get help.";
+}));
+replacement("manual").addEventListener("click", () => el.runBackup.click());
+replacement("recover").addEventListener("click", () => { closeDriveDialog(); el.openRestore.click(); });
+replacement("help").addEventListener("click", openHealthHelp);
+replacement("dialog-help").addEventListener("click", openHealthHelp);
+replacement("cancel").addEventListener("click", closeDriveDialog);
+driveDialog.addEventListener("cancel", closeDriveDialog);
+for (const name of ["destination","limitations"]) replacement(name).addEventListener("change", () => {
+  replacement("confirm").disabled = !replacement("destination").checked || !replacement("limitations").checked;
+});
+replacement("confirm").addEventListener("click", () => selectReviewedDrive(false));
+replacement("known").addEventListener("click", () => selectReviewedDrive(true));
+
+replacement("schedule").addEventListener("click", () => {
+  if (state.health?.replacement?.canReuse) return openDriveDialog(true, false);
+  openSettingsDrawer("automation-section");
+  automatic("frequency").focus();
+});
+
+function decideSchedule(choice) {
+  const review = choice === "edit" ? scheduleEdit : driveReview;
+  if (!review?.result?.schedule) return;
+  if (!currentDriveReview(review) || !state.health?.replacement?.canReuse) {
+    if (driveDialog.open) closeDriveDialog();
+    if (scheduleEdit) closeSettingsDrawer();
+    showResultModal({title:"Review your schedule again",message:"Save any changes and check your drive before choosing a schedule."});
+    return;
+  }
+  const request = {reviewId:review.result.reviewId, choice};
+  if (choice === "edit") {
+    const frequency = automatic("frequency").value;
+    if (!automatic("time").value) return automatic("time").focus();
+    request.schedule = {frequency,time:automatic("time").value,reminders:automatic("reminders").checked};
+    if (frequency === "weekly") request.schedule.dayOfWeek = automatic("day").value;
+    closeSettingsDrawer();
+  } else closeDriveDialog();
+  return automaticAction(() => window.onebiteDesktop.resolveReplacement(request));
+}
+
+for (const choice of ["reuse","off"]) replacement(choice).addEventListener("click", () => decideSchedule(choice));
+replacement("edit").addEventListener("click", () => {
+  if (!currentDriveReview(driveReview)) return resetDriveReview("Choices changed. Review your schedule again.");
+  scheduleEdit = driveReview;
+  const s = scheduleEdit.result.schedule;
+  closeDriveDialog();
+  openSettingsDrawer("automation-section");
+  automatic("frequency").value = s.frequency;
+  automatic("day").value = s.dayOfWeek || "Monday";
+  automatic("time").value = s.time;
+  automatic("reminders").checked = s.reminders;
+  renderBetaControls();
+  automatic("frequency").focus();
+});
 
 function renderAutomaticControls(v2, busy) {
   automatic("settings").hidden = !v2;
@@ -2019,6 +2252,13 @@ function renderAutomaticControls(v2, busy) {
     : health ? "Manual backups only." : "Automatic status unavailable. Check again in the installed Windows app.";
   automatic("status").textContent = health?.cleanupNeeded ? "Automatic backups are off. " + health.action : status;
   el.settingsScheduleSummary.textContent = health?.cleanupNeeded ? "Off — checker removal pending" : repair ? "Setup needs attention" : status;
+  if (scheduleEdit) {
+    const {drive,sources} = scheduleEdit.result;
+    automatic("status").textContent = "Save to enable backups on " + drive + ". Sources: " + sources.join(", ");
+    automatic("review").disabled = busy;
+    automatic("review").textContent = "Save and enable automatic backups";
+    automatic("off").hidden = true;
+  }
 }
 
 async function automaticAction(action) {
@@ -2147,6 +2387,7 @@ function renderBetaControls() {
   const v2 = isIncremental();
   const desktop = Boolean(window.onebiteDesktop?.enrollIncrementalTest);
   const busy = state.actionInFlight || Boolean(state.activeOperation);
+  renderReplacement(view, busy);
   renderAutomaticControls(v2, busy);
   for (const input of [el.betaConfirmManual, el.betaConfirmLimitations]) input.closest("label").hidden = v2;
   if (el.knownDestinationSelect) {
@@ -2154,7 +2395,7 @@ function renderBetaControls() {
     (state.config.knownDestinations || []).forEach(destination => {
       const option = document.createElement("option");
       option.value = destination.id;
-      option.textContent = `${destination.backupFormatVersion === 2 ? "Incremental" : "Legacy"} — ${destination.driveLetter || "No drive"}${destination.label ? ` (${destination.label}, saved name)` : ""}`;
+      option.textContent = (destination.backupFormatVersion === 2 ? "Incremental" : "Legacy") + " — " + rememberedDrive(destination);
       option.selected = destination.id === state.config.destination.id;
       el.knownDestinationSelect.appendChild(option);
     });
@@ -2352,6 +2593,12 @@ function openSettingsDrawer(panelId = state.settingsActivePanelId || "automation
 }
 
 function closeSettingsDrawer() {
+  if (scheduleEdit) {
+    scheduleEdit = null;
+    state.automaticKey = null;
+    renderBetaControls();
+    replacement("schedule").focus();
+  }
   state.updateChannelDraft = state.config?.updates?.channel || "beta";
   state.appearanceDraftLogoDataUrl = state.config?.appearance?.headerLogoDataUrl || "";
   renderMeta();
@@ -3554,7 +3801,7 @@ el.saveConfig.addEventListener("click", async () => {
   }
 });
 automatic("frequency").addEventListener("change", renderBetaControls);
-automatic("review").addEventListener("click", () => automaticAction(reviewAutomatic));
+automatic("review").addEventListener("click", () => scheduleEdit ? decideSchedule("edit") : automaticAction(reviewAutomatic));
 automatic("off").addEventListener("click", () => automaticAction(() => window.onebiteDesktop.disableAutomatic()));
 document.getElementById("health-help").addEventListener("click", openHealthHelp);
 window.onebiteDesktop?.onHealthGuide?.(() => {
