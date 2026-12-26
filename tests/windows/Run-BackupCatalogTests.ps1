@@ -65,6 +65,36 @@ function Read-Unchanged($f) {
   return $catalog
 }
 try {
+  Test-Case 'replacement preview budgets a new repository without creating it' {
+    $f=New-Fixture
+    $f.Config.destination=[PSCustomObject]@{mode='driveLetter';driveLetter='Q';selectedPath='Q:\';id=[guid]::NewGuid().ToString();backupFormatVersion=1}
+    Write-DataSafeJson $f.ConfigPath $f.Config
+    [IO.File]::AppendAllText((Join-Path $f.Bin DataSafe.AppIntegration.ps1), @'
+
+function Get-DataSafeReplacementMedia($Root) { [PSCustomObject]@{Label='USB';VolumeUniqueId='fixture-volume'} }
+function Get-DataSafeAppVolumeUniqueId($ResolvedPath) { if ($ResolvedPath.EndsWith('source')) {'fixture-source'} else {'fixture-volume'} }
+'@)
+    $before=Get-AppFixtureInventory $f
+    $review=Invoke-AppCatalog $f InspectReplacement
+    Assert-True ($review.segment -ceq 'Catalog PC') 'Wrong computer folder'
+    Assert-True ($review.catalog.repositories.Count -eq 0 -and $review.sourceDigest.Length -eq 64) 'Missing preview evidence'
+    Assert-True ($review.requiredBytes -gt (5GB + 1MB + 40)) 'Missing reserve or metadata'
+    Assert-True ((Get-AppFixtureInventory $f) -ceq $before) 'Preview wrote to disk'
+    $repo=New-Repository $f
+    $before=Get-AppFixtureInventory $f
+    $existing=Invoke-AppCatalog $f InspectReplacement
+    Assert-True ($existing.catalog.repositories.Count -eq 1) 'Existing repository missed'
+    Assert-True ((Get-AppFixtureInventory $f) -ceq $before) 'Existing backup was changed'
+    $f.Config.destination.selectedPath='Q:\nested'
+    Write-DataSafeJson $f.ConfigPath $f.Config
+    $null=Invoke-AppCatalog $f InspectReplacement -ExpectedExit 1
+  }
+  Test-Case 'replacement estimate cannot authorize a transaction' {
+    $f=New-Fixture
+    $current=New-DataSafeSourceManifest @([PSCustomObject]@{id='docs';path=$f.Source;relativeDestination=@('Docs')})
+    $estimate=New-DataSafeIncrementalPlan $null $null $current (Get-DataSafeDestinationCapabilities $f.Destination) 0 -EstimateRoot (Join-Path $f.Destination PC)
+    Assert-True ($estimate.PeakRequiredBytes -gt 5GB -and !$estimate.PSObject.Properties['Operations'] -and !$estimate.PSObject.Properties['TransactionId']) 'Estimate leaked executable plan or omitted reserve'
+  }
   # Break caught: valid qualified post-archive rollback residue strands catalog
   # and app backup, or a permissive fix admits unknown history descendants.
   foreach ($scenario in @('replace','delete','directory-delete','directory-to-file','file-to-directory','retained','rollingBack','missing-stage')) {

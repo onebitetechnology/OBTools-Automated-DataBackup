@@ -1894,6 +1894,7 @@ const backupService = createBackupService({
   writeStatus: async status => writeJson(dataPaths().statusPath, status),
   catalogReader: serializeReader(backupCatalogReader),
   authorizeScheduled: (...args) => backupController.authorizeScheduled(...args),
+  inspectReplacement: config => inspectAppCatalog('InspectReplacement', config),
   getVolumeIdentity: config => inspectAppCatalog('InspectVolume', config),
   taskControl: async (action, _config, confirmed) => {
     const args = ['-Action', action, '-ScriptRoot', WINDOWS_DIR];

@@ -1,7 +1,7 @@
 param(
   [Parameter(Mandatory=$true)][string]$ConfigPath,
   [Parameter(Mandatory=$true)][string]$StatusPath,
-  [ValidateSet('Inspect','InspectVolume','ResolveLocation')][string]$Action='Inspect',
+  [ValidateSet('Inspect','InspectVolume','InspectReplacement','ResolveLocation')][string]$Action='Inspect',
   [string]$ComputerId,
   [string]$LocationId,
   [switch]$MeasureBackup
@@ -20,7 +20,9 @@ try {
   $options=@{InputObject=$json;ErrorAction='Stop'}
   if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $options.DateKind='String' }
   $config=ConvertFrom-Json @options
-  if ($Action -ceq 'InspectVolume') {
+  if ($Action -ceq 'InspectReplacement') {
+    $result=Get-DataSafeReplacementPreview $config $ConfigPath
+  } elseif ($Action -ceq 'InspectVolume') {
     $destination=Get-DataSafeAppDestinationRecord $config
     $root=Resolve-DataSafeDestination $destination; Assert-DataSafeNoReparsePath $root
     $connected=Test-DataSafeDirectory $root

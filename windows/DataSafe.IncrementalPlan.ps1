@@ -102,7 +102,7 @@ function Assert-DataSafeMoveCandidate($Repository,$Old,$New,$Source,$Tolerance) 
   Assert-DataSafeTransactionSource ([PSCustomObject]@{sourcePath=$sourcePath;newEntry=$New;expectedNewSha256=$New.sha256}) $null
 }
 
-function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentManifest, $Capabilities, [long]$FreeBytes, $SourceEvidence=$null) {
+function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentManifest, $Capabilities, [long]$FreeBytes, $SourceEvidence=$null, [string]$EstimateRoot='') {
   $plan = [PSCustomObject][ordered]@{
     TransactionId = [guid]::NewGuid().ToString('D')
     PreviousBackupTimestamp = $null; DisplayHistoryFolder = $null
@@ -114,19 +114,26 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
   }
   $errors = New-Object 'System.Collections.Generic.List[string]'
   $actual = $null; $current = $null; $previous = $null; $capabilityValid = $false
-  try {
-    if ($Repository -isnot [PSCustomObject]) { throw 'DataSafe plan repository must be an object.' }
-    $root = Get-DataSafeManifestScalar $Repository 'Root'
-    Assert-DataSafeManifestSourcePath $root
-    $actual = Read-DataSafeRepository $root
-    foreach ($name in @('FormatVersion','ComputerId','ComputerName','Root','LatestRoot','HistoryRoot','MetadataRoot','ManifestRoot','TransactionRoot','StagingRoot')) {
-      $kind = if ($name -eq 'FormatVersion') { 'integer' } else { 'string' }
-      $value = Get-DataSafeManifestScalar $Repository $name $kind
-      if ($kind -eq 'integer') { $equal = $value -eq $actual.$name }
-      else { $equal = $value.Equals($actual.$name, [StringComparison]::OrdinalIgnoreCase) }
-      if (-not $equal) { throw "DataSafe plan repository field does not match required metadata: $name" }
-    }
-  } catch { $errors.Add("Repository: $($_.Exception.Message)"); $actual = $null }
+  if ($EstimateRoot) {
+    # Budget the same operation paths and journal payload as the first run.
+    # No repository exists yet; return only a size, never this synthetic plan.
+    if ($null -ne $Repository -or $null -ne $PreviousManifest) { throw 'Estimate requires a new backup.' }
+    $actual=[PSCustomObject]@{Root=$EstimateRoot; StagingRoot=(Join-Path $EstimateRoot '.datasafe\staging')}
+  } else {
+    try {
+      if ($Repository -isnot [PSCustomObject]) { throw 'DataSafe plan repository must be an object.' }
+      $root = Get-DataSafeManifestScalar $Repository 'Root'
+      Assert-DataSafeManifestSourcePath $root
+      $actual = Read-DataSafeRepository $root
+      foreach ($name in @('FormatVersion','ComputerId','ComputerName','Root','LatestRoot','HistoryRoot','MetadataRoot','ManifestRoot','TransactionRoot','StagingRoot')) {
+        $kind = if ($name -eq 'FormatVersion') { 'integer' } else { 'string' }
+        $value = Get-DataSafeManifestScalar $Repository $name $kind
+        if ($kind -eq 'integer') { $equal = $value -eq $actual.$name }
+        else { $equal = $value.Equals($actual.$name, [StringComparison]::OrdinalIgnoreCase) }
+        if (-not $equal) { throw "DataSafe plan repository field does not match required metadata: $name" }
+      }
+    } catch { $errors.Add("Repository: $($_.Exception.Message)"); $actual = $null }
+  }
   try {
     if ($Capabilities -isnot [PSCustomObject]) { throw 'DataSafe filesystem capabilities must be an object.' }
     $fs = Get-DataSafeManifestScalar $Capabilities 'FileSystem'
@@ -223,7 +230,7 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
       if ($null -ne $SourceEvidence -and $null -ne $actual) {
         $plan.OperationSchemaVersion=2
         $plan | Add-Member sourceEvidence @($SourceEvidence)
-        $plan | Add-Member priorEvidence @(Get-DataSafeCommittedEvidence $actual $previous)
+        $plan | Add-Member priorEvidence @(if (!$EstimateRoot) { Get-DataSafeCommittedEvidence $actual $previous })
         Assert-DataSafeEvidenceSchema $current $plan.sourceEvidence
         Assert-DataSafeLiveEvidence $plan.sourceEvidence
         $added=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -324,8 +331,12 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
   if ($capabilityValid -and $plan.MetadataOverheadBytes -gt 0) {
     try {
       $plan.PeakRequiredBytes = ConvertTo-DataSafePlanInt64 ([decimal]$plan.StageBytes + $plan.MetadataOverheadBytes + $plan.ReserveBytes)
-      if ($FreeBytes -lt $plan.PeakRequiredBytes) { $errors.Add('DataSafe destination has insufficient peak free space.') }
+      if (!$EstimateRoot -and $FreeBytes -lt $plan.PeakRequiredBytes) { $errors.Add('DataSafe destination has insufficient peak free space.') }
     } catch { $errors.Add($_.Exception.Message) }
+  }
+  if ($EstimateRoot) {
+    if ($errors.Count -or $plan.PeakRequiredBytes -le 0) { throw "Cannot estimate replacement: $errors" }
+    return [PSCustomObject]@{PeakRequiredBytes=$plan.PeakRequiredBytes}
   }
   $plan.BlockingErrors = $errors.ToArray()
   if ($errors.Count -gt 0) { $plan.Operations = @() }

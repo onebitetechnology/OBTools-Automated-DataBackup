@@ -226,10 +226,6 @@ function Resolve-Destination($Destination) {
   throw "No destination drive could be resolved."
 }
 
-function Expand-WindowsPath([string]$Value) {
-  [Environment]::ExpandEnvironmentVariables($Value)
-}
-
 function Write-ProgressMarker(
   [string]$Phase,
   [string]$JobName,
@@ -272,54 +268,6 @@ function Write-ProgressMarker(
 
 function Get-RobocopyExcludedDirectories([string]$Source) {
   return @("System Volume Information", '$RECYCLE.BIN') + @(Get-DataSafeBrowserExcludedDirectories $Source)
-}
-
-function Test-TruthyJobProperty($Job, [string]$PropertyName) {
-  if ($null -eq $Job.PSObject.Properties[$PropertyName]) {
-    return $false
-  }
-
-  $value = $Job.$PropertyName
-  if ($value -is [bool]) {
-    return $value
-  }
-
-  return "$value".ToLowerInvariant() -eq "true"
-}
-
-function Resolve-KnownFolderPath($Job, [string]$FallbackPath) {
-  if ($null -eq $Job.PSObject.Properties["windowsKnownFolder"] -or [string]::IsNullOrWhiteSpace("$($Job.windowsKnownFolder)")) {
-    return $FallbackPath
-  }
-
-  $knownFolder = "$($Job.windowsKnownFolder)"
-  try {
-    $resolvedPath = switch ($knownFolder) {
-      "Desktop" { [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::DesktopDirectory) }
-      "MyDocuments" { [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::MyDocuments) }
-      "MyPictures" { [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::MyPictures) }
-      default { "" }
-    }
-
-    # Windows can report an absent Public Desktop as the known desktop folder.
-    if (-not [string]::IsNullOrWhiteSpace($resolvedPath) -and (Test-Path -LiteralPath $resolvedPath)) {
-      return $resolvedPath
-    }
-
-    return $FallbackPath
-  } catch {
-    return $FallbackPath
-  }
-}
-
-function Resolve-JobSourcePath($Job) {
-  $fallbackPath = Expand-WindowsPath $Job.path
-  $resolvedPath = Resolve-KnownFolderPath $Job $fallbackPath
-  if ([string]::IsNullOrWhiteSpace($resolvedPath)) {
-    return $fallbackPath
-  }
-
-  return $resolvedPath
 }
 
 function Resolve-PublicFolderPath([string]$FolderName) {
@@ -404,37 +352,6 @@ function Copy-MergedFolderSources($Sources, [string]$Destination) {
   }
 }
 
-function Get-SafeBackupSegment([string]$Value, [string]$Fallback = "Item") {
-  $segment = if ([string]::IsNullOrWhiteSpace($Value)) { $Fallback } else { $Value }
-  $segment = ($segment -replace '\.[^./\\]+$', '')
-  $segment = ($segment -replace '[^a-zA-Z0-9 _-]', '-').Trim()
-  if ([string]::IsNullOrWhiteSpace($segment)) {
-    return $Fallback
-  }
-
-  return $segment
-}
-
-function Get-BackupDestinationSegments($Job) {
-  if ($null -ne $Job.PSObject.Properties["relativeDestination"] -and $Job.relativeDestination) {
-    $segments = @($Job.relativeDestination | Where-Object { -not [string]::IsNullOrWhiteSpace("$_") } | ForEach-Object {
-      Get-SafeBackupSegment "$_"
-    })
-
-    if ($segments.Count -gt 0) {
-      return @($segments)
-    }
-  }
-
-  if ($null -ne $Job.PSObject.Properties["backupDestinationKey"] -and -not [string]::IsNullOrWhiteSpace($Job.backupDestinationKey)) {
-    return @(Get-SafeBackupSegment "$($Job.backupDestinationKey)")
-  }
-
-  $name = if ($null -ne $Job.PSObject.Properties["name"]) { "$($Job.name)" } else { "" }
-  $id = if ($null -ne $Job.PSObject.Properties["id"]) { "$($Job.id)" } else { "" }
-  return @(Get-SafeBackupSegment $name (Get-SafeBackupSegment $id "Item"))
-}
-
 function Get-BackupItemTargetPath($Job, [string]$RootPath) {
   $destination = $RootPath
   foreach ($segment in @(Get-BackupDestinationSegments $Job)) {
@@ -442,44 +359,6 @@ function Get-BackupItemTargetPath($Job, [string]$RootPath) {
   }
 
   return $destination
-}
-
-function Test-BackupJobPlan($Jobs, [switch]$Incremental) {
-  $sourceOwners = @{}
-  $destinationOwners = @{}
-  if (@($Jobs).Count -eq 0) {
-    throw "Turn on at least one backup item before running a backup."
-  }
-
-  foreach ($job in @($Jobs)) {
-    $name = if ($job.name) { "$($job.name)" } else { "Unnamed backup item" }
-    $rawPath = if ($null -ne $job.PSObject.Properties["path"]) { "$($job.path)" } else { "" }
-    if ([string]::IsNullOrWhiteSpace($rawPath)) {
-      throw "$name needs a Windows path before it can be backed up."
-    }
-
-    $source = Resolve-JobSourcePath $job
-    if ($Incremental) { $source = [IO.Path]::GetFullPath($source) }
-    $sourceKey = ($source -replace '\\+$', '').ToLowerInvariant()
-    if ($sourceOwners.ContainsKey($sourceKey)) {
-      throw "$name points to the same source as $($sourceOwners[$sourceKey]). Remove the duplicate or choose a different path."
-    }
-    if ($Incremental) {
-      foreach ($other in $sourceOwners.Keys) {
-        if ($sourceKey.StartsWith($other + '\', [StringComparison]::OrdinalIgnoreCase) -or
-            $other.StartsWith($sourceKey + '\', [StringComparison]::OrdinalIgnoreCase)) {
-          throw "$name and $($sourceOwners[$other]) overlap. Remove or disable one selection before running an incremental backup."
-        }
-      }
-    }
-    $sourceOwners[$sourceKey] = $name
-
-    $destinationKey = (@(Get-BackupDestinationSegments $job) -join '\').ToLowerInvariant()
-    if ($destinationOwners.ContainsKey($destinationKey)) {
-      throw "$name would write to the same backup folder as $($destinationOwners[$destinationKey]). Rename one item or remove the duplicate before running backup."
-    }
-    $destinationOwners[$destinationKey] = $name
-  }
 }
 
 function Parse-SnapshotTimestamp([string]$SnapshotName) {
@@ -599,17 +478,7 @@ function Invoke-IncrementalBackup($Config, $Status) {
     copyBytes = [long]0; historyCounts = [PSCustomObject]@{ previousVersions=0; deletedFiles=0 }
     transactionId = $null; recoveryAction = 'none'; warnings = @(); freshScan = $false; verifiedAt = $null; scheduledFailure = $null
   }.GetEnumerator()) { $Status | Add-Member -NotePropertyName $field.Key -NotePropertyValue $field.Value -Force }
-  $jobs = @($Config.jobs | Where-Object { $_.enabled })
-  Test-BackupJobPlan $jobs -Incremental
-  $resolvedJobs = @(foreach ($job in $jobs) {
-    # The manifest intentionally has no overlay/precedence semantics. Refuse
-    # legacy merged sources explicitly; never quietly leave Public data out.
-    if (-not [string]::IsNullOrWhiteSpace("$(Get-DataSafeProperty $job 'includePublicFolder' '')") -or
-        (Test-TruthyJobProperty $job 'includePublicDesktop')) {
-      throw 'Development incremental format does not support merged Public-folder jobs. Use the legacy backup format for this configuration.'
-    }
-    [PSCustomObject]@{ id=$job.id; path=(Resolve-JobSourcePath $job); relativeDestination=@(Get-BackupDestinationSegments $job) }
-  })
+  $resolvedJobs = @(Resolve-DataSafeIncrementalJobs $Config)
   $driveRoot = Resolve-DataSafeDestination $Config.destination
   $capabilities = Get-DataSafeDestinationCapabilities $driveRoot
   if (-not $capabilities.Supported) { throw 'DataSafe destination filesystem is unsupported.' }

@@ -32,6 +32,76 @@ function fixture(v2 = false) {
 }
 const enroll = service => service.enrollIncrementalTest({ destinationId: legacy.id, confirmedManualTesting: true, confirmedLimitations: true });
 
+test('previewDoesNotEnroll: duplicate labels never select a remembered drive by letter', async () => {
+  const f = fixture(true), writes = [];
+  f.config.destination.label = 'USB';
+  f.ports.writeConfig = f.ports.writeStatus = f.ports.taskControl = x => writes.push(x);
+  const service = f.service();
+  for (const bad of ['F:\\nested', 'F:\\', 'C:/', { driveLetter:'F' }]) {
+    await assert.rejects(service.previewReplacement(bad));
+  }
+  let volumeUniqueId = 'volume-B', repositories = [], freeBytes = 8e9, lastKnown = false;
+  f.ports.inspectReplacement = async c => ({
+    label:'USB', segment:'PC', fileSystem:'NTFS', volumeUniqueId, capacityBytes:1e10, freeBytes, requiredBytes:6e9, sourceDigest:'a'.repeat(64),
+    catalog:{...f.makeCatalog(c), state:repositories.length ? 'committed' : 'empty', lastKnown, repositories}
+  });
+  const review = await service.previewReplacement('F');
+  assert.equal(review.folder,'F:\\DataSafe Backups\\PC\\Latest Backup');
+  assert.equal(review.disposition,'new');
+  assert.ok(review.reviewId);
+  assert.doesNotMatch(JSON.stringify(review), /volume-B/);
+  repositories = f.makeCatalog(f.config).repositories;
+  assert.equal((await service.previewReplacement('F')).disposition,'recover');
+  volumeUniqueId = 'volume-A';
+  const returning = await service.previewReplacement('G');
+  assert.equal(returning.disposition,'known');
+  assert.equal(returning.knownId,beta.id);
+  repositories = [];
+  volumeUniqueId = 'volume-B';
+  freeBytes = 5e9;
+  assert.equal((await service.previewReplacement('G')).disposition,'blocked');
+  freeBytes = 8e9;
+  lastKnown = true;
+  assert.equal((await service.previewReplacement('G')).reviewId,null);
+  lastKnown = false;
+  volumeUniqueId = 'volume-A';
+  f.config.knownDestinations.push({...beta,id:'33333333-3333-4333-8333-333333333333'});
+  assert.equal((await service.previewReplacement('G')).disposition,'blocked');
+  volumeUniqueId = ' ';
+  assert.equal((await service.previewReplacement('G')).reviewId,null);
+  f.ports.inspectReplacement=async()=>{throw new Error('Unsupported drive');};
+  assert.equal((await service.previewReplacement('G')).disposition,'blocked');
+  f.config.jobs[0].includePublicDesktop = true;
+  await assert.rejects(service.previewReplacement('G'),/Public/);
+  assert.equal(writes.length,0);
+});
+
+test('replacement authority expires, is single-use and rechecks source, config, catalog and same-letter swaps', async () => {
+  const f = fixture(true), service = f.service();
+  let volumeUniqueId='new', sourceDigest='b'.repeat(64), computer='pc', time=Date.parse(timestamp), fileSystem='NTFS';
+  f.ports.now=()=>new Date(time);
+  f.ports.inspectReplacement=async c=>({label:'USB',segment:'PC',volumeUniqueId,sourceDigest,fileSystem,
+    capacityBytes:1e10,freeBytes:8e9,requiredBytes:6e9,
+    catalog:{...f.makeCatalog(c),checkedAtUtc:new Date(time).toISOString(),currentComputerId:computer,state:'empty',repositories:[]}});
+  const preview=async()=> (await service.previewReplacement('Z')).reviewId;
+  const consume=id=>service.withReplacementReview(id,async ({destination})=>destination.volumeUniqueId);
+  let id=await preview();
+  assert.equal(await consume(id),'new');
+  await assert.rejects(consume(id));
+  for (const change of [()=>volumeUniqueId='swapped',()=>sourceDigest='c'.repeat(64),()=>computer='other',
+    ()=>fileSystem='EXFAT',()=>f.config.schedule.time='19:30',()=>time+=600000]) {
+    id=await preview();
+    assert.ok(id);
+    change();
+    await assert.rejects(consume(id));
+  }
+  id=await preview();
+  await assert.rejects(service.withReplacementReview(id,async ({revalidate})=>{
+    volumeUniqueId='late swap';
+    await revalidate();
+  }));
+});
+
 function timedFixture() {
   const f = fixture(true), worker = f.ports.runWorker;
   let time = Date.parse(timestamp), sequence = 0;

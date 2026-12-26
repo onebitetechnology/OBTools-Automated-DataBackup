@@ -341,6 +341,81 @@ function createBackupService(ports) {
     byId.set(config.destination.id, clone(config.destination));
     return byId;
   }
+  let replacementReview = null;
+  async function inspectReplacement(config, driveLetter, id) {
+    const selectedPath = driveLetter + ':\\';
+    const candidate = { id, mode:'driveLetter', driveLetter, selectedPath, baseFolder:'DataSafe Backups', backupFormatVersion:1 };
+    const sources = config.jobs.filter(j => j.enabled).map(j => j.name || j.id);
+    const blocked = { reviewId:null, drive:driveLetter + ':', folder:null, capacityBytes:null, freeBytes:null,
+      requiredBytes:null, sources, disposition:'blocked', knownId:null };
+    const start = ports.now().getTime();
+    let result;
+    try { result = await ports.inspectReplacement({ ...clone(config), destination:candidate }); }
+    catch { return { view:blocked }; }
+    const { volumeUniqueId, label, segment, capacityBytes, freeBytes, requiredBytes, sourceDigest, fileSystem, catalog:c } = result || {};
+    if (!connected(c) || c.lastKnown !== false || c.destinationId !== id || c.schema !== 'datasafe.app-catalog' ||
+        c.formatVersion !== 1 || !Array.isArray(c.repositories) || !Array.isArray(c.warnings) || c.warnings.length ||
+        !(Date.parse(c.checkedAtUtc) >= start && Date.parse(c.checkedAtUtc) <= ports.now().getTime()) ||
+        typeof volumeUniqueId !== 'string' || !volumeUniqueId.trim() || typeof label !== 'string' ||
+        typeof segment !== 'string' || !segment || /[\\/:*?"<>|\x00-\x1f]|[. ]$/.test(segment) ||
+        !['NTFS','EXFAT','FAT32'].includes(fileSystem) || !/^[a-f0-9]{64}$/.test(sourceDigest) ||
+        ![capacityBytes, freeBytes, requiredBytes].every(count) ||
+        !capacityBytes || !requiredBytes || freeBytes > capacityBytes || !same(config, await ports.readConfig())) return { view:blocked };
+
+    const known = [...knownRecords(config).values()].filter(d =>
+      d.backupFormatVersion === 2 && sameVolume(d.volumeUniqueId, volumeUniqueId));
+    const view = { ...blocked, capacityBytes, freeBytes, requiredBytes,
+      drive:(driveLetter + ': ' + label).trim(), folder:winPath.join(selectedPath, candidate.baseFolder, segment, 'Latest Backup') };
+    if (known.length > 1) return { view };
+    if (c.repositories.length) {
+      if (known.length && ownedRepository(c) && canRun(c)) {
+        view.disposition = 'known';
+        view.knownId = known[0].id;
+      } else view.disposition = 'recover';
+    } else if (['empty','identity-missing'].includes(c.state) && freeBytes >= requiredBytes) {
+      view.disposition = known.length ? 'known' : 'new';
+      view.knownId = known[0]?.id || null;
+    }
+    const { checkedAtUtc, ...catalogBinding } = c;
+    const destination = { ...candidate, label, backupFormatVersion:2, volumeUniqueId };
+    return { view, destination, binding:{ destination, catalogBinding, sourceDigest, segment, capacityBytes, requiredBytes, fileSystem } };
+  }
+
+  function previewReplacement(letter) {
+    return serialize(async () => {
+      replacementReview = null;
+      if (typeof letter !== 'string' || !/^[a-z]:?$/i.test(letter)) throw new Error('Choose a drive letter only.');
+      const config = clone(await ports.readConfig());
+      compatibleSources(config);
+      const reviewed = await inspectReplacement(config, letter[0].toUpperCase(), ports.newId());
+      if (reviewed.view.disposition === 'new') {
+        reviewed.view.reviewId = ports.newId();
+        replacementReview = { ...reviewed, config, expires:ports.now().getTime() + 600000 };
+      }
+      return clone(reviewed.view);
+    });
+  }
+
+  // Host only. The callback runs inside this service's serialization boundary.
+  // Revalidate again after pausing tasks, before committing any selection.
+  function withReplacementReview(reviewId, action) {
+    return serialize(async () => {
+      const review = replacementReview;
+      replacementReview = null;
+      if (!review || review.view.reviewId !== reviewId) throw new Error('Review the replacement drive again.');
+      const { config, destination, binding, expires } = review;
+      async function revalidate() {
+        if (ports.now().getTime() >= expires || !same(config, await ports.readConfig())) throw new Error('Review expired or settings changed.');
+        const fresh = await inspectReplacement(config, destination.driveLetter, destination.id);
+        if (fresh.view.disposition !== 'new' || !same(binding, fresh.binding) || ports.now().getTime() >= expires) {
+          throw new Error('Replacement changed. Review the drive again.');
+        }
+      }
+      await revalidate();
+      return action({ config:clone(config), destination:clone(destination), revalidate });
+    });
+  }
+
   async function enrollIncrementalTest(request = {}) {
     return serialize(async () => {
       const config = await ports.readConfig();
@@ -607,7 +682,7 @@ function createBackupService(ports) {
       return { opened: !error, message: error ? 'Could not open the validated backup location.' : 'Backup location opened.' };
     } catch (_error) { return { opened: false, message: 'Backup location could not be validated. Refresh the selected destination and try again.' }; }
   }
-  return { getState, enrollIncrementalTest, runBackup, runScheduled, openLocation, saveConfig };
+  return { getState, previewReplacement, withReplacementReview, enrollIncrementalTest, runBackup, runScheduled, openLocation, saveConfig };
 }
 
 module.exports = { createBackupService, sourceFingerprint, matchesVerification };

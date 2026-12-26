@@ -70,6 +70,10 @@ function harness(t, v2 = true) {
       if (held?.script === script) { held.started(); await held.gate; }
       let data, code = 0;
       if (script === 'manage-beta-test-tasks.ps1') data = { confirmedPaused: action === 'Pause', tasks: [], warnings: [] };
+      else if (action === 'InspectReplacement') data = { label:'USB', segment:'Catalog PC', fileSystem:'NTFS',
+        capacityBytes:1e10, freeBytes:8e9, requiredBytes:6e9, sourceDigest:'d'.repeat(64), volumeUniqueId:'volume-B',
+        catalog:{schema:'datasafe.app-catalog', formatVersion:1, destinationId:c.destination.id, connection:'connected',
+          volumeMatch:true, lastKnown:false, state:'empty', checkedAtUtc:new Date().toISOString(), repositories:[], warnings:[]} };
       else if (action === 'InspectVolume') data = { connected: true, volumeUniqueId: 'volume-A' };
       else if (action === 'ResolveLocation') { data = resolveError ? { error: resolveError } : { destinationId: c.destination.id, computerId: 'pc', locationId: 'latest', path: path.join(root, 'resolved-private') }; code = resolveError ? 1 : 0; }
       else if (script === 'inspect-backup-catalog.ps1') data = { schema: 'datasafe.app-catalog', formatVersion: 1, destinationId: c.destination.id, backupFormatVersion: 2, connection: 'connected', volumeMatch: true, state: 'committed', currentComputerId: 'pc', lastKnown: false, checkedAtUtc: '2026-10-19T00:00:00Z', repositories: [{ computerId: 'pc', ownedByCurrentComputer: true, state: 'committed', currentManifestId: 'sha256:old', currentTransactionId: 'old', committedAt: null, backupCreatedAt: '2026-10-18T00:00:00Z', locations: [{ locationId: 'latest', kind: 'latest', partial: false }], capabilities: { browse: true, manualBackup: true, legacyRestore: false, manualVerify: false, automaticRetention: false } }], legacySnapshots: [], warnings: [], latestCommittedAt: null };
@@ -118,6 +122,22 @@ function harness(t, v2 = true) {
     hold(script) { let started, release; const start = new Promise(r => { started = r; }); held = { script, started, gate: new Promise(r => { release = r; }) }; return { started: start, release }; },
     set resolveError(v) { resolveError = v; }, invoke: (name, payload) => { assert.ok(handlers.has(name), `Missing ${name}`); context.ipcPayload = payload; const localPayload = payload === undefined ? undefined : vm.runInContext('JSON.parse(JSON.stringify(ipcPayload))', context); return handlers.get(name)({}, localPayload); }, readConfig: () => JSON.parse(fs.readFileSync(configPath, 'utf8')) };
 }
+test('replacement host snapshots only the chosen drive root, never a legacy subfolder',async t=>{
+  const h = harness(t);
+  await assert.rejects(vm.runInContext("backupService.previewReplacement('Y:/other')", h.context));
+  assert.equal(h.calls.length,0);
+  const review=await vm.runInContext("backupService.previewReplacement('y')",h.context);
+  assert.equal(review.folder,'Y:\\DataSafe Backups\\Catalog PC\\Latest Backup');
+  assert.ok(review.reviewId);
+  assert.equal(h.calls.length,1);
+  const [call]=h.calls;
+  assert.ok(call.args.includes('InspectReplacement'));
+  assert.equal(call.config.destination.selectedPath,'Y:\\');
+  assert.equal(call.config.destination.driveLetter,'Y');
+  assert.equal(call.config.destination.mode,'driveLetter');
+  assert.deepEqual(h.readConfig(),h.config);
+});
+
 test('live adapter logs only aggregate timing fields and hides private verification evidence',async t=>{
   const h = harness(t);
   const projected = vm.runInContext(`publicProjection({lastAttempt:{outcome:'verified-unchanged',scheduledBinding:'SECRET',
