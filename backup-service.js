@@ -422,10 +422,12 @@ function createBackupService(ports) {
       replacementReview = null;
       if (!review || review.view.reviewId !== reviewId) throw new Error('Review the replacement drive again.');
       const { config, destination, binding, expires } = review;
+      // The deadline limits submission, not the duration of serialized source scans.
+      if (ports.now().getTime() >= expires) throw new Error('Review expired. Review the drive again.');
       async function revalidate() {
-        if (ports.now().getTime() >= expires || !same(config, await ports.readConfig())) throw new Error('Review expired or settings changed.');
+        if (!same(config, await ports.readConfig())) throw new Error('Settings changed. Review the drive again.');
         const fresh = await inspectReplacement(config, destination.driveLetter, destination.id);
-        if (fresh.view.disposition !== 'new' || !same(binding, fresh.binding) || ports.now().getTime() >= expires) {
+        if (fresh.view.disposition !== 'new' || !same(binding, fresh.binding) || !same(config, await ports.readConfig())) {
           throw new Error('Replacement changed. Review the drive again.');
         }
       }

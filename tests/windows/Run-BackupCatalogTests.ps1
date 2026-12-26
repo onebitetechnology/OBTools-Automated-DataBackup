@@ -76,6 +76,20 @@ function Get-DataSafeAppVolumeUniqueId($ResolvedPath) { if ($ResolvedPath.EndsWi
     return $f
 }
 try {
+  Test-Case 'replacement media accepts a single external USB Fixed disk only' {
+    $usb=[PSCustomObject]@{BusType='USB';IsSystem=$false;IsBoot=$false}
+    Assert-True (Test-DataSafeReplacementMedia Fixed @($usb)) 'External USB Fixed was rejected'
+    Assert-True (Test-DataSafeReplacementMedia Removable @()) 'Removable was rejected'
+    Assert-True (!(Test-DataSafeReplacementMedia Fixed @())) 'Missing disk was accepted'
+    Assert-True (!(Test-DataSafeReplacementMedia Fixed @($usb,$usb))) 'Ambiguous disk was accepted'
+    foreach ($bad in @(
+      [PSCustomObject]@{BusType='NVMe';IsSystem=$false;IsBoot=$false}
+      [PSCustomObject]@{BusType='USB';IsSystem=$true;IsBoot=$false}
+      [PSCustomObject]@{BusType='USB';IsSystem=$false;IsBoot=$true}
+    )) {
+      Assert-True (!(Test-DataSafeReplacementMedia Fixed @($bad))) "Unsafe disk was accepted: $bad"
+    }
+  }
   Test-Case 'replacement preview rejects a repository added during planning' {
     $f=New-ReplacementFixture
     [IO.File]::AppendAllText((Join-Path $f.Bin DataSafe.AppIntegration.ps1), @'

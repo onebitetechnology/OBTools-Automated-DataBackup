@@ -2025,6 +2025,9 @@ function renderReplacement(view, busy) {
     : step === "manual" ? "Automatic backups are blocked. Complete a verified manual backup before setting a schedule."
     : "Automatic backups are blocked until you choose a schedule. You can still back up manually.";
   replacement("reconnect").hidden = !reconnect;
+  if (pending?.pending && !pending.canReuse) {
+    replacement("message").textContent += " To discard the previous setup, choose Turn off automatic backups in Settings.";
+  }
   replacement("reconnect").textContent = pending ? "Check selected drive again" : "Reconnect original drive";
   replacement("setup").hidden = !reconnect && !returning;
   replacement("manual").hidden = step !== "manual";
@@ -2257,13 +2260,15 @@ function renderAutomaticControls(v2, busy) {
     automatic("reminders").checked = enabled ? health.reminders : true;
   }
   automatic("day").disabled = automatic("frequency").value !== "weekly";
-  automatic("off").hidden = !enabled && !repair && !health?.cleanupNeeded;
+  const pending = health?.replacement?.pending && !enabled;
+  automatic("off").hidden = !enabled && !repair && !health?.cleanupNeeded && !pending;
   automatic("off").textContent = health?.cleanupNeeded ? "Retry checker removal" : "Turn off automatic backups";
   automatic("off").disabled = busy || !window.onebiteDesktop?.disableAutomatic;
   automatic("review").disabled = busy || !window.onebiteDesktop?.reviewAutomatic || !health;
   automatic("review").textContent = repair ? "Review and repair setup" : "Review automatic backups";
   const timing = schedule?.frequency === "weekly" ? "Weekly on " + schedule.dayOfWeek : "Daily";
   const status = repair ? "Repair needed. Check your drive and saved sources. Review setup to restore a missing checker. If Windows disabled or changed it, get help."
+    : pending ? "Automatic backups are paused. Choose Turn off automatic backups to discard the previous schedule setup and remove the Windows checker. Your backups stay on their drives."
     : enabled ? `${timing} at ${schedule.time} local time. Reminders ${health.reminders ? "on" : "off"}.`
     : health ? "Manual backups only." : "Automatic status unavailable. Check again in the installed Windows app.";
   automatic("status").textContent = health?.cleanupNeeded ? "Automatic backups are off. " + health.action : status;

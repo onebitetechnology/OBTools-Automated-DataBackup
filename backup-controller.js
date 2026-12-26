@@ -143,8 +143,11 @@ function createBackupController(ports) {
     const durable=input.status?.appBackups?.[d.id];
     const selected=!r || (d.id===r.destinationId && d.volumeUniqueId===r.volumeUniqueId) ||
       (d.id===r.previousId && d.volumeUniqueId===r.previousVolumeUniqueId && c?.operationId!==r.previousOperationId);
+    // Another remembered set may start a new schedule, never inherit the proposal.
+    const otherKnown=r && d.id!==r.destinationId && d.id!==r.previousId &&
+      config.knownDestinations?.some(k=>k.id===d.id && k.backupFormatVersion===2 && k.volumeUniqueId===d.volumeUniqueId);
     const checked=Date.parse(input.catalog?.checkedAtUtc);
-    const verified=Boolean(selected && !input.activeOperation && !input.journal.pending && ready(input) &&
+    const verified=Boolean((selected || otherKnown) && !input.activeOperation && !input.journal.pending && ready(input) &&
       input.catalog.backupFormatVersion===2 && input.catalog.lastKnown===false &&
       checked>=Date.parse(c.verifiedAt) && checked<=input.now &&
       a?.freshScan===true && !Object.hasOwn(a,'scheduledBinding') && a.operationId===c.operationId &&
@@ -153,7 +156,7 @@ function createBackupController(ports) {
       a.destinationId===d.id && a.transactionId===c.transactionId && v?.transactionId===c.transactionId &&
       v.destinationId===d.id && v.committedAt===c.committedAt && same(durable?.lastAttempt,a) &&
       same(durable?.lastClean,c) && same(durable?.lastCommitted,v));
-    const canReuse=verified && typeof proposal?.reminders==='boolean' &&
+    const canReuse=verified && selected && typeof proposal?.reminders==='boolean' &&
       proposal.computerId===c.computerId && proposal.sourceFingerprint===c.sourceFingerprint;
     if (!r && !canReuse) return null;
     return {pending:true,previousId:r?.previousId ?? enrollment?.destinationId,

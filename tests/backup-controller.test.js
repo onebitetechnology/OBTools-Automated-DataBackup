@@ -98,6 +98,18 @@ for(const issue of ['swap','pause','task recreated','pending','stale','lost stor
   });
 }
 
+test('a timely single-use confirmation can finish two slow scans after expiry',async()=>{
+  const f=await replacing();
+  const id=await f.preview();
+  const inspect=f.ports.inspectReplacement;
+  let scans=0;
+  f.ports.inspectReplacement=c=>{ scans++; f.now+=601000; return inspect(c); };
+  await f.c.confirmReplacement(id);
+  assert.equal(scans,2);
+  assert.equal(f.config.destination.volumeUniqueId,'new');
+  await assert.rejects(f.c.confirmReplacement(id));
+});
+
 test('replacementCutoff survives a crash between stores and explicit retry',async()=>{
   const f=await replacing();
   const write=f.ports.writeConfig;
@@ -153,6 +165,35 @@ test('replacement with no proposal allows normal setup only after a fresh manual
   await f.c.enable((await f.c.review()).reviewId,schedule);
   assert.equal((await f.c.tick()).enabled,true);
 });
+
+for (const reason of ['no proposal','changed sources','third drive']) {
+  test('pending setup allows explicit Off without reuse: '+reason,async()=>{
+    const f=await replacing();
+    const third={...f.original,id:randomUUID(),volumeUniqueId:'third'};
+    f.config.knownDestinations=[f.original,third];
+    if(reason==='no proposal') f.state=null;
+    await f.confirm();
+    if(reason==='changed sources') f.config.jobs[0].path='other';
+    if(reason==='third drive') {
+      f.volume='third';
+      await f.ports.service.saveConfig({...f.config,destination:third});
+    }
+    await assert.rejects(f.c.review());
+    await f.manual();
+    f.restart();
+    const health=await f.c.tick();
+    assert.equal(health.enabled,false);
+    assert.equal(health.replacement.canReuse,false);
+    await assert.rejects(f.c.reviewReplacementSchedule());
+    await f.c.review();
+    assert.equal(f.state.version,2);
+    const off=await f.c.disable();
+    assert.equal(off.replacement,undefined);
+    assert.equal(off.enabled,false);
+    assert.equal(f.calls.length,1);
+    await f.c.review();
+  });
+}
 
 test('replacement rejects stale committed catalog and preserves weekly reminders until explicit Off',async()=>{
   const f=await replacing();
@@ -288,6 +329,28 @@ test('pilot offers previous schedule after a changed-file manual commit',async()
   assert.equal(f.status.appBackups[f.original.id].lastAttempt.outcome,'committed');
   assert.equal((await f.c.getHealth()).replacement?.canReuse,true);
   assert.deepEqual((await f.c.reviewReplacementSchedule()).schedule,{...schedule,reminders:true});
+});
+
+test('pending switch-back with a verified no-change scan projects a confirmed check',async()=>{
+  const f=await unchanged();
+  Object.assign(f.catalog,{schema:'datasafe.app-catalog',formatVersion:1});
+  f.ports.catalogReader.peek=f.ports.catalogReader.refresh;
+  const replacement={previousId:f.config.destination.id,previousVolumeUniqueId:'volume',
+    previousOperationId:f.status.appBackups[f.config.destination.id].lastClean.operationId,
+    destinationId:randomUUID(),volumeUniqueId:'new',proposal:null,startedAt:new Date(f.now).toISOString()};
+  f.state={version:2,replacement,checksum:createHash('sha256').update(JSON.stringify(replacement)).digest('hex')};
+  f.now+=1000;
+  const result=await f.ports.service.runBackup();
+  const health=await f.c.getHealth();
+  assert.equal(health.replacement.ready,true);
+  const project=require('../backup-view').projectBackupView;
+  // Public attempt fields exposed by the host instead of the private baseline.
+  const {baseline,...attempt}=result.lastAttempt;
+  const lastAttempt={...attempt,currentManifestId:baseline.currentManifestId,computerId:baseline.computerId};
+  const payload={...result,lastAttempt,config:f.config,health,now:f.now};
+  assert.equal(project(payload).unchanged,true);
+  health.issues.push('partial');
+  assert.equal(project(payload).unchanged,false);
 });
 
 test('pilot dismissal and subsequent overdue slot do not hide reuse',async()=>{

@@ -149,10 +149,12 @@
     const checked = Date.parse(current?.checkedAtUtc);
     const scheduleWarning = health?.scheduleMismatchOnly === true && health.level === "warning" &&
       health.issues.length === 1 && health.issues[0] === "setup";
+    const pendingReady = health?.level === "warning" && health.enabled === false &&
+      health.replacement?.pending === true && health.replacement.ready === true;
     const unchanged = attempt?.outcome === "verified-unchanged" && confirmed && !operation &&
       own.currentManifestId === attempt.currentManifestId && own.computerId === attempt.computerId &&
       current.lastKnown === false && verified <= checked && checked <= now &&
-      (scheduleWarning || (health?.level === "info" && health.issues.every(issue => issue === "manual"))) &&
+      (scheduleWarning || ((health?.level === "info" || pendingReady) && health.issues.every(issue => issue === "manual"))) &&
       Date.parse(health.lastSuccessAt) === verified;
     const justNowUntil = unchanged && now < verified + 60000 ? verified + 60000 : null;
     const checkedLabel = unchanged

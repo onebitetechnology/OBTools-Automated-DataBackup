@@ -395,6 +395,19 @@ test('skippedExitZero and invalid OneDrive responses never record success or exp
   assert.equal((await h.invoke('cloud:check')).status.cloud.previous,null);
 });
 
+test('legacy weekly schedule and retention survive a failed OneDrive check and retry',async t=>{
+  const h=harness(t,false);
+  const schedule={enabled:true,frequency:'weekly',dayOfWeek:'Saturday',time:'05:47'};
+  const retention={days:9,months:4,years:2};
+  fs.writeFileSync(h.configPath,JSON.stringify({...h.config,schedule,retention}));
+  for(const outcome of ['failed','checked']){
+    h.context.cloudReply=id=>({stdout:outcome==='checked'?cloudMarker(id):''});
+    assert.equal((await h.invoke('cloud:check')).status.cloud.outcome,outcome);
+    assert.deepEqual(h.readConfig().schedule,schedule);
+    assert.deepEqual(h.readConfig().retention,retention);
+  }
+});
+
 test('OneDrive check merges only cloud into latest status and retains prior evidence on failure', async t => {
   const h = harness(t);
   const file = path.join(h.root,'status.json');

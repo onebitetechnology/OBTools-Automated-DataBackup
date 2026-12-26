@@ -136,16 +136,21 @@ function Resolve-DataSafeIncrementalJobs($Config) {
   return $resolvedJobs
 }
 
+function Test-DataSafeReplacementMedia([string]$DriveType,[object[]]$Disks) {
+  # External USB disks can report Fixed. Never accept an internal/system disk.
+  return $DriveType -eq 'Removable' -or ($DriveType -eq 'Fixed' -and $Disks.Count -eq 1 -and
+    $Disks[0].BusType -eq 'USB' -and $Disks[0].IsSystem -eq $false -and $Disks[0].IsBoot -eq $false)
+}
+
 function Get-DataSafeReplacementMedia([string]$Root) {
   if ($Root -cnotmatch '\A[A-Z]:\\\z') { throw 'Choose a drive root.' }
   $drive=[IO.DriveInfo]::new($Root)
   if (!$drive.IsReady) { throw 'Drive is disconnected.' }
-  if ($drive.DriveType -ne 'Removable') {
-    # External USB disks can report Fixed. Never accept an internal/system disk.
+  $disks=@()
+  if ($drive.DriveType -eq 'Fixed') {
     $disks=@(Get-Partition -DriveLetter $Root[0] -ErrorAction Stop | Get-Disk -ErrorAction Stop)
-    if ($drive.DriveType -ne 'Fixed' -or $disks.Count -ne 1 -or $disks[0].BusType -ne 'USB' -or
-        $disks[0].IsSystem -or $disks[0].IsBoot) { throw 'Choose a removable backup drive.' }
   }
+  if (!(Test-DataSafeReplacementMedia $drive.DriveType $disks)) { throw 'Choose a removable backup drive.' }
   [PSCustomObject]@{Label=$drive.VolumeLabel;VolumeUniqueId=(Get-DataSafeAppVolumeUniqueId $Root)}
 }
 

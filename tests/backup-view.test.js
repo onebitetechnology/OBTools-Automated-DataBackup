@@ -44,6 +44,32 @@ test('cloudSetupPresentation renders only verified local observations and action
   assert.match(failed.message,/earlier|previous/i);
 });
 
+test('legacy weekly settings are never saved by OneDrive check or Retry',async()=>{
+  const f=fixture();
+  delete f.config.destination.backupFormatVersion;
+  f.catalog=null;
+  f.config.schedule={enabled:true,frequency:'weekly',dayOfWeek:'Saturday',time:'05:47'};
+  f.config.retention={days:9,months:4,years:2};
+  const h=renderer(f);
+  let saves=0,checks=0;
+  h.api.saveConfig=async()=>{saves++;return f;};
+  h.api.checkCloud=async()=>{
+    if(++checks===1) throw Error('Failed');
+    return {status:{cloud:setup}};
+  };
+  await settle();
+  assert.equal(h.run('isIncremental()'),false);
+  await h.node('run-cloud-check').click();
+  await settle();
+  await h.node('result-modal-secondary').click();
+  await settle();
+  assert.equal(checks,2);
+  assert.equal(saves,0);
+  for(const key of ['schedule','retention']) {
+    assert.deepEqual(JSON.parse(h.run('JSON.stringify(state.config.'+key+')')),f.config[key]);
+  }
+});
+
 test('cloudSetupPresentation check, explicit open, failure, retry and help share a safe result',async()=>{
   const h=renderer();
   await settle();
@@ -107,6 +133,24 @@ test('verified check distinguishes the original version and requires current hea
     assert.notEqual(invalid.tone, 'good');
     assert.doesNotMatch(invalid.message,/no changes found/i);
   }
+});
+
+test('pending-ready warning shows a verified no-change result in dashboard and dialog',async()=>{
+  const f=fixture(), verifiedAt=new Date(Date.now()-1000).toISOString();
+  f.catalog.checkedAtUtc=verifiedAt;
+  f.lastAttempt={outcome:'verified-unchanged',destinationId,backupFormatVersion:2,verifiedAt,
+    transactionId:'tx-A',currentManifestId:'manifest-A',computerId:'pc'};
+  f.health={enabled:false,level:'warning',issues:['manual'],lastSuccessAt:verifiedAt,
+    replacement:{pending:true,ready:true,canReuse:true},title:'Automatic backups are paused',action:'Review schedule.'};
+  const h=renderer(f);
+  await settle();
+  await h.run("invokeAction('/api/run-backup', { skipSave: true })");
+  for(const id of ['protection-message','latest-attempt','result-modal-message']) {
+    assert.match(h.node(id).textContent,/no changes found/i);
+  }
+  assert.equal(h.node('backup-status-card').dataset.level,'warning');
+  f.health.replacement.ready=false;
+  assert.equal(view.projectBackupView(f).unchanged,false);
 });
 
 test('schedule-only warning keeps Settings guidance in the dashboard and manual result',async()=>{
@@ -628,6 +672,23 @@ test('replacementJourney: known drive return, recovery and blocked previews cann
   assert.deepEqual(calls,[['known','Y',destinationId]]);
   assert.doesNotMatch(r('details').textContent,/PRIVATE/);
 });
+test('replacementJourney: returning to a known drive focuses the status card when guidance closes',async()=>{
+  const {r,api,payload,node}=replacementJourney();
+  await settle();
+  await r('setup').click();
+  r('letter').value='Y';
+  api.previewReplacement=async()=>({drive:'Y: Sample USB',folder:'Y:/Latest Backup',sources:['Docs'],disposition:'known',knownId:destinationId});
+  await r('preview').click();
+  api.selectKnownReplacement=async()=>{
+    payload.catalog.volumeMatch=true;
+    payload.config.destination.driveLetter='Y';
+    return payload;
+  };
+  await r('known').click();
+  assert.equal(r('guide').hidden,true);
+  assert.equal(node('backup-status-card').focused,true);
+});
+
 test('replacementJourney: confirmed drive waits for first manual run; failure offers retry and switch back',async()=>{
   const {r,calls,payload}=replacementJourney(); await settle();
   assert.equal(r('setup')?.hidden,false);
@@ -642,6 +703,21 @@ test('replacementJourney: confirmed drive waits for first manual run; failure of
   assert.match(r('manual').textContent,/retry/i);
   assert.equal(r('switch').hidden,false);
 });
+test('pending without reuse can be abandoned explicitly from Settings',async()=>{
+  const f=fixture();
+  f.health={enabled:false,level:'warning',issues:['manual'],replacement:{pending:true,ready:false,canReuse:false}};
+  const h=renderer(f);
+  let removals=0;
+  h.api.disableAutomatic=async()=>{removals++;return {enabled:false,level:'info',issues:['manual']};};
+  await settle();
+  assert.equal(h.node('automatic-off').hidden,false);
+  assert.match(h.node('automatic-status').textContent,/discard|abandon/i);
+  assert.equal(removals,0);
+  await h.node('automatic-off').click();
+  assert.equal(removals,1);
+  assert.equal(h.node('automatic-off').hidden,true);
+});
+
 test('replacementJourney: switch back accepts only the previous remembered set',async()=>{
   const {payload,r,run}=replacementJourney();
   payload.catalog.volumeMatch=true;

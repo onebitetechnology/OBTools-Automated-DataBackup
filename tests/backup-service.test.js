@@ -425,6 +425,17 @@ test('shortTransfer learns only stable copying over eight seconds, not the 36-se
   await run.finish('committed', 36);
 });
 
+test('four uneven advances without stalls do not earn a short copy estimate', async () => {
+  const run=await timedFixture().start();
+  await run.send(0,'scanning');
+  for(const done of [0,1000000,12000000,13000000,25000000]) {
+    const sample=await run.send(2,'copying',done,50000000);
+    assert.equal(sample.bytesDone,done);
+    assert.equal(sample.etaSeconds,null);
+  }
+  await run.finish('failed');
+});
+
 test('whole-run estimate includes learned verification even when more is checked than copied', async () => {
   const f = timedFixture(), seed = await f.start();
   await seed.send(0, 'scanning');
