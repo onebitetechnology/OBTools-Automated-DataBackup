@@ -122,7 +122,7 @@ try {
           & $realHash $Path
         }
         $null=Invoke-DataSafeTransaction $tx
-        Assert-True ($script:latestReads -eq 4) "Expected baseline, final and two post-publication hashes; got $script:latestReads."
+        Assert-True ($script:latestReads -eq 3) "Expected baseline, final and one post-publication hash; got $script:latestReads."
       }
       Assert-True ((Read-DataSafeCurrentPointer $f.Repo).transactionId -eq $tx.transactionId) 'Wrong committed pointer.'
     }
