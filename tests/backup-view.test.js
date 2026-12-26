@@ -123,7 +123,7 @@ test('expired save estimates do not suggest confirmation', () => {
   const operation = { operationId: 'op', destinationId, backupFormatVersion: 2, startedAt: sampledAt,
     phase: 'applying', timing: { activity: 'applying', etaScope: 'total', etaSeconds: 120, sampledAt } };
   const project = age => view.projectBackupProgress({ operation, now: Date.parse(sampledAt) + age * 1000 });
-  assert.equal(project(0).etaText, 'About 2 minutes remaining');
+  assert.equal(project(0).etaText, 'About 2 minutes remaining. Keep your drive connected.');
   assert.equal(project(30).etaText, 'Keep your drive connected.');
   operation.timing.etaSeconds = 5;
   assert.equal(project(5).etaText, 'Keep your drive connected.');
@@ -703,11 +703,11 @@ test('shortTransfer shows measured bytes then one saving message per surface', a
   const surfaces = () => [h.node('protection-message').textContent,
     ['result-modal-message','result-progress-detail','result-progress-eta'].map(id => h.node(id).textContent).join(' ')];
   for (const message of surfaces()) assert.match(message, /20 MB of 50 MB copied/);
-  h.subscriptions.progress({...op, phase:'applying', timing:{activity:'applying', sampledAt}});
+  h.subscriptions.progress({...op, phase:'applying', timing:{activity:'applying', sampledAt, etaScope:'total', etaSeconds:120}});
   await settle();
   for (const message of surfaces()) {
     assert.equal(message.match(/Saving changes/g)?.length, 1);
-    assert.match(message, /Keep your drive connected\./);
+    assert.match(message, /About 2 minutes remaining\. Keep your drive connected\./);
     assert.doesNotMatch(message, /copied|finishing/i);
   }
 });

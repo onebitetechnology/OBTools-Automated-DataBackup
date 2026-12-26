@@ -48,8 +48,9 @@
     const sampled = Date.parse(timing?.sampledAt);
     const age = (current - sampled) / 1000;
     let etaSeconds = null;
+    const saveReminder = "Keep your drive connected.";
     let etaText = phase === "complete" ? "Finishing up…" :
-      phase === "applying" ? "Keep your drive connected." :
+      phase === "applying" ? saveReminder :
       phase === "finished-with-issue" ? "Check the backup result." : "Calculating backup time…";
     const copyOnly = timing?.etaScope === "copy";
     const fresh = measured && sampled >= started && age >= 0 && age < 30;
@@ -64,6 +65,7 @@
       const duration = etaSeconds < 60 ? "Less than a minute" :
         `About ${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
       etaText = copyOnly ? `${duration} of copying left. Saving and checking come next.` : `${duration} remaining`;
+      if (phase === "applying") etaText += ". " + saveReminder;
     }
     return { label, elapsedSeconds, indeterminate: true, percent: null, etaSeconds, etaText };
   }
