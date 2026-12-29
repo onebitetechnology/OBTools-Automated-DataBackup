@@ -55,7 +55,8 @@
       label += ` ${checked.toLocaleString()} ${checked === 1 ? "file" : "files"} ${phase === "checking" ? "scanned" : "checked"}`;
     }
     const sampled = Date.parse(timing?.sampledAt);
-    const age = (current - sampled) / 1000;
+    const etaSampled = checking && timing.etaSampledAt !== undefined ? Date.parse(timing.etaSampledAt) : sampled;
+    const age = (current - etaSampled) / 1000;
     let etaSeconds = null;
     const saveReminder = "Keep your drive connected.";
     let etaText = phase === "complete" ? "Finishing up…" :
@@ -63,7 +64,7 @@
       phase === "applying" ? "Still saving your changes. " + saveReminder :
       phase === "finished-with-issue" ? "Check the backup result." : "Calculating backup time…";
     const copyOnly = timing?.etaScope === "copy";
-    const fresh = measured && sampled >= started && age >= 0 && age < 30;
+    const fresh = measured && etaSampled >= started && etaSampled <= sampled && sampled <= current && age < 30;
     if (fresh && activity === "copying" && !timing.noFilesToCopy && timing.bytesTotal > 0 && timing.bytesDone <= timing.bytesTotal) {
       const done = formatBackupBytes(timing.bytesDone), total = formatBackupBytes(timing.bytesTotal);
       if (done && total) etaText = `${done} of ${total} copied`;

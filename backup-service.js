@@ -77,23 +77,29 @@ function measureChecking(key, history) {
       interrupted = Boolean(verifiedBytes || verifiedFiles);
     }
     if (now < last) { interrupted = true; return; }
-    const stalled = now - last >= 30000;
+    // File counts can advance for empty files while unread bytes remain.
+    // Keep event ordering separate from the last advance in the rate's unit.
+    const total = bytes || files, done = bytes ? verifiedBytes : verifiedFiles;
+    const advance = samples.at(-1);
+    const stalled = advance && now - advance.now >= 30000;
     if (stalled) interrupted = true;
-    if (stalled || now === last) samples.length = 0;
+    if (advance?.done !== done) {
+      if (stalled || now === advance?.now) samples.length = 0;
+      samples.push({now, done});
+      while (samples.length > 5 && now - samples[1].now >= 8000) samples.shift();
+    }
     last = now;
     previous = work;
-    const total = bytes || files, done = bytes ? verifiedBytes : verifiedFiles;
-    if (samples.at(-1)?.done !== done) samples.push({now, done});
-    while (samples.length > 5 && now - samples[1].now >= 8000) samples.shift();
     const comparable = history.filter(h => h.key === key &&
       h.files >= files / 2 && h.files <= files * 2 && h.bytes >= bytes / 2 && h.bytes <= bytes * 2);
     const learned = interrupted ? 0 : median(comparable.map(h => (h.bytes || h.files) / h.ms));
-    const speed = consistentSpeed(samples) || learned;
+    const speed = stalled ? 0 : consistentSpeed(samples) || learned;
     const remaining = speed && (total - done) / speed;
     return { activity, filesChecked, verifiedBytes, verifiedFiles, verificationTotalBytes: bytes,
       verificationTotalFiles: files, sampledAt: new Date(now).toISOString(),
       ...(remaining > 0 && remaining <= maxDuration ?
-        {etaSeconds: Math.ceil(remaining / 1000), etaScope:'checking'} : {etaSeconds:null}) };
+        {etaSeconds: Math.ceil(remaining / 1000), etaScope:'checking',
+          etaSampledAt: new Date(samples.at(-1).now).toISOString()} : {etaSeconds:null}) };
   }
   function finish(now, data) {
     if (!previous || interrupted || now < last || now - last >= 30000) return;

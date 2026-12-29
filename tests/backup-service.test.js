@@ -272,6 +272,26 @@ test('checkingTimeline learns only complete, confirmed checks; current speed ada
   assert.equal(samples[0].etaSeconds,null);
 });
 
+test('checkingTimeline: verifying empty files cannot renew a mixed tree byte estimate', async () => {
+  const run = await timedFixture().start();
+  const mark = (seconds, verifiedBytes, verifiedFiles) => run.send(seconds,'checking',0,0,{work:{
+    activity:'checking',filesChecked:100,bytesScanned:1000,verificationTotalBytes:1000,verificationTotalFiles:100,
+    verifiedBytes,verifiedFiles}});
+  await mark(0,0,0);
+  for (const bytes of [10,20,30]) await mark(2,bytes,0);
+  const steady = await mark(2,40,0);
+  assert.equal(steady.etaSeconds,192);
+  for (const n of [1,2,3]) {
+    const sample = await mark(9,40,n);
+    assert.equal(sample.verifiedFiles,n);
+    assert.equal(sample.etaSampledAt,steady.sampledAt);
+  }
+  assert.equal((await mark(3,40,4)).etaSeconds,null);
+  assert.equal((await mark(5,40,5)).etaSeconds,null);
+  assert.equal((await mark(2,50,5)).etaSeconds,null);
+  await run.finish('failed');
+});
+
 test('checkingTimeline drops malformed, regressing and cross-phase work without refreshing a stall', async () => {
   const f = timedFixture(), run = await f.start();
   const work = {activity:'checking',filesChecked:100,bytesScanned:1000,verifiedBytes:420,

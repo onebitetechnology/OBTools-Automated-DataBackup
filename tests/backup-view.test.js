@@ -330,6 +330,26 @@ test('checkingTimeline shows real bytes and verification-only ETA on both surfac
   }
 });
 
+test('checkingTimeline: both surfaces age a byte estimate even while empty files advance', async () => {
+  const f=fixture(), now=Date.now(), etaSampledAt=new Date(now-31000).toISOString();
+  const op=f.activeOperation={operationId:'run',destinationId,backupFormatVersion:2,phase:'checking',
+    startedAt:new Date(now-39000).toISOString(),timing:{activity:'checking',filesChecked:100,
+      verifiedFiles:0,verificationTotalFiles:100,verifiedBytes:40,verificationTotalBytes:1000,
+      etaScope:'checking',etaSeconds:192,etaSampledAt,sampledAt:etaSampledAt}};
+  const h=renderer(f); await settle();
+  h.run("showResultModal({title:'Backup In Progress', message:'Working'}); refreshBackupProgress()");
+  for (const verifiedFiles of [1,2,3]) {
+    const sampledAt=new Date(now-31000+verifiedFiles*9000).toISOString();
+    h.subscriptions.progress({...op,timing:{...op.timing,verifiedFiles,sampledAt}});
+    await settle();
+  }
+  for (const message of [h.node('protection-message').textContent,
+    h.node('result-progress-detail').textContent+' '+h.node('result-progress-eta').textContent]) {
+    assert.match(message,/3 of 100 files verified/);
+    assert.doesNotMatch(message,/minute|remaining|left/i);
+  }
+});
+
 test('checking a tree has no copying or saving ETA', () => {
   const operation = { operationId:'run', destinationId, backupFormatVersion:2, phase:'checking',
     startedAt:'2026-10-19T00:00:00Z', timing:{ activity:'checking', filesChecked:4,
