@@ -90,4 +90,3 @@ In each task run the listed Node files with node --test and each Windows suite w
 - [ ] Run node --test, git diff --check d42e17c..HEAD, both shells for Run-AppIntegrationTests, Run-IncrementalTransactionTests, Run-IncrementalRecoveryRegressionTests, Run-BetaAutomationTests, Run-FinalSaveMetricsTests, Run-DisplayTimeTests and Run-VerificationReadTests. Record skips, medians and limits.
 - [ ] Independently review the combined diff against the spec. Resolve material findings, review the fix diff and rerun affected suites.
 - [ ] Push the reviewed SHA only to codex/browseable-incremental-core; verify remote SHA. Dispatch build-windows-installer.yml with mode=verify-build only. Check matching run, publish-qualified skipped, both Test-AppPackage.ps1 steps and installer availability. Report run link and actual status. Leave cold USB, notification visibility and real support navigation for hands-on beta acceptance.
-
