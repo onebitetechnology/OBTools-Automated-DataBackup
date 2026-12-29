@@ -339,6 +339,38 @@ function Get-DataSafeAppOpaqueId($Value) {
       Assert-True ($c.state -ceq 'invalid' -and -not $c.repositories[0].capabilities.manualBackup) 'Unknown journal treated as empty.'
     }
   }
+  Test-Case 'clean scan does not authorize damaged older journals or missing and extra history entries' {
+    $f=New-Fixture; $repo=New-Repository $f; $first=Add-Backup $f $repo
+    [IO.File]::WriteAllText((Join-Path $f.Source a.txt),'replacement contents')
+    $second=Add-Backup $f $repo
+    $path=Join-Path $repo.TransactionRoot ($first.transactionId+'.json')
+    $stamp=[IO.File]::GetLastWriteTimeUtc($path)
+    $bytes=[IO.File]::ReadAllBytes($path)
+    $json=[IO.File]::ReadAllText($path)
+    Assert-True ((Read-Unchanged $f).state -ceq 'committed') 'Invalid history fixture.'
+    [IO.File]::WriteAllText($path,($json -replace '^\s*\{','{"state":"committed",'))
+    Assert-True ((Read-Unchanged $f).state -ceq 'invalid') 'Duplicate old journal key accepted.'
+    $damaged=$bytes.Clone()
+    $damaged[[Array]::IndexOf($bytes,[byte]34)+1]=255
+    [IO.File]::WriteAllBytes($path,$damaged)
+    [IO.File]::SetLastWriteTimeUtc($path,$stamp)
+    Assert-True ((Read-Unchanged $f).state -ceq 'invalid') 'Same-size and timestamp invalid UTF-8 accepted.'
+    $journal=ConvertFrom-DataSafeTransactionJson $json
+    $ops=$journal.operations
+    Assert-True ($ops.Count -gt 0) 'Expected a committed operation.'
+    $journal.operations=@()
+    [IO.File]::WriteAllText($path,(ConvertTo-Json $journal -Depth 32))
+    Assert-True ((Read-Unchanged $f).state -ceq 'invalid') 'Missing historical operation accepted.'
+    $journal.operations=$ops+@($ops[0])
+    [IO.File]::WriteAllText($path,(ConvertTo-Json $journal -Depth 32))
+    Assert-True ((Read-Unchanged $f).state -ceq 'invalid') 'Extra historical operation accepted.'
+    [IO.File]::WriteAllBytes($path,$bytes)
+    Assert-True ((Read-Unchanged $f).state -ceq 'committed') 'Restored history still invalid.'
+    $archive=($second.operations | Where-Object relativePath -ceq 'a.txt').historyPath
+    $original=[IO.File]::ReadAllBytes($archive)
+    [IO.File]::WriteAllBytes($archive+'.extra',$original)
+    Assert-True ((Read-Unchanged $f).state -ceq 'invalid') 'Extra archived file accepted.'
+  }
   Test-Case 'unknown repository and history objects require attention' {
     $f=New-Fixture; $repo=New-Repository $f; $null=Add-Backup $f $repo
     [IO.File]::WriteAllText((Join-Path $repo.HistoryRoot surprise.txt),'unknown'); $c=Read-Unchanged $f

@@ -71,6 +71,42 @@ function ConvertTo-DataSafePortableAttributes([long]$Attributes, [bool]$IsDirect
   return [long]$result
 }
 
+# Sources must be the validated, ordinal-ignore-case source mapping.
+function ConvertTo-DataSafeValidatedEntry($Entry, $Sources) {
+  # Read raw property values in this hot loop. Pipeline output would unwrap
+  # singleton arrays; a missing field must not stand in for an explicit null.
+  if ($Entry -isnot [PSCustomObject]) { throw 'DataSafe manifest schema requires an entry object.' }
+  $fields = $Entry.PSObject.Properties
+  foreach ($name in @('sourceId','relativePath','entryType','length','attributes','sha256','modifiedUtc','versionLocation')) {
+    if ($null -eq $fields[$name]) { throw "DataSafe manifest schema requires an object with field: $name" }
+  }
+  $id = $fields['sourceId'].Value
+  if ($id -isnot [string] -or -not $Sources.ContainsKey($id)) { throw 'DataSafe manifest entry has an unknown source identity.' }
+  $relative = ConvertTo-DataSafeManifestRelativePath $fields['relativePath'].Value
+  $type = $fields['entryType'].Value
+  $length = $fields['length'].Value
+  $attributes = $fields['attributes'].Value
+  $hash = $fields['sha256'].Value
+  $modified = $fields['modifiedUtc'].Value
+  Assert-DataSafeManifestUtc $modified
+  if ($type -isnot [string] -or $type -cnotin @('file','directory') -or ($length -isnot [int] -and $length -isnot [long]) -or $length -lt 0 -or
+      ($attributes -isnot [int] -and $attributes -isnot [long]) -or $attributes -lt 0 -or $attributes -gt [int]::MaxValue -or ($attributes -band 1024) -ne 0) {
+    throw 'DataSafe manifest entry type, length, or attributes are invalid.'
+  }
+  if ($type -ceq 'file') {
+    if ($hash -isnot [string] -or $hash -notmatch '^[a-fA-F0-9]{64}$' -or ($attributes -band 16) -ne 0) { throw 'DataSafe manifest file hash or attributes are invalid.' }
+    $hash = $hash.ToUpperInvariant()
+  } elseif ($length -ne 0 -or $null -ne $hash -or ($attributes -band 16) -eq 0) { throw 'DataSafe manifest directory schema is invalid.' }
+  $location = ConvertTo-DataSafeManifestRelativePath $fields['versionLocation'].Value
+  if (-not $location.StartsWith('Latest Backup/', [StringComparison]::Ordinal) -and -not $location.StartsWith('Earlier Versions/', [StringComparison]::Ordinal)) { throw 'DataSafe manifest version location is outside the ordinary-file roots.' }
+  $expectedLatest = 'Latest Backup/' + $Sources[$id].relativeDestination + '/' + $relative
+  if ($location.StartsWith('Latest Backup/', [StringComparison]::Ordinal) -and -not $location.Equals($expectedLatest, [StringComparison]::OrdinalIgnoreCase)) { throw 'DataSafe manifest latest version path does not match its source-relative destination.' }
+  return [PSCustomObject][ordered]@{
+    sourceId = $id; relativePath = $relative; entryType = $type; length = [long]$length
+    modifiedUtc = $modified; attributes = (ConvertTo-DataSafePortableAttributes $attributes ($type -ceq 'directory')); sha256 = $hash; versionLocation = $location
+  }
+}
+
 function ConvertTo-DataSafeValidatedManifest($Manifest) {
   if ($null -eq $Manifest -or $Manifest -isnot [PSCustomObject] -or (Get-DataSafeManifestScalar $Manifest 'schema') -cne 'datasafe.manifest') { throw 'DataSafe manifest schema is invalid.' }
   $version = Get-DataSafeManifestScalar $Manifest 'formatVersion' 'integer'
@@ -113,34 +149,11 @@ function ConvertTo-DataSafeValidatedManifest($Manifest) {
   $entries = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
   $locations = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
   foreach ($entry in $Manifest.entries) {
-    $id = Get-DataSafeManifestScalar $entry 'sourceId'
-    if ($id -isnot [string] -or -not $sources.ContainsKey($id)) { throw 'DataSafe manifest entry has an unknown source identity.' }
-    $relative = ConvertTo-DataSafeManifestRelativePath (Get-DataSafeManifestScalar $entry 'relativePath')
-    $key = $id + [char]0 + $relative
-    if ($entries.ContainsKey($key)) { throw "DataSafe manifest contains a case-insensitive path collision: $relative" }
-    $type = Get-DataSafeManifestScalar $entry 'entryType'
-    $length = Get-DataSafeManifestScalar $entry 'length' 'integer'
-    $attributes = Get-DataSafeManifestScalar $entry 'attributes' 'integer'
-    $hash = Get-DataSafeManifestScalar $entry 'sha256' -AllowNull
-    $modified = Get-DataSafeManifestScalar $entry 'modifiedUtc'
-    Assert-DataSafeManifestUtc $modified
-    if ($type -cnotin @('file','directory') -or ($length -isnot [int] -and $length -isnot [long]) -or $length -lt 0 -or
-        ($attributes -isnot [int] -and $attributes -isnot [long]) -or $attributes -lt 0 -or $attributes -gt [int]::MaxValue -or ($attributes -band 1024) -ne 0) {
-      throw 'DataSafe manifest entry type, length, or attributes are invalid.'
-    }
-    if ($type -ceq 'file') {
-      if ($hash -isnot [string] -or $hash -notmatch '^[a-fA-F0-9]{64}$' -or ($attributes -band 16) -ne 0) { throw 'DataSafe manifest file hash or attributes are invalid.' }
-      $hash = $hash.ToUpperInvariant()
-    } elseif ($length -ne 0 -or $null -ne $hash -or ($attributes -band 16) -eq 0) { throw 'DataSafe manifest directory schema is invalid.' }
-    $location = ConvertTo-DataSafeManifestRelativePath (Get-DataSafeManifestScalar $entry 'versionLocation')
-    if (-not $location.StartsWith('Latest Backup/', [StringComparison]::Ordinal) -and -not $location.StartsWith('Earlier Versions/', [StringComparison]::Ordinal)) { throw 'DataSafe manifest version location is outside the ordinary-file roots.' }
-    $expectedLatest = 'Latest Backup/' + $sources[$id].relativeDestination + '/' + $relative
-    if ($location.StartsWith('Latest Backup/', [StringComparison]::Ordinal) -and -not $location.Equals($expectedLatest, [StringComparison]::OrdinalIgnoreCase)) { throw 'DataSafe manifest latest version path does not match its source-relative destination.' }
-    if (-not $locations.Add($location)) { throw 'DataSafe manifest contains a version-location path collision.' }
-    $entries.Add($key, [PSCustomObject][ordered]@{
-      sourceId = $id; relativePath = $relative; entryType = $type; length = [long]$length
-      modifiedUtc = $modified; attributes = (ConvertTo-DataSafePortableAttributes $attributes ($type -ceq 'directory')); sha256 = $hash; versionLocation = $location
-    })
+    $validated = ConvertTo-DataSafeValidatedEntry $entry $sources
+    $key = $validated.sourceId + [char]0 + $validated.relativePath
+    if ($entries.ContainsKey($key)) { throw "DataSafe manifest contains a case-insensitive path collision: $($validated.relativePath)" }
+    if (-not $locations.Add($validated.versionLocation)) { throw 'DataSafe manifest contains a version-location path collision.' }
+    $entries.Add($key, $validated)
   }
   foreach ($entry in $entries.Values) {
     $parent = $entry.relativePath

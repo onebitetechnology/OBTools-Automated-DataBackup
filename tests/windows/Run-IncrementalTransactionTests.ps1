@@ -70,6 +70,47 @@ function Get-JournalPath($Fixture) { Join-Path $Fixture.Repo.TransactionRoot ($F
 function Read-JournalText($Fixture) { [IO.File]::ReadAllText((ConvertTo-DataSafeExtendedPath (Get-JournalPath $Fixture))) }
 function Write-JournalObject($Fixture, $Value) { Write-TestFile (Get-JournalPath $Fixture) (ConvertTo-Json -InputObject $Value -Depth 32) }
 try {
+  Test-Case 'mixed operation entries do not require synthetic manifest conversions' {
+    $f=New-Fixture -Mixed
+    $j=ConvertTo-DataSafePlannedTransaction $f.Repo $f.Plan
+    $validateManifest=${function:ConvertTo-DataSafeValidatedManifest}
+    $script:conversionCount=0
+    function ConvertTo-DataSafeValidatedManifest($Manifest) {
+      $script:conversionCount++
+      & $validateManifest $Manifest
+    }
+    $null=Assert-DataSafeTransactionSchema $j (Get-JournalPath $f)
+    Assert-True ($script:conversionCount -eq 2) "Expected only two real manifest conversions, got $script:conversionCount."
+  }
+  Test-Case 'operation fields remain independently strict without manifest reconciliation' {
+    $f=New-Fixture
+    $file=$f.Plan.Operations[0].newEntry
+    Assert-DataSafeTransactionEntry $file docs a.txt $f.Root
+    Assert-Throws { Assert-DataSafeTransactionEntry $file docs a.txt 'relative' } 'absolute'
+    Assert-Throws { Assert-DataSafeTransactionEntry $file other a.txt $f.Root } 'identity'
+    foreach ($bad in @(
+      @{length=-1}, @{length=@(3)}, @{modifiedUtc='2026-02-30T00:00:00.0000000Z'},
+      @{sha256=('G'*64)}, @{attributes=1024}, @{entryType='link'},
+      @{entryType='directory';attributes=16;sha256=$null}, @{entryType='directory';attributes=16;length=0},
+      @{entryType='directory';attributes=0;length=0;sha256=$null},
+      @{versionLocation='Latest Backup/../a.txt'}, @{versionLocation='Latest Backup/ /a.txt'},
+      @{versionLocation='Latest Backup/Docs/b.txt'}, @{relativePath='../a.txt'},
+      @{sourceId=' '}, @{sourceId=('a'+[char]0+'b')}
+    )) {
+      $copy=$file.PSObject.Copy()
+      foreach ($key in $bad.Keys) { $copy.$key=$bad[$key] }
+      Assert-Throws { Assert-DataSafeTransactionEntry $copy $copy.sourceId $copy.relativePath $f.Root } 'manifest|transaction'
+    }
+    $copy=$file.PSObject.Copy()
+    $copy | Add-Member extra 1
+    Assert-Throws { Assert-DataSafeTransactionEntry $copy docs a.txt $f.Root } 'unknown field'
+    $file.versionLocation='Latest Backup/Elsewhere/a.txt'
+    Assert-Throws { ConvertTo-DataSafePlannedTransaction $f.Repo $f.Plan } 'entry does not match'
+    $file.versionLocation=$f.Manifest.entries[0].versionLocation
+    $file.attributes=$file.attributes -bor 2048
+    Assert-DataSafeTransactionEntry $file docs a.txt $f.Root
+    Assert-Throws { ConvertTo-DataSafePlannedTransaction $f.Repo $f.Plan } 'entry does not match'
+  }
   Test-Case 'planned operation changes cannot also mutate the current manifest' {
     $f=New-Fixture
     $attributes=$f.Plan.CurrentManifest.entries[0].attributes

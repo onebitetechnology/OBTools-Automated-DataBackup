@@ -67,14 +67,14 @@ function Assert-DataSafeTransactionEntry($Entry, [string]$SourceId, [string]$Rel
       -not $location.EndsWith('/' + $relative, [StringComparison]::OrdinalIgnoreCase)) { throw 'DataSafe transaction entry identity/path is invalid.' }
   $destinationLength = $location.Length - 14 - 1 - $relative.Length
   if ($destinationLength -le 0) { throw 'DataSafe transaction entry destination path is invalid.' }
-  # Reuse the authoritative manifest type/metadata/hash/path validator. The
-  # synthetic source is only a schema boundary, not a new selected source.
-  $manifest = [PSCustomObject]@{
-    schema = 'datasafe.manifest'; formatVersion = 2; createdUtc = '2026-01-01T00:00:00.0000000Z'
-    sources = @([PSCustomObject]@{ sourceId = $SourceId; path = $RepositoryRoot; relativeDestination = $location.Substring(14, $destinationLength) })
-    entries = @($Entry); sourceErrors = @()
-  }
-  $null = ConvertTo-DataSafeValidatedManifest $manifest
+  # Preserve the single source's schema checks. The caller still reconciles
+  # the original, unnormalized operation with its full manifest.
+  if ([string]::IsNullOrWhiteSpace($SourceId) -or $SourceId.Contains([string][char]0)) { throw 'DataSafe manifest source identity is invalid.' }
+  Assert-DataSafeManifestSourcePath $RepositoryRoot
+  $destination = ConvertTo-DataSafeManifestRelativePath $location.Substring(14, $destinationLength)
+  $sources = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+  $sources.Add($SourceId, @{relativeDestination = $destination})
+  $null = ConvertTo-DataSafeValidatedEntry $Entry $sources
 }
 
 function Assert-DataSafeEvidenceSchema($Manifest,$Evidence) {
