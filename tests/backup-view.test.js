@@ -678,6 +678,10 @@ test('persistent dashboard support works without a toast, even after reconnect, 
   assert.equal(h.node('support-dialog').open,true);
   assert.deepEqual(h.calls,[]);
   await h.node('support-dialog').listeners.cancel({preventDefault(){}});
+  h.run("state.health.issues=['wrong-drive']; renderStatus()");
+  assert.match(h.node('overdue-message').textContent,/connect the drive you chose/i);
+  h.run("state.health.issues=['late','access']; renderStatus()");
+  assert.match(h.node('overdue-message').textContent,/permission/i);
   for (const issues of [['late'], []]) {
     h.run(`state.health.issues=${JSON.stringify(issues)}; renderStatus()`);
     assert.equal(h.node('overdue-warning').hidden,false);
