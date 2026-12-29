@@ -63,6 +63,7 @@ test('actual copied worker connects to the app service', { timeout: 1200000, ski
     const markers = h.lastWorker.stdout.split(/\r?\n/).filter(line => line.startsWith(prefix))
       .map(line => JSON.parse(line.slice(prefix.length))).filter(e => e.work);
     assert.deepEqual([...new Set(markers.map(e => e.work.activity))], ['scanning','copying','verifying','applying']);
+    let previousSaveSteps = -1;
     for (const e of markers) {
       assert.equal(e.operationId, h.lastWorker.data.operationId);
       assert.equal(e.destinationId, h.lastWorker.data.destinationId);
@@ -70,6 +71,12 @@ test('actual copied worker connects to the app service', { timeout: 1200000, ski
       const {activity, ...counts} = e.work;
       const staging = ['copying','verifying'].includes(activity);
       assert.equal(e.phase, staging ? 'staging' : activity);
+      if (activity === 'applying') {
+        assert.ok(Number.isSafeInteger(counts.saveSteps) && counts.saveSteps > previousSaveSteps,
+          'Applying progress must advance a nonnegative safe integer saveSteps counter.');
+        previousSaveSteps = counts.saveSteps;
+        delete counts.saveSteps;
+      }
       for (const [key, value] of Object.entries(counts)) {
         assert.ok(['filesChecked','bytesScanned','filesTotal','bytesTotal','filesDone','bytesDone'].includes(key));
         assert.ok(Number.isSafeInteger(value) && value >= 0);
