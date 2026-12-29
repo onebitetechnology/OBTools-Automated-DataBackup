@@ -110,12 +110,15 @@ function createRecoveryView({document, desktop, getHelp}) {
   }
 
   async function request(call) {
+    const stamp = revision;
+    const isCurrent = () => stamp === revision;
     try {
       const reply = await call();
       const items = reply?.pcs || reply?.rows || reply?.destinations;
-      if (reply?.ok && Array.isArray(items)) {
+      if (isCurrent() && reply?.ok && Array.isArray(items)) {
         const missing = items.filter(item => !dates.validOffset(labelOffset(item)));
-        const offsets = await dates.requestDisplayOffsets(desktop, missing.map(item => dates.displayEpoch(item.createdUtc)));
+        const offsets = await dates.requestDisplayOffsets(desktop, missing.map(item => dates.displayEpoch(item.createdUtc)), isCurrent);
+        if (!isCurrent()) return reply;
         for (const item of missing) displayTimes.set(item, offsets);
       }
       return reply;

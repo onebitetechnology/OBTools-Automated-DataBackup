@@ -113,11 +113,12 @@
     return validOffset(offset) ? formatter.format(ms + offset * 60000) : formatter.format(ms) + " UTC";
   }
 
-  async function requestDisplayOffsets(desktop, times) {
+  async function requestDisplayOffsets(desktop, times, isCurrent = () => true) {
     const offsets = {};
     if (!desktop?.displayOffsets) return offsets;
     const batch = [...new Set(times.filter(Number.isFinite))];
     for (let i = 0; i < batch.length; i += 128) {
+      if (!isCurrent()) break;
       const slice = batch.slice(i, i + 128);
       try {
         const reply = await desktop.displayOffsets(slice);
@@ -132,7 +133,7 @@
     if (!incident || health.enabled === false) return null;
     const {reason, dueAt, lastVerifiedAt} = incident;
     const actions = {
-      offline: "Reconnect your backup drive and leave this PC on and signed in. DataSafe will try again automatically.",
+      offline: "Reconnect your backup drive and leave this PC on and signed in.",
       "wrong-drive": "A different drive is connected. Connect the drive you chose for backups.",
       setup: "Review automatic backups in Settings to check your schedule and drive.",
       integrity: "Backup verification needs attention. Get help checking the saved backup before trying again.",
@@ -145,10 +146,14 @@
       missed: "The scheduled backup was not confirmed. Run a backup now."
     };
     // The incident outlives its blocker until verified recovery.
-    const current = Array.isArray(health.issues)
-      ? health.issues.find(issue => Object.hasOwn(actions, issue)) : reason;
-    const action = Object.hasOwn(actions, current) ? actions[current] :
-      "Verification is pending. Leave this PC on and signed in.";
+    const issues = Array.isArray(health.issues) ? health.issues : [reason];
+    const offline = issues.includes("offline");
+    // No prior verification is history, not a second blocker to automatic dispatch.
+    const current = issues.find(issue => Object.hasOwn(actions, issue) &&
+      !(offline && (issue === "offline" || issue === "never")));
+    const action = offline
+      ? actions.offline + " " + (current ? actions[current] : "DataSafe will try again automatically.")
+      : current ? actions[current] : "Verification is pending. Leave this PC on and signed in.";
     const due = formatDisplayTime(dueAt, dueAt === health.dueAt ? health.dueOffset : undefined, offsets);
     const last = formatDisplayTime(lastVerifiedAt, lastVerifiedAt === health.lastSuccessAt ? health.verifiedOffset : undefined, offsets);
     return {message:"Your backup is overdue. " + action,

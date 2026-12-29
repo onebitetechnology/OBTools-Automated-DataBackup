@@ -61,13 +61,16 @@ test('late display replies cannot replace newer OneDrive evidence on the dashboa
   const pending=[];
   h.api.displayOffsets=times=>new Promise(resolve=>pending.push(offset=>resolve(Object.fromEntries(times.map(ms=>[ms,offset])))));
   h.context.firstCloud=setup;
+  h.run("state.config.knownDestinations=Array.from({length:129},(_,id)=>({id,lastSnapshotAt:Date.UTC(2025,1,1)+id}))");
   h.run('state.status.cloud=firstCloud; renderStatus(); renderOneDriveSetup(true)');
   await settle();
+  h.run("state.config.knownDestinations=[]");
   h.run("state.status.cloud={...firstCloud,checkedAt:'2025-07-09T15:18:16.797Z'}; renderStatus(); renderOneDriveSetup(true)");
   await settle();
   assert.equal(pending.length,2);
   pending[1](-360); await settle();
   pending[0](-420); await settle();
+  assert.equal(pending.length,2,'obsolete dashboard dates must not start another batch');
   assert.match(h.node('cloud-checked').textContent,/9:18:16 AM$/);
   assert.equal(h.node('result-modal-list').children[0].textContent,h.node('cloud-checked').textContent);
   assert.equal(h.run("formatTimeOfDay('18:37')"),'6:37 PM');
@@ -671,6 +674,13 @@ test('persistent dashboard support works without a toast, even after reconnect, 
   assert.equal(h.node('overdue-warning').hidden,false);
   assert.equal(h.node('overdue-message').textContent,'Your backup is overdue. Reconnect your backup drive and leave this PC on and signed in. DataSafe will try again automatically.');
   assert.match(h.node('overdue-detail').textContent,/no verified backup/i);
+  for (const [issue,action] of Object.entries({setup:/Settings/,access:/permission/,interrupted:/unfinished/})) {
+    h.run(`state.health.issues=['offline','${issue}','never','late']; renderStatus()`);
+    const message=h.node('overdue-message').textContent;
+    assert.match(message,/Reconnect your backup drive/);
+    assert.match(message,action);
+    assert.doesNotMatch(message,/try again automatically/);
+  }
   const html=fs.readFileSync(path.join(root,'index.html'),'utf8');
   assert.match(html,/id="overdue-help"[^>]*>Contact One Bite Technology<\/button>/);
   assert.match(html,/id="automatic-reminders"[^<]*<span>[^<]*30 minutes[^<]*off/i);

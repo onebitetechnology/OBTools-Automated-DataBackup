@@ -452,7 +452,7 @@ function requestStatusDates() {
   const key = [...times].join(",");
   if (displayedDates?.key === key && displayedDates.expires > Date.now()) return;
   const request = displayedDates = {key, expires:Infinity};
-  requestDisplayOffsets(window.onebiteDesktop, [...times]).then(offsets => {
+  requestDisplayOffsets(window.onebiteDesktop, [...times], () => request === displayedDates).then(offsets => {
     if (request !== displayedDates) return;
     request.expires = Date.now() + 60000;
     const hadOffsets = Object.keys(state.displayOffsets || {}).length > 0;

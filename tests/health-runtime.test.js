@@ -109,6 +109,24 @@ test('background toast holds idle exit across wakes and click promotes the owner
   assert.equal(h.events.at(-1),'window');
 });
 
+test('overdue toast explains concurrent blockers without promising automatic retry',async()=>{
+  let options;
+  class Notification extends EventEmitter {
+    constructor(value){super(); options=value;}
+    static isSupported(){return true;}
+    show(){this.emit('show'); this.emit('close');}
+  }
+  const alerts=require('../health-runtime').createAlerts(Notification,()=>{});
+  for (const [issue,action] of Object.entries({access:/permission/,setup:/Settings/})) {
+    assert.equal(await alerts.notify({issues:['offline',issue,'late'],overdueIncident:{reason:'offline'}}),true);
+    for (const message of [options.body,options.toastXml]) {
+      assert.match(message,/Reconnect your backup drive/);
+      assert.match(message,action);
+      assert.doesNotMatch(message,/try again automatically/);
+    }
+  }
+});
+
 test('overdueSupport promotes background owner and cold activation routes only overdue clicks',async()=>{
   let activate, toast;
   class Notification extends EventEmitter {

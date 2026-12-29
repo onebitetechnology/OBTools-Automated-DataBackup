@@ -195,6 +195,22 @@ test('missing and invalid Windows offsets fall back to labeled UTC',async()=>{
   assert.equal(h.text().match(/December 18, 2026 at 9:52 AM UTC/g)?.length,labels.length);
 });
 
+test('Back during date conversion stops remaining batches and releases the drive',async()=>{
+  const batches=[];
+  const pcs=Array.from({length:129},(_,i)=>({createdUtc:new Date(1700000000000+i).toISOString()}));
+  const h=fixture({
+    displayOffsets:()=>new Promise(resolve=>batches.push(resolve)),
+    chooseRecoveryDrive:async()=>({ok:true,sessionId:'old',pcs})
+  });
+  await h.click('Recover an earlier version');
+  assert.equal(batches.length,1);
+  await h.click('Back');
+  batches[0]({}); await settle();
+  assert.equal(batches.length,1);
+  assert.deepEqual(h.calls,[{sessionId:'old'}]);
+  assert.ok(h.find('Recover an earlier version'));
+});
+
 test('computer and saved version use local calendar dates instead of storage names',async()=>{
   const stamp={createdUtc:'2026-12-18T15:52:45Z',localLabel:'raw timestamp'};
   const h=fixture({
