@@ -304,20 +304,24 @@ function Move-DataSafeSameVolume([string]$SourcePath, [string]$DestinationPath, 
 }
 
 function Write-DataSafeAtomicJson([string]$Path, $Value, [switch]$CreateOnly) {
+  $json = ConvertTo-Json -InputObject $Value -Depth 32
+  Write-DataSafeAtomicJsonText $Path $json -CreateOnly:$CreateOnly
+}
+
+function Write-DataSafeAtomicJsonText([string]$Path, [string]$Json, [switch]$CreateOnly) {
   Assert-DataSafeNoReparsePath $Path
   $fullPath = [System.IO.Path]::GetFullPath((ConvertFrom-DataSafeExtendedPath $Path))
   $parent = [System.IO.Path]::GetDirectoryName($fullPath)
   Ensure-DataSafeDirectory $parent
   $temporaryPath = Join-Path $parent ('.datasafe-' + [guid]::NewGuid().ToString('N') + '.tmp')
-  $json = ConvertTo-Json -InputObject $Value -Depth 32
   $encoding = New-Object System.Text.UTF8Encoding($false, $true)
-  $bytes = $encoding.GetBytes($json)
+  $bytes = $encoding.GetBytes($Json)
   try {
     $stream = New-Object System.IO.FileStream((ConvertTo-DataSafeExtendedPath $temporaryPath), [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::WriteThrough)
     try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
     # Read back before publishing; never delete the old document as a fallback.
-    $verifiedJson = [System.IO.File]::ReadAllText((ConvertTo-DataSafeExtendedPath $temporaryPath), $encoding)
-    if ($verifiedJson -cne $json) { throw 'DataSafe atomic JSON verification failed.' }
+    $verifiedJson = $encoding.GetString([IO.File]::ReadAllBytes((ConvertTo-DataSafeExtendedPath $temporaryPath)))
+    if (![StringComparer]::Ordinal.Equals($verifiedJson,$Json)) { throw 'DataSafe atomic JSON verification failed.' }
     $null = ConvertFrom-Json -InputObject $verifiedJson -ErrorAction Stop
     Assert-DataSafeNoReparsePath $fullPath
     if (-not $CreateOnly -and (Test-DataSafeFile $fullPath)) {

@@ -21,6 +21,49 @@ function Assert-ApplyMetrics($rows,$Measured,$Interrupt,$BrokenReport) {
   if (!$Interrupt -and $data.commitCheckCount -ne 1) { throw "Expected one post-pointer commit check; got $($data.commitCheckCount)." }
 }
 
+function Test-JournalPublication($Journal,$JournalPath) {
+  $probe=@{count=0;fault=''}
+  function ConvertTo-Json {
+    $text=Microsoft.PowerShell.Utility\ConvertTo-Json @args
+    if ([object]::ReferenceEquals($args[1],$Journal)) {
+      $probe.count++
+      if ($probe.fault -eq 'oversize') { return $text + (' ' * [int]$Journal.metadataOverheadBytes) }
+    }
+    return $text
+  }
+  $reader=${function:Read-DataSafeTransactionDocument}
+  function Read-DataSafeTransactionDocument($Path,$ExpectedPath) {
+    if ($probe.fault -eq 'substitute') {
+      # Different, still schema-valid JSON for the very same transaction.
+      [IO.File]::AppendAllText($Path,' ')
+    }
+    if ($probe.fault -eq 'corrupt') { [IO.File]::WriteAllText($Path,'{') }
+    $document=& $reader $Path $ExpectedPath
+    if ($probe.fault -eq 'interrupt') { throw 'Fixture interrupted replacement.' }
+    return $document
+  }
+  Write-DataSafeTransactionJournal $Journal $JournalPath
+  if ($probe.count -ne 1) { throw "Expected one journal serialization, got $($probe.count)." }
+  $before=Get-DataSafeSha256 $JournalPath
+  $Journal.createdUtc='2020-01-01T00:00:00.0000000Z'
+  $null=Assert-DataSafeTransactionSchema $Journal $JournalPath
+  foreach ($fault in 'collision','locked','oversize','interrupt','corrupt','substitute') {
+    $probe.fault=$fault
+    $held=$null
+    if ($fault -eq 'locked') { $held=[IO.File]::Open($JournalPath,'Open','Read','None') }
+    $failure=$null
+    try { Write-DataSafeTransactionJournal $Journal $JournalPath -CreateOnly:($fault -eq 'collision') }
+    catch { $failure=$_.Exception.Message }
+    finally { if ($held) { $held.Dispose() } }
+    if (!$failure -or (Get-DataSafeSha256 $JournalPath) -cne $before) { throw "Journal authority lost: $fault" }
+    if ($fault -eq 'oversize' -and $failure -notmatch 'allowance') { throw $failure }
+    if ($fault -eq 'interrupt' -and $failure -notmatch 'Fixture interrupted') { throw $failure }
+    if ($fault -eq 'substitute' -and $failure -notmatch 'payload') { throw $failure }
+    if ([IO.Directory]::GetFiles([IO.Path]::GetDirectoryName($JournalPath),'*.tmp').Length) { throw "Temporary leaked: $fault" }
+  }
+  Write-Host 'PASS one serialization and six journal publication failures'
+}
+
 function Test-FinalSave([switch]$Measured,[switch]$Interrupt,[switch]$BrokenReport) {
   $f=New-AppFixture $WindowsRoot
   try {
@@ -90,6 +133,7 @@ function Get-DataSafeDestinationCapabilities($Path) {
       [IO.File]::Copy((Join-Path $repo.LatestRoot "Docs\$name.txt"),$restore)
       if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($restore)) -cne [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("original-$name"))) { throw 'Restored bytes changed.' }
     }
+    if ($Measured -and !$BrokenReport) { Test-JournalPublication $journal (Join-Path $repo.TransactionRoot ($result.transactionId+'.json')) }
   } finally { Remove-AppFixture $f }
 }
 

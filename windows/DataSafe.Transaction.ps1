@@ -134,16 +134,16 @@ function Assert-DataSafePriorEvidence($Repository,$Transaction,$Pointer=(Read-Da
       (ConvertTo-Json -InputObject $Transaction.priorEvidence -Depth 8 -Compress)) { throw 'DataSafe predecessor evidence changed.' }
 }
 
-function Assert-DataSafeTransactionSchema($Transaction, [string]$Path) {
-  if ($null -eq $script:DataSafeApplyMetrics) { return Assert-DataSafeTransactionSchemaCore $Transaction $Path }
+function Assert-DataSafeTransactionSchema($Transaction, [string]$Path, [ref]$JournalJson) {
+  if ($null -eq $script:DataSafeApplyMetrics) { return Assert-DataSafeTransactionSchemaCore $Transaction $Path $JournalJson }
   $metric = $script:DataSafeApplyMetrics.journalValidation
   $metric.CountCalls++
   $metric.Clock.Start()
-  try { return Assert-DataSafeTransactionSchemaCore $Transaction $Path }
+  try { return Assert-DataSafeTransactionSchemaCore $Transaction $Path $JournalJson }
   finally { $metric.Clock.Stop() }
 }
 
-function Assert-DataSafeTransactionSchemaCore($Transaction, [string]$Path) {
+function Assert-DataSafeTransactionSchemaCore($Transaction, [string]$Path, [ref]$JournalJson) {
   $version = Get-DataSafeManifestScalar $Transaction 'formatVersion' 'integer'
   $fields = @('schema','formatVersion','operationSchemaVersion','transactionId','computerId','repositoryRoot','state','createdUtc','previousBackupTimestamp','displayHistoryFolder','previousManifest','currentManifest','stageBytes','peakRequiredBytes','metadataOverheadBytes','reserveBytes','operations','failure')
   if ($version -ge 2) { $fields += @('previousPointer','pointerCaptured','destinationFileSystem','timestampToleranceTicks') }
@@ -270,7 +270,8 @@ function Assert-DataSafeTransactionSchemaCore($Transaction, [string]$Path) {
       $expectedOperations[$prefix+$pair.to]='move'
     }
     $orderedKeys=@(Get-DataSafeManifestOrderedKeys $expectedOperations)
-    $size=[Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $Transaction -Depth 32))
+    $payload=ConvertTo-Json -InputObject $Transaction -Depth 32
+    $size=[Text.UTF8Encoding]::new($false,$true).GetByteCount($payload)
     if ([decimal]2*$size -gt $Transaction.metadataOverheadBytes) { throw 'DataSafe journal exceeds metadata allowance.' }
   }
   if ($Transaction.operations.Count -ne $expectedOperations.Count) { throw 'DataSafe transaction operation set does not match its complete manifests.' }
@@ -400,6 +401,8 @@ function Assert-DataSafeTransactionSchemaCore($Transaction, [string]$Path) {
           (!$evacuated -and $state -cnotin @('rollingBack','rolledBack'))))) { throw 'DataSafe holding creation contradicts move state.' }
   }
   if ($version -ge 3) { Assert-DataSafeMutationIntentSchema $Transaction $repo }
+  # Output only: v4 already serialized this exact object for its size check.
+  if ($null -ne $JournalJson -and $version -eq 4) { $JournalJson.Value=$payload }
   return $repo
 }
 
@@ -427,16 +430,21 @@ function Write-DataSafeTransactionJournal($Transaction, [string]$Path, [switch]$
 }
 
 function Write-DataSafeTransactionJournalCore($Transaction, [string]$Path, [switch]$CreateOnly) {
-  $null = Assert-DataSafeTransactionSchema $Transaction $Path
-  $json = ConvertTo-Json -InputObject $Transaction -Depth 32
-  if ([decimal]2 * [Text.Encoding]::UTF8.GetByteCount($json) -gt $Transaction.metadataOverheadBytes) { throw 'DataSafe transaction durable metadata exceeds plan allowance.' }
+  $json = $null
+  $null = Assert-DataSafeTransactionSchema $Transaction $Path ([ref]$json)
+  if ($null -eq $json) { $json = ConvertTo-Json -InputObject $Transaction -Depth 32 }
+  $encoding = [Text.UTF8Encoding]::new($false,$true)
+  if ([decimal]2 * $encoding.GetByteCount($json) -gt $Transaction.metadataOverheadBytes) { throw 'DataSafe transaction durable metadata exceeds plan allowance.' }
   $temporary = Join-Path ([IO.Path]::GetDirectoryName($Path)) ('.transaction-' + [guid]::NewGuid().ToString('N') + '.tmp')
   try {
     # Existing primitive flushes data to disk and verifies bytes. Validate the
     # complete strict transaction schema on disk BEFORE atomic publication.
-    Write-DataSafeAtomicJson $temporary $Transaction -CreateOnly
+    Write-DataSafeAtomicJsonText $temporary $json -CreateOnly
     $null = Read-DataSafeTransactionDocument $temporary $Path
     Assert-DataSafeNoReparsePath $Path
+    Assert-DataSafeNoReparsePath $temporary
+    $candidate = $encoding.GetString([IO.File]::ReadAllBytes((ConvertTo-DataSafeExtendedPath $temporary)))
+    if (![StringComparer]::Ordinal.Equals($candidate,$json)) { throw 'DataSafe temporary journal payload changed.' }
     if (-not $CreateOnly -and (Test-DataSafeFile $Path)) {
       [IO.File]::Replace((ConvertTo-DataSafeExtendedPath $temporary), (ConvertTo-DataSafeExtendedPath $Path), [Management.Automation.Language.NullString]::Value)
     } else { Move-DataSafeSameVolume $temporary $Path }

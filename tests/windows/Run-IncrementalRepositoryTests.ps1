@@ -215,6 +215,13 @@ if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
       Assert-True (([IO.File]::ReadAllText((ConvertTo-DataSafeExtendedPath $path)) | ConvertFrom-Json).value -eq 'new') 'Failed replacement damaged the old document.'
       Assert-True (@([IO.Directory]::GetFiles((ConvertTo-DataSafeExtendedPath $tempRoot), '*.tmp')).Count -eq 0) 'Temporary files leaked.'
     }
+    Test-Case 'atomic JSON text preserves exact UTF-8 payload and rejects malformed replacement' {
+      $path = Join-Path $tempRoot 'atomic-text.json'
+      $json = '{ "value" : "' + [char]0x2603 + '" } '
+      Write-DataSafeAtomicJsonText $path $json -CreateOnly
+      Assert-Throws { Write-DataSafeAtomicJsonText $path '{' } 'JSON|deserialize|unexpected|invalid'
+      Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))) 'JSON payload changed.'
+    }
     Test-Case 'safe move refuses overwrite and supports ordinary file and directory renames' {
       $source = Join-Path $tempRoot 'move-source.txt'
       $destination = Join-Path $tempRoot 'move-target.txt'
