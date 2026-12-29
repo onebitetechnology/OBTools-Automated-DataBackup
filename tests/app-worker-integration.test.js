@@ -120,9 +120,9 @@ test('actual copied worker connects to the app service', { timeout: 1200000, ski
     const current=await h.service.getState({refresh:true});
     const {lastClean}=current, config=h.config();
     const persist=value=>fs.writeFileSync(h.owned('backup-automation.json'),JSON.stringify(value));
-    let state=null, request, now=Date.now();
+    let state=null, request, dispatchState, now=Date.now();
     const controller=require('../backup-controller').createBackupController({
-      service:{getState:()=>current,runScheduled:r=>{ request=r; }},
+      service:{getState:()=>current,runScheduled:r=>{ request=r; dispatchState=structuredClone(state); }},
       readConfig:h.config, readStatus:()=>h.json(h.statusPath), now:()=>new Date(now),
       tasks:{install:()=>{},inspect:()=>({verified:true})}, notify:()=>false,
       store:{read:()=>state,write:value=>{state=structuredClone(value);persist(state);}}
@@ -131,6 +131,12 @@ test('actual copied worker connects to the app service', { timeout: 1200000, ski
     now+=2*86400000;
     await controller.tick();
     const {operationId,scheduledIntentHash}=request;
+    // The stub returns before we launch the worker. Replay the approved intent,
+    // not notification receipts the controller saved after dispatch returned.
+    state=dispatchState;
+    persist(state);
+    const intentBytes=fs.readFileSync(h.owned('backup-automation.json'));
+    assert.equal(crypto.createHash('sha256').update(intentBytes).digest('hex'),scheduledIntentHash);
     const run=(selected,digest=scheduledIntentHash,baseline)=>h.script('backup-engine.ps1',selected,['-ScheduledAppRun','-AppOperationId',operationId,
       ...(digest?['-ScheduledIntentHash',digest]:[]),
       ...(baseline?['-VerifyBaseline',Buffer.from(JSON.stringify(baseline)).toString('base64')]:[])]);
