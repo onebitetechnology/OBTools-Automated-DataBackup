@@ -314,17 +314,23 @@ function New-DataSafeSourceManifest([object[]]$Jobs, $PreviousManifest = $null, 
 
 function Compare-DataSafeManifests($Previous, $Current) {
   $currentManifest = ConvertTo-DataSafeValidatedManifest $Current
+  $oldManifest = $null
+  if ($null -ne $Previous) { $oldManifest = ConvertTo-DataSafeValidatedManifest $Previous }
+  return Compare-DataSafeNormalizedManifests $oldManifest $currentManifest
+}
+
+# Internal: use only the fresh results of this caller's manifest validation.
+function Compare-DataSafeNormalizedManifests($Previous, $Current) {
   $oldEntries = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
   if ($null -ne $Previous) {
-    $oldManifest = ConvertTo-DataSafeValidatedManifest $Previous
-    foreach ($entry in $oldManifest.entries) { $oldEntries.Add(($entry.sourceId + [char]0 + $entry.relativePath), $entry) }
+    foreach ($entry in $Previous.entries) { $oldEntries.Add(($entry.sourceId + [char]0 + $entry.relativePath), $entry) }
   }
   $errored = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-  foreach ($sourceError in $currentManifest.sourceErrors) { $null = $errored.Add($sourceError.sourceId) }
+  foreach ($sourceError in $Current.sourceErrors) { $null = $errored.Add($sourceError.sourceId) }
   $result = [ordered]@{}
   foreach ($name in @('Added','ContentChanged','MetadataChanged','Deleted','Unchanged')) { $result[$name] = New-Object 'System.Collections.Generic.List[object]' }
   $currentKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-  foreach ($entry in $currentManifest.entries) {
+  foreach ($entry in $Current.entries) {
     $key = $entry.sourceId + [char]0 + $entry.relativePath
     $null = $currentKeys.Add($key)
     if (-not $oldEntries.ContainsKey($key)) { $result.Added.Add($entry); continue }
@@ -337,7 +343,7 @@ function Compare-DataSafeManifests($Previous, $Current) {
     $entry = $oldEntries[$key]
     if (-not $currentKeys.Contains($key) -and -not $errored.Contains($entry.sourceId)) { $result.Deleted.Add($entry) }
   }
-  $result.SourceErrors = $currentManifest.sourceErrors
+  $result.SourceErrors = $Current.sourceErrors
   foreach ($name in @('Added','ContentChanged','MetadataChanged','Deleted','Unchanged')) {
     $result[$name] = $result[$name].ToArray()
     $result[$name + 'Count'] = $result[$name].Count
@@ -346,7 +352,7 @@ function Compare-DataSafeManifests($Previous, $Current) {
     $result[$name + 'Bytes'] = $bytes
     $result[$name + 'FileCount'] = $files
   }
-  $result.TotalCount = $currentManifest.entries.Count
+  $result.TotalCount = $Current.entries.Count
   $result.TotalFileCount = $result.AddedFileCount + $result.ContentChangedFileCount + $result.MetadataChangedFileCount + $result.UnchangedFileCount
   $result.TotalBytes = [long]($result.AddedBytes + $result.ContentChangedBytes + $result.MetadataChangedBytes + $result.UnchangedBytes)
   return [PSCustomObject]$result

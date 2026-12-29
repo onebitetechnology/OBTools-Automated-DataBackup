@@ -241,7 +241,9 @@ function Assert-DataSafeTransactionSchemaCore($Transaction, [string]$Path) {
       $pair.Entries.Add(($entry.sourceId + [char]0 + $entry.relativePath), $entry)
     }
   }
-  $diff = Compare-DataSafeManifests $previous $current
+  # Only v1 restored raw attributes above; normalize again for its deletion review.
+  $diff = if ($version -eq 1) { Compare-DataSafeManifests $previous $current }
+          else { Compare-DataSafeNormalizedManifests $previous $current }
   $expectedOperations = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
   foreach ($row in @(@{ Group = 'Added'; Kind = 'add' }, @{ Group = 'ContentChanged'; Kind = 'replace' }, @{ Group = 'MetadataChanged'; Kind = 'metadata' }, @{ Group = 'Deleted'; Kind = 'delete' })) {
     foreach ($entry in $diff.($row.Group)) { $expectedOperations.Add(($entry.sourceId + [char]0 + $entry.relativePath), $row.Kind) }
@@ -261,7 +263,7 @@ function Assert-DataSafeTransactionSchemaCore($Transaction, [string]$Path) {
   if ($version -eq 4) {
     Assert-DataSafeEvidenceSchema $previous $Transaction.priorEvidence
     Assert-DataSafeEvidenceSchema $current $Transaction.sourceEvidence
-    foreach ($pair in Get-DataSafeMovePairs $previous $current $Transaction.priorEvidence $Transaction.sourceEvidence) {
+    foreach ($pair in Get-DataSafeNormalizedMovePairs $previous $current $Transaction.priorEvidence $Transaction.sourceEvidence) {
       $prefix=$pair.sourceId+[char]0
       $moves.Add(($prefix+$pair.to),$pair)
       $null=$expectedOperations.Remove($prefix+$pair.from)
@@ -1067,7 +1069,7 @@ function Initialize-DataSafeApplyJournal($Owner) {
       }
     }
     # Drop raw-flag-only legacy operations which normalize to unchanged.
-    $diff=Compare-DataSafeManifests $tx.previousManifest $tx.currentManifest
+    $diff=Compare-DataSafeNormalizedManifests $tx.previousManifest $tx.currentManifest
     $changed=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($group in @('Added','ContentChanged','MetadataChanged','Deleted')) { foreach ($e in $diff.$group) { $null=$changed.Add($e.sourceId+[char]0+$e.relativePath) } }
     $tx.operations=@($tx.operations | Where-Object { $changed.Contains($_.sourceId+[char]0+$_.relativePath) })

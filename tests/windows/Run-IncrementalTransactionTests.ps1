@@ -70,6 +70,32 @@ function Get-JournalPath($Fixture) { Join-Path $Fixture.Repo.TransactionRoot ($F
 function Read-JournalText($Fixture) { [IO.File]::ReadAllText((ConvertTo-DataSafeExtendedPath (Get-JournalPath $Fixture))) }
 function Write-JournalObject($Fixture, $Value) { Write-TestFile (Get-JournalPath $Fixture) (ConvertTo-Json -InputObject $Value -Depth 32) }
 try {
+  Test-Case 'planned operation changes cannot also mutate the current manifest' {
+    $f=New-Fixture
+    $attributes=$f.Plan.CurrentManifest.entries[0].attributes
+    $f.Plan.Operations[0].newEntry.attributes=$attributes -bxor 2
+    Assert-True ($f.Plan.CurrentManifest.entries[0].attributes -eq $attributes) 'Operation aliases the current manifest.'
+    Assert-Throws { ConvertTo-DataSafePlannedTransaction $f.Repo $f.Plan } 'entry does not match'
+  }
+  Test-Case 'schema comparison validates each manifest once per call and rejects later mutations' {
+    $f=New-Fixture
+    $cap=Get-DataSafeFilesystemCapabilities NTFS; $cap | Add-Member TotalBytes ([long]20GB)
+    $f.Plan=New-DataSafeIncrementalPlan $f.Repo $f.Manifest $f.Manifest $cap 100GB
+    $tx=Start-Transaction $f
+    $path=Get-JournalPath $f
+    $j=Read-DataSafeTransaction $path
+    Assert-True ($j.operations.Count -eq 0) 'Expected no independent operation-entry conversions.'
+    $validateManifest=${function:ConvertTo-DataSafeValidatedManifest}
+    $script:conversionCount=0
+    function ConvertTo-DataSafeValidatedManifest($Manifest) {
+      $script:conversionCount++
+      & $validateManifest $Manifest
+    }
+    $null=Assert-DataSafeTransactionSchema $j $path
+    Assert-True ($script:conversionCount -eq 2) "Expected two conversions, got $script:conversionCount."
+    $j.currentManifest.entries[0].sha256='bad'
+    Assert-Throws { Assert-DataSafeTransactionSchema $j $path } 'hash|sha256'
+  }
   Test-Case 'history names bind the original instant across PCs and accept legacy UTC' {
     $f=New-Fixture
     $f.Manifest.createdUtc='2026-12-18T02:52:45.1205138Z'

@@ -61,6 +61,11 @@ function Get-DataSafeMovePairs($Previous, $Current, $PriorEvidence, $Evidence) {
   if ($null -eq $Previous -or $null -eq $PriorEvidence -or $null -eq $Evidence) { return }
   $before = ConvertTo-DataSafeValidatedManifest $Previous
   $after = ConvertTo-DataSafeValidatedManifest $Current
+  Get-DataSafeNormalizedMovePairs $before $after $PriorEvidence $Evidence
+}
+
+function Get-DataSafeNormalizedMovePairs($Before, $After, $PriorEvidence, $Evidence) {
+  if ($null -eq $Before -or $null -eq $PriorEvidence -or $null -eq $Evidence) { return }
   if ($before.sourceErrors.Count -or $after.sourceErrors.Count) { return }
   $old = New-DataSafeMoveIndex $before $PriorEvidence
   $new = New-DataSafeMoveIndex $after $Evidence
@@ -200,7 +205,7 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
   }
   if ($null -ne $current) {
     try {
-      $diff = Compare-DataSafeManifests $previous $current
+      $diff = Compare-DataSafeNormalizedManifests $previous $current
       $plan.ScanCounts = [PSCustomObject]@{
         files=$diff.TotalFileCount; directories=($diff.TotalCount - $diff.TotalFileCount)
         sourceErrors=$current.sourceErrors.Count
@@ -235,7 +240,7 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
         Assert-DataSafeLiveEvidence $plan.sourceEvidence
         $added=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($entry in $diff.Added) { $added.Add(($entry.sourceId+[char]0+$entry.relativePath),$entry) }
-        foreach ($pair in Get-DataSafeMovePairs $previous $current $plan.priorEvidence $plan.sourceEvidence) {
+        foreach ($pair in Get-DataSafeNormalizedMovePairs $previous $current $plan.priorEvidence $plan.sourceEvidence) {
           $prefix=$pair.sourceId+[char]0
           $old=$oldEntries[$prefix+$pair.from]
           $new=$added[$prefix+$pair.to]
@@ -283,7 +288,9 @@ function New-DataSafeIncrementalPlan($Repository, $PreviousManifest, $CurrentMan
           if ($kind -eq 'move') { $old=$moves[$key] }
           if ($oldEntries.ContainsKey($key)) { $old = $oldEntries[$key] }
           if ($kind -ne 'delete') {
-            $new = $entry; $source = $sources[$entry.sourceId]
+            # The diff now borrows scalar-only entries from the normalized manifest.
+            # Keep the operation snapshot independent for later mismatch checks.
+            $new = $entry.PSObject.Copy(); $source = $sources[$entry.sourceId]
             # Selected single files keep their own absolute path, not path/name.
             $sourcePath = if (Test-DataSafeFile $source.path) { $source.path } else { Join-Path $source.path $entry.relativePath }
             Assert-DataSafeNoReparsePath $sourcePath

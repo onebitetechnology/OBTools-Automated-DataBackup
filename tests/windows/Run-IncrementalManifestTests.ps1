@@ -33,6 +33,40 @@ function New-FixtureManifest {
   }
 }
 
+Test-Case 'public comparison validates both raw inputs again after a successful call' {
+  $old = New-FixtureManifest; $new = New-FixtureManifest
+  Assert-True ((Compare-DataSafeManifests $old $new).UnchangedCount -eq 1) 'Expected matching fixtures.'
+  $old.entries[0].sha256 = 'bad'
+  Assert-Throws { Compare-DataSafeManifests $old $new } 'hash'
+  $new.entries[0].relativePath = '../escape'
+  Assert-Throws { Compare-DataSafeManifests $null $new } 'path|segment|traversal'
+}
+Test-Case 'normalized comparison keeps ordered groups, case changes, errors and totals' {
+  $old = New-FixtureManifest
+  foreach ($name in 'z.txt','keep.txt','a.txt','meta.txt') {
+    $entry = (New-FixtureManifest).entries[0]
+    $entry.relativePath = $name
+    $entry.versionLocation = 'Latest Backup/Documents/' + $name
+    $old.entries += $entry
+  }
+  $new = ConvertTo-DataSafeValidatedManifest $old
+  $new.entries = @($new.entries[3],$new.entries[1],$new.entries[2])
+  $new.entries[0].relativePath = 'Report.txt'
+  $new.entries[0].versionLocation = 'Latest Backup/Documents/Report.txt'
+  $new.entries[2].attributes = 34
+  $failed = New-FixtureManifest
+  $failed.entries = @()
+  $failed.sourceErrors = @([PSCustomObject]@{sourceId='documents';path='C:\Source';message='offline'})
+  foreach ($pair in @(@{Before=$null;After=$old},@{Before=$old;After=$new},@{Before=$old;After=$failed})) {
+    $raw = Compare-DataSafeManifests $pair.Before $pair.After
+    $before = if ($null -ne $pair.Before) { ConvertTo-DataSafeValidatedManifest $pair.Before }
+    $normalized = Compare-DataSafeNormalizedManifests $before (ConvertTo-DataSafeValidatedManifest $pair.After)
+    Assert-True ((ConvertTo-Json $raw -Depth 12 -Compress) -ceq (ConvertTo-Json $normalized -Depth 12 -Compress)) 'Ordered comparison differs.'
+  }
+  $diff = Compare-DataSafeManifests $old $new
+  Assert-True (($diff.Deleted.relativePath -join '|') -ceq 'a.txt|z.txt' -and $diff.DeletedBytes -eq 6) 'Deletion order changed.'
+  Assert-True ($diff.ContentChanged[0].relativePath -ceq 'Report.txt' -and $diff.MetadataChanged[0].relativePath -ceq 'meta.txt' -and $diff.Unchanged[0].relativePath -ceq 'keep.txt') 'Case, metadata or unchanged classification changed.'
+}
 Test-Case 'destination relocation with identical bytes requires staged replacement not metadata' {
   $old = New-FixtureManifest; $new = New-FixtureManifest
   $new.sources[0].relativeDestination = 'Relocated'
