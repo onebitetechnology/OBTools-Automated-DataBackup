@@ -677,8 +677,15 @@ test('persistent dashboard support works without a toast, even after reconnect, 
   await h.node('overdue-help').click();
   assert.equal(h.node('support-dialog').open,true);
   assert.deepEqual(h.calls,[]);
-  h.run('state.health.issues=[]; renderStatus()');
-  assert.equal(h.node('overdue-warning').hidden,false);
+  await h.node('support-dialog').listeners.cancel({preventDefault(){}});
+  for (const issues of [['late'], []]) {
+    h.run(`state.health.issues=${JSON.stringify(issues)}; renderStatus()`);
+    assert.equal(h.node('overdue-warning').hidden,false);
+    assert.match(h.node('overdue-message').textContent,/overdue.*verification is pending/i);
+    assert.doesNotMatch(h.node('overdue-message').textContent,/reconnect|try again automatically/i);
+  }
+  await h.node('overdue-help').click();
+  assert.equal(h.node('support-dialog').open,true);
   h.run('state.health.enabled=false; renderStatus()');
   assert.equal(h.node('overdue-warning').hidden,true);
   h.run('state.health.enabled=true; state.health.overdueIncident=null; renderStatus()');

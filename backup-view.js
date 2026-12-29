@@ -144,7 +144,10 @@
       never: "Run a manual backup to verify your files.",
       missed: "The scheduled backup was not confirmed. Run a backup now."
     };
-    const action = Object.hasOwn(actions, reason) ? actions[reason] : "Get help checking your backup.";
+    // The incident outlives its blocker until verified recovery.
+    const pending = Array.isArray(health.issues) && !health.issues.includes(reason);
+    const action = pending ? "Verification is pending. Leave this PC on and signed in." :
+      Object.hasOwn(actions, reason) ? actions[reason] : "Get help checking your backup.";
     const due = formatDisplayTime(dueAt, dueAt === health.dueAt ? health.dueOffset : undefined, offsets);
     const last = formatDisplayTime(lastVerifiedAt, lastVerifiedAt === health.lastSuccessAt ? health.verifiedOffset : undefined, offsets);
     return {message:"Your backup is overdue. " + action,
