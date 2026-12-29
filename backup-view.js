@@ -82,21 +82,38 @@
     return ` ${c.files} ${c.files === 1 ? "file" : "files"} checked: ${c.added} added, ${moves}${c.contentChanged} content changed, ${c.metadataChanged} metadata only, ${c.unchanged} unchanged.${deletions} ${formatBackupBytes(attempt.copyBytes)} copied.`;
   }
 
-  function localTime(value, offsetMinutes) {
-    if (!value) return "";
-    const date = new Date(value);
-    const options = { dateStyle: "medium", timeStyle: "short" };
-    // Windows may know a local time zone that Electron's ICU does not.
-    if (Number.isInteger(offsetMinutes) && Math.abs(offsetMinutes) <= 840) {
-      date.setTime(date.getTime() + offsetMinutes * 60000);
-      options.timeZone = "UTC";
-    }
-    return Number.isFinite(date.getTime())
-      ? new Intl.DateTimeFormat(undefined, options).format(date)
-      : "";
+  const validOffset = n => Number.isInteger(n) && Math.abs(n) <= 840;
+  const displayDate = new Intl.DateTimeFormat("en-US", {dateStyle:"medium", timeStyle:"medium", timeZone:"UTC"});
+  const recoveryDate = new Intl.DateTimeFormat("en-US", {dateStyle:"long", timeStyle:"short", timeZone:"UTC"});
+
+  function displayEpoch(value) {
+    const ms = typeof value === "string" && /(?:Z|[+-]\d\d:\d\d)$/i.test(value) ? Date.parse(value) : value;
+    return Number.isSafeInteger(ms) && ms >= -62135596800000 && ms <= 253402300799999 ? ms : NaN;
   }
 
-  function projectHealth(health, attempt) {
+  function formatDisplayTime(value, offsetMinutes, offsets, formatter = displayDate) {
+    const ms = displayEpoch(value);
+    if (!Number.isFinite(ms)) return "";
+    const offset = validOffset(offsetMinutes) ? offsetMinutes : offsets?.[ms];
+    return validOffset(offset) ? formatter.format(ms + offset * 60000) : formatter.format(ms) + " UTC";
+  }
+
+  async function requestDisplayOffsets(desktop, times) {
+    const offsets = {};
+    if (!desktop?.displayOffsets) return offsets;
+    const batch = [...new Set(times.filter(Number.isFinite))];
+    for (let i = 0; i < batch.length; i += 128) {
+      const slice = batch.slice(i, i + 128);
+      try {
+        const reply = await desktop.displayOffsets(slice);
+        for (const ms of slice) if (validOffset(reply?.[ms])) offsets[ms] = reply[ms];
+      } catch { /* Keep labeled UTC for this batch. */ }
+    }
+    return offsets;
+  }
+
+  function projectHealth(health, attempt, offsets) {
+    const localTime = (value, offset) => formatDisplayTime(value, offset, offsets);
     const {level, issues, title, action, lastSuccessAt, dueAt} = health;
     const tone = ["red", "critical", "error"].includes(level) ? "error" : ["info","good"].includes(level) ? "good" : "warning";
     const late = issues.includes("late") ? ` Overdue since ${localTime(dueAt,health.dueOffset) || "the missed backup"}.` : "";
@@ -110,7 +127,8 @@
     return current?.connection === "connected" && (!v2 || current.volumeMatch === true) && !current.lastKnown && current.state !== "invalid";
   }
 
-  function projectBackupView({ config, catalog, lastAttempt, activeOperation, meta, health, now = Date.now() } = {}) {
+  function projectBackupView({ config, catalog, lastAttempt, activeOperation, meta, health, displayOffsets, now = Date.now() } = {}) {
+    const localTime = (value, offset) => formatDisplayTime(value, offset, displayOffsets);
     const backupFormatVersion = format(config);
     const destinationId = config?.destination?.id;
     const valid = catalog?.schema === "datasafe.app-catalog" && catalog.formatVersion === 1 && catalog.destinationId === destinationId && catalog.backupFormatVersion === backupFormatVersion;
@@ -251,7 +269,7 @@
       limitations: "Verify, assisted restore and automatic retention are unavailable for incremental beta. Browse ordinary files to recover them; full point-in-time restore, migration and deletion approval are not included."
     };
   }
-  function projectOneDriveSetup(cloud, now = Date.now()) {
+  function projectOneDriveSetup(cloud, now = Date.now(), offsets) {
     const failed = cloud?.outcome === "failed";
     const data = failed ? cloud.previous : cloud;
     const time = typeof data?.checkedAt === "string" ? Date.parse(data.checkedAt) : NaN;
@@ -292,7 +310,7 @@
         message = "OneDrive is running. Desktop and Documents are in OneDrive.";
       }
     }
-    const date = valid ? new Date(time).toLocaleString() : "";
+    const date = valid ? formatDisplayTime(time, undefined, offsets) : "";
     if (failed) return {
       title: "OneDrive setup could not be checked", message: valid ? "Earlier result: " + message : message,
       checkedLabel: valid ? "Previous check: " + date : "", action: "Retry the check or get help.", tone: "error"
@@ -300,5 +318,6 @@
     return { title: tone === "success" ? "OneDrive setup checked" : "Review OneDrive setup",
       message, checkedLabel: "Checked: " + date, action, tone };
   }
-  return { projectBackupView, projectBackupProgress, formatBackupBytes, projectHealth, driveConnected, projectOneDriveSetup };
+  return { projectBackupView, projectBackupProgress, formatBackupBytes, projectHealth, driveConnected, projectOneDriveSetup,
+    formatDisplayTime, displayEpoch, validOffset, recoveryDate, requestDisplayOffsets };
 });

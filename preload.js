@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("onebiteDesktop", {
   getState: () => ipcRenderer.invoke("state:get"),
+  displayOffsets: times => ipcRenderer.invoke("display:offsets", times),
   getHealth: () => ipcRenderer.invoke("health:get"),
   previewReplacement: letter => ipcRenderer.invoke("replacement:preview", letter),
   confirmReplacement: ({reviewId, confirmedDestination, confirmedLimitations}) =>

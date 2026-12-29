@@ -1,11 +1,32 @@
 param(
-    [ValidateSet('Inspect','Install','Remove')][string]$Action = 'Inspect',
-    [Parameter(Mandatory)][string]$Executable,
+    [ValidateSet('Inspect','Install','Remove','DisplayOffsets')][string]$Action = 'Inspect',
+    [string]$Executable, [string]$EpochMs,
     [string]$ConfigPath, [string]$StatusPath,
     [long]$AfterMs, [string]$LocalTime, [string]$Weekday='daily',
     [long]$VerifiedMs, [long]$AttemptMs
 )
 $ErrorActionPreference = 'Stop'
+
+function Get-DisplayOffsets([string]$Batch,[TimeZoneInfo]$Zone) {
+    $times = $Batch.Split(',')
+    if ($times.Count -gt 128) { throw 'Too many display dates.' }
+    $offsets = @{}
+    foreach ($time in $times) {
+        if ($time -cnotmatch '^-?(0|[1-9][0-9]{0,14})$') { throw 'Invalid display date.' }
+        if (!$offsets.ContainsKey($time)) {
+            $instant = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$time)
+            $offsets[$time] = [int]$Zone.GetUtcOffset($instant).TotalMinutes
+        }
+    }
+    return $offsets
+}
+
+if ($Action -eq 'DisplayOffsets') {
+    $offsets = Get-DisplayOffsets $EpochMs ([TimeZoneInfo]::Local)
+    '__OB_RESULT__:' + ($offsets | ConvertTo-Json -Compress)
+    return
+}
+if (!$Executable) { throw 'Executable required for task operations.' }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
 $name = "DataSafe-Health-$sid"
@@ -128,6 +149,8 @@ $response = @{verified=$verified}
 if ($Action -eq 'Inspect' -and $LocalTime) {
     $zone = [TimeZoneInfo]::Local
     $clock = Get-BackupCalendar $AfterMs ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) $LocalTime $Weekday $zone
+    $clock.verifiedMs = $VerifiedMs
+    $clock.attemptMs = $AttemptMs
     $clock.verifiedOffset = [int]$zone.GetUtcOffset([DateTimeOffset]::FromUnixTimeMilliseconds($VerifiedMs)).TotalMinutes
     $clock.attemptOffset = [int]$zone.GetUtcOffset([DateTimeOffset]::FromUnixTimeMilliseconds($AttemptMs)).TotalMinutes
     $response.calendar = $clock

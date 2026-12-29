@@ -262,7 +262,9 @@ function assessHealth(input) {
     input.status !== undefined && clean != null && !input.catalog?.inspectionFailed && !checkRepository(input,false);
   return { issues: [...issues], title, action, message: title + '.' + elapsed + ' ' + action + ' Get help in DataSafe.',
     ...(scheduleMismatchOnly ? {scheduleMismatchOnly} : {}),
-    dueOffset:clock?.dueOffset, verifiedOffset:clock?.verifiedOffset, attemptOffset:clock?.attemptOffset,
+    dueOffset:clock?.dueAt === dueAt ? clock?.dueOffset : undefined,
+    verifiedOffset:clean != null && clock?.verifiedMs === clean ? clock.verifiedOffset : undefined,
+    attemptOffset:clock?.attemptMs === Date.parse(input.lastAttempt?.attemptedAt) ? clock.attemptOffset : undefined,
     level, lastSuccessAt: iso(clean), dueAt: iso(dueAt), slotId: slotId ?? null,
     notificationKey, notificationReceipts };
 }

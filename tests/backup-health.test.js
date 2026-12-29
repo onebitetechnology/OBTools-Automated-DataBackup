@@ -23,6 +23,17 @@ function fixture(now = due) {
         computerId: 'pc', folderName: 'repo', state: 'committed', currentTransactionId: 'tx', currentManifestId: 'm' }] } };
 }
 
+test('calendar offsets cannot be reused for different verification or attempt instants',()=>{
+  const input=fixture();
+  input.taskState.calendar={dueAt:due,dueOffset:-300,slotId:'2026-01-05T09:00',
+    verifiedMs:1,verifiedOffset:-300,attemptMs:2,attemptOffset:-240};
+  const health=assessHealth(input);
+  assert.equal(health.verifiedOffset,undefined);
+  assert.equal(health.attemptOffset,undefined);
+  input.taskState.calendar.verifiedMs=Date.parse(input.lastClean.verifiedAt);
+  assert.equal(assessHealth(input).verifiedOffset,-300);
+});
+
 test('replacement cutoff wins even when a due enrollment is still present',()=>{
   const input=fixture();
   input.replacement={previousId:'disk'};

@@ -1,6 +1,7 @@
 "use strict";
 
 function createRecoveryView({document, desktop, getHelp}) {
+  const dates = typeof module === "object" ? require("./backup-view") : window.DataSafeBackupView;
   const dialog = document.getElementById("recovery-dialog");
   const routes = {
     latest: "Restore files or folders",
@@ -109,7 +110,16 @@ function createRecoveryView({document, desktop, getHelp}) {
   }
 
   async function request(call) {
-    try { return await call(); }
+    try {
+      const reply = await call();
+      const items = reply?.pcs || reply?.rows || reply?.destinations;
+      if (reply?.ok && Array.isArray(items)) {
+        const missing = items.filter(item => !dates.validOffset(labelOffset(item)));
+        const offsets = await dates.requestDisplayOffsets(desktop, missing.map(item => dates.displayEpoch(item.createdUtc)));
+        for (const item of missing) displayTimes.set(item, offsets);
+      }
+      return reply;
+    }
     catch { return {ok:false, code:"unavailable"}; }
   }
 
@@ -190,19 +200,18 @@ function createRecoveryView({document, desktop, getHelp}) {
     return readable + " " + ["bytes","KB","MB","GB","TB"][unit] + " (" + exact + ")";
   }
 
-  const dateOptions = {dateStyle:"long", timeStyle:"short"};
-  const localDate = new Intl.DateTimeFormat("en-US", dateOptions);
-  const windowsDate = new Intl.DateTimeFormat("en-US", {...dateOptions, timeZone:"UTC"});
-  function savedDate(item) {
-    const time = Date.parse(item.createdUtc);
-    if (!Number.isFinite(time)) return item.localLabel;
+  const displayTimes = new WeakMap();
+  function labelOffset(item) {
     // Windows supplies the offset at this backup instant, which can differ from Electron's.
     const match = /^\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2} UTC([+-])(\d{2})([0-5]\d)$/.exec(item.localLabel);
     if (match) {
       const minutes = Number(match[2]) * 60 + Number(match[3]);
-      if (minutes <= 840) return windowsDate.format(time + (match[1] === "-" ? -minutes : minutes) * 60000);
+      if (minutes <= 840) return match[1] === "-" ? -minutes : minutes;
     }
-    return localDate.format(time);
+  }
+
+  function savedDate(item) {
+    return dates.formatDisplayTime(item.createdUtc, labelOffset(item), displayTimes.get(item), dates.recoveryDate) || item.localLabel;
   }
 
   function describe(row) {

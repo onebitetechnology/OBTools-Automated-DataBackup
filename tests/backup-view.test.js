@@ -28,7 +28,7 @@ test('cloudSetupPresentation renders only verified local observations and action
   const good = project(setup);
   assert.match(good.message,/running.*Desktop and Documents are in OneDrive/i);
   assert.match(good.action,/cloud icon.*Windows clock/i);
-  assert.ok(good.checkedLabel.includes(new Date(setup.checkedAt).toLocaleString()));
+  assert.match(good.checkedLabel,/12:34:00 PM UTC/);
   for (const [change,step] of [
     [{installation:'absent'},/installation/i], [{running:false},/Start OneDrive/i],
     [{accountConfigured:false},/account/i], [{desktop:'unknown'},/Desktop/],
@@ -42,6 +42,62 @@ test('cloudSetupPresentation renders only verified local observations and action
   assert.match(failed.title,/could not/i);
   assert.match(failed.checkedLabel,/previous/i);
   assert.match(failed.message,/earlier|previous/i);
+});
+
+test('albertaClock uses per-instant Windows rules, including earlier OneDrive results',()=>{
+  const checkedAt='2026-12-28T15:18:16.797Z', now=Date.parse(checkedAt);
+  assert.match(view.formatDisplayTime(checkedAt,-360),/9:18:16 AM$/);
+  assert.match(view.formatDisplayTime(checkedAt,330),/8:48:16 PM$/);
+  for (const bad of [undefined,841,-841,1.5,'60']) assert.match(view.formatDisplayTime(checkedAt,bad),/3:18:16 PM UTC$/);
+  for (const bad of [null,'','oops','18:37']) assert.equal(view.formatDisplayTime(bad,-360),'');
+  const previous={...setup,checkedAt};
+  const result=view.projectOneDriveSetup({outcome:'failed',previous},now,{[now]:-360});
+  assert.match(result.checkedLabel,/Previous check: .*9:18:16 AM$/);
+  assert.doesNotMatch(result.checkedLabel,/8:18/);
+});
+
+test('late display replies cannot replace newer OneDrive evidence on the dashboard or dialog',async()=>{
+  const h=renderer(); await settle();
+  const pending=[];
+  h.api.displayOffsets=times=>new Promise(resolve=>pending.push(offset=>resolve(Object.fromEntries(times.map(ms=>[ms,offset])))));
+  h.context.firstCloud=setup;
+  h.run('state.status.cloud=firstCloud; renderStatus(); renderOneDriveSetup(true)');
+  await settle();
+  h.run("state.status.cloud={...firstCloud,checkedAt:'2025-07-09T15:18:16.797Z'}; renderStatus(); renderOneDriveSetup(true)");
+  await settle();
+  assert.equal(pending.length,2);
+  pending[1](-360); await settle();
+  pending[0](-420); await settle();
+  assert.match(h.node('cloud-checked').textContent,/9:18:16 AM$/);
+  assert.equal(h.node('result-modal-list').children[0].textContent,h.node('cloud-checked').textContent);
+  assert.equal(h.run("formatTimeOfDay('18:37')"),'6:37 PM');
+});
+
+test('legacy dates and previous OneDrive evidence share a batch, wall times stay literal',async()=>{
+  const f=fixture(), checkedAt='2025-07-09T15:18:16.797Z';
+  delete f.config.destination.backupFormatVersion;
+  f.catalog=null;
+  f.config.terms.acceptedAt=checkedAt;
+  f.status.lastBackupAt='2025-07-09T08:18:16.7970000-07:00';
+  f.status.cloud={outcome:'failed',previous:{...setup,checkedAt}};
+  const h=renderer(f), batches=[];
+  h.api.displayOffsets=async times=>{batches.push([...times]);return {[Date.parse(checkedAt)]:-360};};
+  await settle();
+  h.run('renderOneDriveSetup(true)');
+  assert.deepEqual(batches,[[Date.parse(checkedAt)]]);
+  assert.match(h.node('last-backup').textContent,/9:18:16 AM$/);
+  assert.match(h.node('settings-terms-status').textContent,/9:18:16 AM/);
+  assert.match(h.node('result-modal-list').children[0].textContent,/Previous check: .*9:18:16 AM$/);
+  assert.match(h.run("formatSnapshotLabel('2025-07-09_15-18-16')"),/3:18/);
+});
+
+test('Windows offsets on warnings take priority over the fallback batch',()=>{
+  const ms=Date.parse('2026-12-28T15:18:16.797Z');
+  const health={issues:['late'],dueAt:ms,dueOffset:-360,lastSuccessAt:ms,verifiedOffset:-360};
+  const warning=view.projectHealth(health,{outcome:'failed',attemptedAt:ms},{[ms]:-420});
+  assert.match(warning.message,/9:18:16 AM/);
+  assert.match(warning.last,/9:18:16 AM/);
+  assert.match(warning.attempt,/8:18:16 AM/);
 });
 
 test('legacy weekly settings are never saved by OneDrive check or Retry',async()=>{
@@ -1042,11 +1098,9 @@ test('dashboard shows a local creation time and never invents a completion', asy
   const f = fixture(), repo = f.catalog.repositories[0];
   repo.backupCreatedAt = '2026-12-18T00:30:07.6502626Z';
   const h = renderer(f); await settle();
-  const local = new Intl.DateTimeFormat(undefined, { dateStyle:'medium', timeStyle:'short' }).format(new Date(repo.backupCreatedAt));
-  assert.equal(h.node('last-backup').textContent, 'Backup created: ' + local);
+  assert.match(h.node('last-backup').textContent, /^Backup created: .*12:30:07 AM UTC$/);
   repo.createdOffsetMinutes = -360;
-  const windowsTime = new Intl.DateTimeFormat(undefined, { dateStyle:'medium', timeStyle:'short', timeZone:'UTC' }).format(new Date('2026-12-17T18:30:07Z'));
-  assert.equal(view.projectBackupView(f).backupTimeLabel, 'Backup created: ' + windowsTime);
+  assert.match(view.projectBackupView(f).backupTimeLabel,/6:30:07 PM$/);
   repo.committedAt = '2026-12-18T00:35:00Z';
   assert.match(view.projectBackupView(f).backupTimeLabel, /^Completed: .*2026/);
   repo.committedAt = repo.backupCreatedAt = 'invalid';

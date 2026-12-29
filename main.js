@@ -1789,6 +1789,7 @@ function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
       launched = Date.now();
       const child = spawn(shellPath, args, {
         cwd: SHELL_WORK_DIR,
+        timeout: options.timeout,
         windowsHide: true
       });
 
@@ -2532,6 +2533,21 @@ healthHandler('health:enable', ({reviewId, schedule}) => {
 }, 'Could not confirm setup. Review your choices and check the Windows task.');
 healthHandler('health:disable', () => backupController.disable(),
   'Could not verify removal of the Windows task. Check Settings and get help.');
+
+ipcMain.handle("display:offsets", async (_event, times) => {
+  if (process.platform !== "win32" || !Array.isArray(times) || !times.length || times.length > 128) return {};
+  const batch = [...new Set(times)];
+  if (!batch.every(ms => Number.isSafeInteger(ms) && ms >= -62135596800000 && ms <= 253402300799999)) return {};
+  const result = await runPowerShell("manage-health-task.ps1",
+    ["-Action", "DisplayOffsets", "-EpochMs", batch.join(",")], { timeout: 5000, onProgress: () => {} });
+  if (!result.ok || !result.data || typeof result.data !== "object" || Array.isArray(result.data)) return {};
+  const offsets = {};
+  for (const ms of batch) {
+    const minutes = result.data[ms];
+    if (Number.isInteger(minutes) && Math.abs(minutes) <= 840) offsets[ms] = minutes;
+  }
+  return offsets;
+});
 
 ipcMain.handle("state:get", async () => {
   // Reopening mid-backup must neither wait for the worker nor rewrite its inputs.

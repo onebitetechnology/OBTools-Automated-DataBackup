@@ -184,20 +184,21 @@ test('Windows offsets override the renderer per backup in computer, history, sea
   assert.match(h.text(),/July 20, 2026 at 12:10 AM/);
 });
 
-test('missing and invalid Windows offsets fall back to renderer time',async()=>{
-  const createdUtc=new Date(2026,11,18,9,52,45).toISOString();
+test('missing and invalid Windows offsets fall back to labeled UTC',async()=>{
+  const createdUtc='2026-12-18T09:52:45Z';
   const labels=[undefined,'2026-12-18 09-52-45 UTC+1401','2026-12-18 09-52-45 UTC-0560'];
   const h=fixture({listRecovery:async()=>({ok:true,rows:labels.map((localLabel,i)=>({
     ...row,entryId:String(i),createdUtc,localLabel
   }))})});
   await h.click('Recover an earlier version');
   await h.click('Office · PC 1 · Yesterday');
-  assert.equal(h.text().match(/December 18, 2026 at 9:52 AM/g)?.length,labels.length);
+  assert.equal(h.text().match(/December 18, 2026 at 9:52 AM UTC/g)?.length,labels.length);
 });
 
 test('computer and saved version use local calendar dates instead of storage names',async()=>{
-  const stamp={createdUtc:new Date(2026,11,18,9,52,45).toISOString(),localLabel:'raw timestamp'};
+  const stamp={createdUtc:'2026-12-18T15:52:45Z',localLabel:'raw timestamp'};
   const h=fixture({
+    displayOffsets:async times=>({[times[0]]:-360}),
     chooseRecoveryDrive:async()=>({ok:true,sessionId:'session',pcs:[{pcId:'1',name:'Office',state:'ready',issues:[],...stamp}]}),
     listRecovery:async()=>({ok:true,rows:[{...row,...stamp}]})
   });

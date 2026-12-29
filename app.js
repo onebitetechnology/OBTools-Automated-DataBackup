@@ -418,24 +418,51 @@ function normalizeDayOfWeek(value) {
   return DAY_NAMES.includes(value) ? value : "Monday";
 }
 
+let displayedDates, refreshDialogDate;
+function requestStatusDates() {
+  if (!window.onebiteDesktop?.displayOffsets) return;
+  const {displayEpoch, validOffset, requestDisplayOffsets} = window.DataSafeBackupView;
+  const {status, health, catalog, config, lastAttempt} = state;
+  const times = new Set();
+  const include = (value, offset) => {
+    const ms = displayEpoch(value);
+    if (Number.isFinite(ms) && !validOffset(offset)) times.add(ms);
+  };
+  const cloud = status.cloud;
+  include(cloud?.outcome === "failed" ? cloud.previous?.checkedAt : cloud?.checkedAt);
+  include(config?.terms?.acceptedAt);
+  if (!health && !isIncremental()) include(status.lastBackupAt);
+  include(health?.lastSuccessAt, health?.verifiedOffset);
+  include(health?.dueAt, health?.dueOffset);
+  include(isIncremental() ? lastAttempt?.attemptedAt : status.lastBackupAttemptAt, health?.attemptOffset);
+  for (const repo of catalog?.repositories || []) {
+    if (!repo.ownedByCurrentComputer) continue;
+    if (Number.isFinite(displayEpoch(repo.committedAt))) include(repo.committedAt);
+    else include(repo.backupCreatedAt, repo.createdOffsetMinutes);
+  }
+  for (const drive of config?.knownDestinations || []) {
+    const clean = status.rememberedBackups?.find(item => item.id === drive.id);
+    include(clean ? clean.verifiedAt : drive.lastSnapshotAt);
+  }
+  // A response can supply offsets only for the current set of instants.
+  // Re-project current evidence; never restore the requesting status object.
+  const key = [...times].join(",");
+  if (displayedDates?.key === key && displayedDates.expires > Date.now()) return;
+  const request = displayedDates = {key, expires:Infinity};
+  requestDisplayOffsets(window.onebiteDesktop, [...times]).then(offsets => {
+    if (request !== displayedDates) return;
+    request.expires = Date.now() + 60000;
+    const hadOffsets = Object.keys(state.displayOffsets || {}).length > 0;
+    state.displayOffsets = offsets;
+    if (!hadOffsets && !Object.keys(offsets).length) return;
+    renderStatus();
+    renderTermsReview();
+    refreshDialogDate?.();
+  });
+}
+
 function formatDate(value) {
-  if (!value) {
-    return "Never";
-  }
-
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) {
-    return String(value);
-  }
-
-  return new Intl.DateTimeFormat(undefined, {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true
-  }).format(parsed);
+  return window.DataSafeBackupView.formatDisplayTime(value, undefined, state.displayOffsets) || (value ? "Time unavailable" : "Never");
 }
 
 function formatSnapshotLabel(snapshotName) {
@@ -445,12 +472,14 @@ function formatSnapshotLabel(snapshotName) {
   }
 
   const [, year, month, day, hour, minute, second] = match;
-  const parsed = new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
+  // Legacy filenames already contain wall-clock fields, not UTC instants.
+  const parsed = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second)));
   if (Number.isNaN(parsed.getTime())) {
     return String(snapshotName || "");
   }
 
   return new Intl.DateTimeFormat(undefined, {
+    timeZone: "UTC",
     month: "short",
     day: "numeric",
     year: "numeric",
@@ -913,6 +942,7 @@ function backupErrorSummary(diagnostic, setup = false) {
 }
 
 function showResultModal({ title, message, diagnostic = "", list = [], secondaryAction = null, hideClose = false, closeLabel = "Close", progress = null }) {
+  refreshDialogDate = null;
   el.resultDetails.open = false;
   el.resultDetails.hidden = !diagnostic || diagnostic === message;
   el.resultDiagnostic.textContent = el.resultDetails.hidden ? "" : diagnostic;
@@ -953,6 +983,7 @@ function showResultModal({ title, message, diagnostic = "", list = [], secondary
 }
 
 function closeResultModal() {
+  refreshDialogDate = null;
   el.resultModal.hidden = true;
   renderResultProgress(null);
   setTimeout(() => {
@@ -2515,6 +2546,7 @@ async function openBackupLocation(computerId, locationId) {
 
 let checkedLabelTimer;
 function renderStatus() {
+  requestStatusDates();
   const projected = isIncremental() ? backupView() : null;
   clearTimeout(checkedLabelTimer);
   if (projected?.justNowUntil) {
@@ -2522,7 +2554,7 @@ function renderStatus() {
   }
   const health = state.health;
   const attempt = projected ? state.lastAttempt : {outcome:state.status.lastBackupResult, attemptedAt:state.status.lastBackupAttemptAt};
-  const summary = health ? window.DataSafeBackupView.projectHealth(health, attempt) : projected || protectionSummary(state.status);
+  const summary = health ? window.DataSafeBackupView.projectHealth(health, attempt, state.displayOffsets) : projected || protectionSummary(state.status);
   if (projected?.tone === "good" && health && summary.tone === "good" && attempt?.outcome === "committed") {
     summary.message = projected.message + " " + summary.message;
   }
@@ -2883,10 +2915,7 @@ function renderTermsReview() {
     return;
   }
 
-  const acceptedAt = new Date(terms.acceptedAt);
-  const acceptedLabel = Number.isNaN(acceptedAt.getTime())
-    ? "an unknown date"
-    : acceptedAt.toLocaleString();
+  const acceptedLabel = window.DataSafeBackupView.formatDisplayTime(terms.acceptedAt, undefined, state.displayOffsets) || "an unknown date";
   el.settingsTermsStatus.textContent = `Version ${terms.acceptedVersion} accepted on ${acceptedLabel}.`;
 }
 
@@ -3428,6 +3457,13 @@ async function invokeAction(path, options = {}) {
       if (isIncremental()) {
         const view = backupView();
         showResultModal({ title: view.title, message: view.unchanged ? view.message + " " + view.backupTimeLabel : view.message });
+        if (view.unchanged) {
+          const attempt = state.lastAttempt;
+          refreshDialogDate = () => {
+            const current = backupView();
+            if (attempt === state.lastAttempt && current.unchanged) el.resultModalMessage.textContent = current.message + " " + current.backupTimeLabel;
+          };
+        }
         return;
       }
       const success = state.status.lastBackupResult === "success";
@@ -3830,7 +3866,7 @@ async function openOneDrive() {
 
 function renderOneDriveSetup(dialog = false) {
   const cloud = state.status.cloud;
-  const { title, message, checkedLabel, action, tone } = window.DataSafeBackupView.projectOneDriveSetup(cloud);
+  const { title, message, checkedLabel, action, tone } = window.DataSafeBackupView.projectOneDriveSetup(cloud, Date.now(), state.displayOffsets);
   const canOpen = Boolean(checkedLabel && tone !== "error" && cloud.installation !== "absent" && window.onebiteDesktop?.openOneDrive);
   el.cloudHealthLabel.textContent = title;
   el.cloudSummary.textContent = message;
@@ -3848,6 +3884,9 @@ function renderOneDriveSetup(dialog = false) {
         ? { label: "Retry", onClick: () => { closeResultModal(); return checkOneDriveSetup(); } }
         : canOpen ? { label: "Open OneDrive", onClick: openOneDrive } : null
     });
+    if (checkedLabel) refreshDialogDate = () => {
+      if (cloud === state.status.cloud) el.resultModalList.children[0].textContent = el.cloudChecked.textContent;
+    };
   }
 }
 

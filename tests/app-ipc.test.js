@@ -8,6 +8,21 @@ const { EventEmitter } = require('node:events');
 const { createRequire } = require('node:module');
 const crypto = require('node:crypto');
 const mainPath = path.resolve(__dirname, '../main.js');
+test('displayOffsets limits and deduplicates dates and validates returned minutes',async t=>{
+  const h=harness(t);
+  const display=times=>h.invoke('display:offsets',times);
+  for(const invalid of [[1.5],['1'],[253402300800000],[-62135596800001],Array(129).fill(0),null,[]])
+    assert.deepEqual(Object.keys(await display(invalid)),[]);
+  assert.equal(h.calls.length,0);
+  h.context.offsets={1:-360,2:841,3:'60',4:0.1,5:100};
+  assert.deepEqual({...await display([1,1,2,3,4])},{1:-360});
+  assert.equal(h.calls.length,1);
+  const {args,options}=h.calls[0];
+  assert.ok(options.timeout>0 && options.timeout<=10000);
+  assert.equal(args[args.indexOf('-Action')+1],'DisplayOffsets');
+  assert.equal(args[args.indexOf('-EpochMs')+1],'1,2,3,4');
+});
+
 test('a delayed support response cannot replace a newer preview',async t=>{
   const h=harness(t);
   const hold=h.hold('inspect-backup-catalog.ps1');
@@ -50,7 +65,7 @@ function harness(t, v2 = true) {
     BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: (channel, payload) => events.push({ channel, payload }) } }] },
     ipcMain: { handle: (name, fn) => handlers.set(name, fn) }, shell: { openPath: async p => { opens.push(p); return ''; } }, Menu: {}, Notification: {}, Tray: function() {}, dialog: {} };
   let resolveError = null, held = null;
-  const spawn = (_exe, args) => {
+  const spawn = (_exe, args, options) => {
     if (args.includes('-RequestPath')) {
       const file = args[args.indexOf('-RequestPath')+1];
       calls.push({file, request:JSON.parse(fs.readFileSync(file,'utf8')), args});
@@ -64,7 +79,7 @@ function harness(t, v2 = true) {
       return child;
     }
     const script = path.basename(args[args.indexOf('-File') + 1]); const supplied = args[args.indexOf('-ConfigPath') + 1]; const c = JSON.parse(fs.readFileSync(supplied, 'utf8')); const action = args[args.indexOf('-Action') + 1];
-    calls.push({ script, supplied, config: c, args, identityAdjacent: fs.existsSync(path.join(path.dirname(supplied), 'incremental-computer-id.json')) });
+    calls.push({ script, supplied, config: c, args, options, identityAdjacent: fs.existsSync(path.join(path.dirname(supplied), 'incremental-computer-id.json')) });
     const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
     queueMicrotask(async () => {
       if (held?.script === script) { held.started(); await held.gate; }
@@ -76,7 +91,8 @@ function harness(t, v2 = true) {
         return;
       }
       let data, code = 0;
-      if (script === 'manage-beta-test-tasks.ps1') data = { confirmedPaused: action === 'Pause', tasks: [], warnings: [] };
+      if (action==='DisplayOffsets') data=context.offsets;
+      else if (script === 'manage-beta-test-tasks.ps1') data = { confirmedPaused: action === 'Pause', tasks: [], warnings: [] };
       else if (action === 'InspectReplacement') data = { label:'USB', segment:'Catalog PC', fileSystem:'NTFS',
         capacityBytes:1e10, freeBytes:8e9, requiredBytes:6e9, sourceDigest:'d'.repeat(64), volumeUniqueId:'volume-B',
         catalog:{schema:'datasafe.app-catalog', formatVersion:1, destinationId:c.destination.id, connection:'connected',
