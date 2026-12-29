@@ -48,6 +48,20 @@ test('support IPC uses only the prepared recipient, never opens logs; tray reque
   vm.runInContext('healthRuntime.open=()=>{}; mainWindow={webContents:{isDestroyed:()=>false,isLoadingMainFrame:()=>false,send:s=>external.push(s)}}; contactSupportFromTray()',h.context);
   assert.equal(h.context.external[1],'support:show');
 });
+test('overdueSupport activation waits for renderer load and opens only support',async t=>{
+  const h=harness(t), contents=new EventEmitter(), calls=[];
+  Object.assign(contents,{isDestroyed:()=>false,isLoadingMainFrame:()=>false,getURL:()=>'',send:s=>calls.push(s)});
+  h.context.contents=contents;
+  await vm.runInContext(`
+    healthRuntime.open=()=>{mainWindow={webContents:contents}};
+    alerts.notify({overdueIncident:{reason:'offline'}});
+  `,h.context);
+  assert.deepEqual(calls,[]);
+  contents.emit('did-finish-load');
+  assert.deepEqual(calls,['support:show']);
+  assert.deepEqual(h.opens,[]);
+});
+
 const realRequire = createRequire(mainPath);
 const id = '22222222-2222-4222-8222-222222222222';
 const legacyId = '11111111-1111-4111-8111-111111111111';
@@ -63,7 +77,11 @@ function harness(t, v2 = true) {
   const handlers = new Map(), calls = [], opens = [], events = [];
   const electron = { app: { isPackaged: false, isReady: () => true, getPath: () => root, getVersion: () => '1.0.0-beta', setAppUserModelId() {}, disableHardwareAcceleration() {}, whenReady: () => new Promise(() => {}), on() {}, quit() {} },
     BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: (channel, payload) => events.push({ channel, payload }) } }] },
-    ipcMain: { handle: (name, fn) => handlers.set(name, fn) }, shell: { openPath: async p => { opens.push(p); return ''; } }, Menu: {}, Notification: {}, Tray: function() {}, dialog: {} };
+    ipcMain: { handle: (name, fn) => handlers.set(name, fn) }, shell: { openPath: async p => { opens.push(p); return ''; } }, Menu: {},
+    Notification: class extends EventEmitter {
+      static isSupported(){return Boolean(context.contents);}
+      show(){this.emit('show');this.emit('click');}
+    }, Tray: function() {}, dialog: {} };
   let resolveError = null, held = null;
   const spawn = (_exe, args, options) => {
     if (args.includes('-RequestPath')) {
@@ -139,6 +157,7 @@ function harness(t, v2 = true) {
     return exports;
   };
   context = vm.createContext({ require: localRequire, __dirname: path.dirname(mainPath), process: { platform: 'win32', env: { ...process.env, PUBLIC: root }, on() {} }, console, Buffer, setTimeout: () => 0, setInterval: () => ({ unref() {} }), clearInterval() {} });
+  context.clearTimeout=()=>{};
   vm.runInContext('globalThis.structuredClone = value => JSON.parse(JSON.stringify(value))', context);
   vm.runInContext(fs.readFileSync(mainPath, 'utf8'), context, { filename: mainPath });
   return { root, configPath, config, legacy, calls, opens, events, context, handlers,

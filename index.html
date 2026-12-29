@@ -53,6 +53,12 @@
           </div>
         </section>
 
+        <section class="panel" id="overdue-warning" aria-labelledby="overdue-message" hidden>
+          <p id="overdue-message" role="status"></p>
+          <p id="overdue-detail"></p>
+          <button id="overdue-help" class="secondary" type="button">Contact One Bite Technology</button>
+        </section>
+
         <section class="panel" id="replacement-guide" aria-labelledby="replacement-heading" hidden>
           <h2 id="replacement-heading" tabindex="-1">Backup drive</h2>
           <p id="replacement-message" role="status"></p>
@@ -349,7 +355,7 @@
                       <label>Weekly day<select id="automatic-day"><option>Monday</option><option>Tuesday</option><option>Wednesday</option><option>Thursday</option><option>Friday</option><option>Saturday</option><option>Sunday</option></select></label>
                       <label>Local time<input id="automatic-time" type="time" value="18:00" required></label>
                     </div>
-                    <label class="checkbox"><input id="automatic-reminders" type="checkbox" checked><span>Remind me about missed backups. New urgent failures can still alert me.</span></label>
+                    <label class="checkbox"><input id="automatic-reminders" type="checkbox" checked><span>Remind me about missed backups. If a backup is still blocked on a repeat check at least 30 minutes after it was due, DataSafe can alert me even with reminders off. New urgent failures can still alert me.</span></label>
                     <div class="settings-inline-actions">
                       <button id="automatic-review" class="primary" type="button">Review automatic backups</button>
                       <button id="automatic-off" class="secondary" type="button">Turn off automatic backups</button>

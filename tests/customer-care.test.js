@@ -23,6 +23,14 @@ function fixture() {
   return {support, opened, ...care};
 }
 
+test('overdue support preview does not disclose incident metadata or launch contact',()=>{
+  const f=fixture();
+  const p=f.prepareSupport({health:{overdueIncident:{reason:'SECRET',dueAt:'SECRET'},issues:['offline']}});
+  assert.doesNotMatch(p.subject+p.body,/SECRET/);
+  f.cancelSupport(p.id);
+  assert.deepEqual(f.opened,[]);
+});
+
 test('only reconstructed fields enter the exact, single-use draft', async () => {
   const f = fixture();
   const p = f.prepareSupport({version:'1.2.3-beta.1', windows:'10.0.19045', drive:'connected', freeBytes:2147483648,

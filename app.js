@@ -434,6 +434,9 @@ function requestStatusDates() {
   if (!health && !isIncremental()) include(status.lastBackupAt);
   include(health?.lastSuccessAt, health?.verifiedOffset);
   include(health?.dueAt, health?.dueOffset);
+  const incident = health?.overdueIncident;
+  if (incident && incident.dueAt !== health.dueAt) include(incident.dueAt);
+  if (incident && incident.lastVerifiedAt !== health.lastSuccessAt) include(incident.lastVerifiedAt);
   include(isIncremental() ? lastAttempt?.attemptedAt : status.lastBackupAttemptAt, health?.attemptOffset);
   for (const repo of catalog?.repositories || []) {
     if (!repo.ownedByCurrentComputer) continue;
@@ -2434,6 +2437,7 @@ supportDraft.addEventListener("click", () => launchHelp(true));
 supportContact.addEventListener("click", () => launchHelp(false));
 document.getElementById("result-help").addEventListener("click", openHealthHelp);
 document.getElementById("automatic-help").addEventListener("click", openHealthHelp);
+document.getElementById("overdue-help").addEventListener("click", openHealthHelp);
 window.onebiteDesktop?.onSupport?.(openHealthHelp);
 
 function renderBetaControls() {
@@ -2558,6 +2562,10 @@ function renderStatus() {
   const health = state.health;
   const attempt = projected ? state.lastAttempt : {outcome:state.status.lastBackupResult, attemptedAt:state.status.lastBackupAttemptAt};
   const summary = health ? window.DataSafeBackupView.projectHealth(health, attempt, state.displayOffsets) : projected || protectionSummary(state.status);
+  const warning = window.DataSafeBackupView.overdueSupport(health, state.displayOffsets);
+  document.getElementById("overdue-warning").hidden = !warning;
+  document.getElementById("overdue-message").textContent = warning?.message || "";
+  document.getElementById("overdue-detail").textContent = warning?.detail || "";
   if (projected?.tone === "good" && health && summary.tone === "good" && attempt?.outcome === "committed") {
     summary.message = projected.message + " " + summary.message;
   }

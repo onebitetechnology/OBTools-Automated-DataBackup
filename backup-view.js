@@ -127,6 +127,30 @@
     return offsets;
   }
 
+  function overdueSupport(health, offsets) {
+    const incident = health?.overdueIncident;
+    if (!incident || health.enabled === false) return null;
+    const {reason, dueAt, lastVerifiedAt} = incident;
+    const actions = {
+      offline: "Reconnect your backup drive and leave this PC on and signed in. DataSafe will try again automatically.",
+      "wrong-drive": "A different drive is connected. Connect the drive you chose for backups.",
+      setup: "Review automatic backups in Settings to check your schedule and drive.",
+      integrity: "Backup verification needs attention. Get help checking the saved backup before trying again.",
+      interrupted: "The backup was interrupted. Get help reviewing the unfinished backup.",
+      "low-space": "There is not enough space. Get help checking available backup space.",
+      access: "Access was denied. Check permission to read your files and write to the backup drive.",
+      failed: "Your backup failed. Review your backup settings before trying again.",
+      partial: "Your backup was incomplete. Check that all protected files are available, then run a backup.",
+      never: "Run a manual backup to verify your files.",
+      missed: "The scheduled backup was not confirmed. Run a backup now."
+    };
+    const action = Object.hasOwn(actions, reason) ? actions[reason] : "Get help checking your backup.";
+    const due = formatDisplayTime(dueAt, dueAt === health.dueAt ? health.dueOffset : undefined, offsets);
+    const last = formatDisplayTime(lastVerifiedAt, lastVerifiedAt === health.lastSuccessAt ? health.verifiedOffset : undefined, offsets);
+    return {message:"Your backup is overdue. " + action,
+      detail:(due ? "Due: " + due + " · " : "") + (last ? "Last verified: " + last : "No verified backup on record.")};
+  }
+
   function projectHealth(health, attempt, offsets) {
     const localTime = (value, offset) => formatDisplayTime(value, offset, offsets);
     const {level, issues, title, action, lastSuccessAt, dueAt} = health;
@@ -333,6 +357,6 @@
     return { title: tone === "success" ? "OneDrive setup checked" : "Review OneDrive setup",
       message, checkedLabel: "Checked: " + date, action, tone };
   }
-  return { projectBackupView, projectBackupProgress, formatBackupBytes, projectHealth, driveConnected, projectOneDriveSetup,
+  return { projectBackupView, projectBackupProgress, formatBackupBytes, projectHealth, overdueSupport, driveConnected, projectOneDriveSetup,
     formatDisplayTime, displayEpoch, validOffset, recoveryDate, requestDisplayOffsets };
 });

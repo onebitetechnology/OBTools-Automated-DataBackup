@@ -329,6 +329,11 @@ select {
   box-shadow: 0 30px 80px rgba(1, 7, 24, 0.45), 0 0 0 1px rgba(255, 102, 122, 0.15);
 }
 
+#overdue-warning[hidden] { display: none; }
+#overdue-warning { border-left: 4px solid #b45309; }
+#overdue-message { margin: 0; font-weight: 600; }
+#overdue-detail { margin: 8px 0 12px; }
+
 .status-good #protection-state {
   color: #f2f8ff;
 }

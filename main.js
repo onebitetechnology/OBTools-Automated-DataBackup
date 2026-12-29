@@ -62,6 +62,10 @@ let autoUpdaterConfigured = false;
 
 if (process.platform === "win32") {
   app.setAppUserModelId("ca.onebitetechnology.backupcompanion");
+  if (app.isPackaged) {
+    // Keep Action Center's activator identity stable across process exits.
+    app.setToastActivatorCLSID?.("{1B15A55D-C65E-4D4A-8F1B-DB4D2122285C}");
+  }
 }
 
 function publishUpdateStatus() {
@@ -1932,10 +1936,12 @@ function openGuidance(channel) {
   const contents = mainWindow?.webContents;
   if (!contents) return;
   const guide = () => { if (!contents.isDestroyed()) contents.send(channel); };
-  if (contents.isLoadingMainFrame()) contents.once('did-finish-load', guide);
+  // A cold activation can arrive before loadFile starts navigating.
+  const url = contents.getURL?.();
+  if (contents.isLoadingMainFrame() || url === '' || url === 'about:blank') contents.once('did-finish-load', guide);
   else guide();
 }
-const alerts = createAlerts(Notification, () => openGuidance('health:guide'));
+const alerts = createAlerts(Notification, openGuidance);
 const backupController = createBackupController({
   service: {
     ...backupService,
@@ -2428,6 +2434,7 @@ app.on("before-quit", event => {
 const healthRuntime = startHealthRuntime({
   app, powerMonitor, argv: process.argv,
   deferExit: alerts.deferExit,
+  registerActivation: alerts.registerActivation,
   open() {
     if (!mainWindow) ensureDataFiles();
     showMainWindow();

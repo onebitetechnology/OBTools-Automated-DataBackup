@@ -62,7 +62,7 @@ function serializeReader(reader) {
   }};
 }
 
-function startHealthRuntime({ app, powerMonitor, argv = [], open, tick, onError,
+function startHealthRuntime({ app, powerMonitor, argv = [], open, tick, onError, registerActivation,
   setTimer = setInterval, deferExit = fn => setTimeout(fn, 1000) }) {
   let ready = false, interactive = false, quitting = false, active = false, pending;
   let requested = !argv.includes('--health-check');
@@ -121,6 +121,7 @@ function startHealthRuntime({ app, powerMonitor, argv = [], open, tick, onError,
     powerMonitor.on('resume', () => wake('resume'));
     app.on('activate', () => { if (interactive) show(); });
     if (requested) show();
+    registerActivation?.();
     return wake('startup');
   }).catch(error => { onError(error); app.quit(); });
   return runtime;
@@ -130,6 +131,24 @@ function startHealthRuntime({ app, powerMonitor, argv = [], open, tick, onError,
 // Hold the background owner briefly, not the controller's backup queue.
 function createAlerts(Notification, open) {
   const pending = new Set();
+  // Electron can report the same click via both the object and the Windows
+  // activation handler. A random launch token carries no customer information.
+  let lastActivation;
+  function activate(token) {
+    if (token === lastActivation) return;
+    lastActivation = token;
+    open('support:show');
+  }
+  function registerActivation() {
+    try {
+      Notification?.handleActivation?.(details => {
+        if (details?.type === 'click' &&
+            /^datasafe-overdue:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(details.arguments)) {
+          activate(details.arguments);
+        }
+      });
+    } catch { /* Instance clicks and the dashboard remain available. */ }
+  }
   let idle, timer;
   function scheduleExit() {
     clearTimeout(timer);
@@ -137,10 +156,19 @@ function createAlerts(Notification, open) {
       if (!pending.size) idle();
     }, 1000);
   }
-  async function notify({title,message}) {
+  async function notify(alert) {
     try {
       if (!Notification.isSupported()) return false;
-      const toast = new Notification({ title, body: message });
+      const warning = alert.overdueIncident && require('./backup-view').overdueSupport(alert);
+      const token = warning && 'datasafe-overdue:' + randomUUID();
+      const options = {title:alert.title, body:alert.message};
+      if (warning) {
+        options.title = 'DataSafe · Backup overdue';
+        options.body = warning.message;
+        const body = warning.message.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+        options.toastXml = `<toast launch="${token}"><visual><binding template="ToastGeneric"><text>${options.title}</text><text>${body}</text></binding></visual></toast>`;
+      }
+      const toast = new Notification(options);
       return await new Promise(resolve => {
         pending.add(toast);
         let timeout;
@@ -159,12 +187,16 @@ function createAlerts(Notification, open) {
         });
         toast.once('failed', release);
         toast.once('close', release);
-        toast.once('click', () => { release(); open(); });
+        toast.once('click', () => {
+          release();
+          if (token) activate(token);
+          else open('health:guide');
+        });
         try { toast.show(); } catch { release(); }
       });
     } catch { return false; }
   }
-  return {notify, deferExit(fn) { idle = fn; scheduleExit(); }};
+  return {notify, registerActivation, deferExit(fn) { idle = fn; scheduleExit(); }};
 }
 
 module.exports = { startHealthRuntime, healthTasks, automationStore, serializeReader, createAlerts };

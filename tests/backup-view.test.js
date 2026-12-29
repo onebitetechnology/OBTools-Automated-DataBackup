@@ -650,6 +650,41 @@ class Element {
   setAttribute() {}
   async click() { if (!this.disabled) { await this.listeners.click?.({ target: this }); await this.onclick?.(); } }
 }
+test('overdueSupport distinguishes blockers and uses original incident dates',()=>{
+  const dueAt='2026-12-28T15:18:16.797Z',lastVerifiedAt='2026-12-27T16:18:16.797Z';
+  for (const [reason,action] of Object.entries({'wrong-drive':/drive you chose/i,setup:/Settings/,
+    integrity:/verification/i,interrupted:/unfinished/i,'low-space':/space/i,access:/permission/i,
+    failed:/failed/i,partial:/incomplete/i,never:/manual backup/i,missed:/run a backup/i})){
+    const warning=view.overdueSupport({enabled:true,dueOffset:-420,dueAt:lastVerifiedAt,
+      overdueIncident:{reason,dueAt,lastVerifiedAt}}, {[Date.parse(dueAt)]:-360});
+    assert.match(warning.message,action);
+    assert.doesNotMatch(warning.message,/try again automatically/);
+    assert.match(warning.detail,/9:18:16 AM.*Last verified.*UTC/);
+  }
+});
+
+test('persistent dashboard support works without a toast, even after reconnect, until reset or verification',async()=>{
+  const f=fixture();
+  f.health={enabled:true,issues:['offline'],level:'warning',title:'Disconnected',action:'Connect.',
+    schedule:{frequency:'daily',time:'18:37'},overdueIncident:{reason:'offline',lastVerifiedAt:null}};
+  const h=renderer(f); await settle();
+  assert.equal(h.node('overdue-warning').hidden,false);
+  assert.equal(h.node('overdue-message').textContent,'Your backup is overdue. Reconnect your backup drive and leave this PC on and signed in. DataSafe will try again automatically.');
+  assert.match(h.node('overdue-detail').textContent,/no verified backup/i);
+  const html=fs.readFileSync(path.join(root,'index.html'),'utf8');
+  assert.match(html,/id="overdue-help"[^>]*>Contact One Bite Technology<\/button>/);
+  assert.match(html,/id="automatic-reminders"[^<]*<span>[^<]*30 minutes[^<]*off/i);
+  await h.node('overdue-help').click();
+  assert.equal(h.node('support-dialog').open,true);
+  assert.deepEqual(h.calls,[]);
+  h.run('state.health.issues=[]; renderStatus()');
+  assert.equal(h.node('overdue-warning').hidden,false);
+  h.run('state.health.enabled=false; renderStatus()');
+  assert.equal(h.node('overdue-warning').hidden,true);
+  h.run('state.health.enabled=true; state.health.overdueIncident=null; renderStatus()');
+  assert.equal(h.node('overdue-warning').hidden,true);
+});
+
 test('dashboard, result, tray and report show a cancellable preview without replacing warning actions',async()=>{
   const h=renderer(); await settle();
   h.run("showResultModal({title:'Warning', message:'Try again',secondaryAction:{label:'Retry', action:async()=>{}}})");

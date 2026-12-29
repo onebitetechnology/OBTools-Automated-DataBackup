@@ -109,6 +109,71 @@ test('background toast holds idle exit across wakes and click promotes the owner
   assert.equal(h.events.at(-1),'window');
 });
 
+test('overdueSupport promotes background owner and cold activation routes only overdue clicks',async()=>{
+  let activate, toast;
+  class Notification extends EventEmitter {
+    constructor(options){super(); toast=this; this.options=options;}
+    static isSupported(){return true;}
+    static handleActivation(fn){activate=fn;}
+    show(){this.emit('show');}
+  }
+  const h=launch(), routes=[];
+  const create=()=>require('../health-runtime').createAlerts(Notification,route=>{
+    h.runtime.open(); routes.push(route);
+  });
+  await flush();
+  const alerts=create();
+  alerts.registerActivation();
+  assert.equal(await alerts.notify({overdueIncident:{reason:'offline'}}),true);
+  const xml=toast.options.toastXml;
+  toast.emit('click');
+  assert.match(xml,/Reconnect your backup drive/);
+  const args={type:'click',arguments:xml.match(/launch="([^"]+)"/)[1]};
+  activate(args);
+  assert.deepEqual(routes,['support:show']);
+  h.idle();
+  assert.equal(h.events.at(-1),'window');
+  await alerts.notify({title:'Access',message:'Check permissions.'});
+  toast.emit('click');
+  assert.deepEqual(routes,['support:show','health:guide']);
+  // A different process has no original Notification object.
+  create().registerActivation();
+  activate({...args,type:'reply'});
+  activate({...args,arguments:args.arguments+'-other'});
+  activate(args);
+  assert.deepEqual(routes,['support:show','health:guide','support:show']);
+});
+
+test('cold support activation queued before ready opens a new background owner before idle exit',async()=>{
+  const events=[];
+  const app=Object.assign(new EventEmitter(),{requestSingleInstanceLock:()=>true,whenReady:async()=>{},
+    quit:()=>events.push('quit')});
+  const Notification={handleActivation(fn){
+    fn({type:'click',arguments:'datasafe-overdue:00000000-0000-4000-8000-000000000001'});
+  }};
+  const alerts=require('../health-runtime').createAlerts(Notification,route=>{
+    runtime.open();
+    events.push(route);
+  });
+  const runtime=startHealthRuntime({app,powerMonitor:new EventEmitter(),argv:['--health-check'],
+    open:()=>events.push('window'),tick:async()=>events.push('tick'),registerActivation:alerts.registerActivation,
+    setTimer(){},deferExit:fn=>fn(),onError:assert.fail});
+  assert.deepEqual(events,[]);
+  await flush();
+  assert.deepEqual(events,['window','support:show','tick']);
+});
+
+test('unsupported or suppressed notifications never force open support',async()=>{
+  for (const supported of [true,false]){
+    class Notification extends EventEmitter {
+      static isSupported(){return supported;}
+      show(){assert.equal(supported,true);this.emit('close');}
+    }
+    const alerts=require('../health-runtime').createAlerts(Notification,assert.fail);
+    assert.equal(await alerts.notify({overdueIncident:{reason:'offline'}}),false);
+  }
+});
+
 test('failed Windows toast never claims delivery',async()=>{
   class Notification extends EventEmitter {
     static isSupported(){return true;}
