@@ -350,6 +350,9 @@ function Get-DataSafeAppOpaqueId($Value) {
     Assert-True ((Read-Unchanged $f).state -ceq 'committed') 'Invalid history fixture.'
     [IO.File]::WriteAllText($path,($json -replace '^\s*\{','{"state":"committed",'))
     Assert-True ((Read-Unchanged $f).state -ceq 'invalid') 'Duplicate old journal key accepted.'
+    [IO.File]::WriteAllBytes($path,$bytes)
+    [IO.File]::SetLastWriteTimeUtc($path,$stamp)
+    Assert-True ((Read-Unchanged $f).state -ceq 'committed') 'Restored journal invalid before UTF-8 damage.'
     $damaged=$bytes.Clone()
     $damaged[[Array]::IndexOf($bytes,[byte]34)+1]=255
     [IO.File]::WriteAllBytes($path,$damaged)

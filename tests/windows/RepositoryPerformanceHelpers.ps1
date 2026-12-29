@@ -1,7 +1,7 @@
 function Assert-RepositorySample($Sample,$Kind,$Depth) {
   if ($Sample.workerMs -le 0 -or $Sample.recovery -cne 'none') { throw 'Invalid sample: time or recovery' }
   if ($Kind -eq 'History') {
-    if ($Sample.catalogMs -le 0 -or $Sample.transactions -lt $Depth -or $Sample.reads -le 0 -or $Sample.conversions -le 0 -or
+    if ($Sample['inspectMs'] -le 0 -or $Sample.catalogMs -le 0 -or $Sample.transactions -lt $Depth -or $Sample.reads -le 0 -or $Sample.conversions -le 0 -or
         $Sample.depth -ne $Depth -or $Sample.after -ne $Depth -or $Sample.copied -ne 0 -or
         $Sample.badState -cne 'invalid' -or $Sample.pendingState -cne 'recovery-required') {
       throw 'Invalid sample: catalog, unchanged, damage or recovery probe'

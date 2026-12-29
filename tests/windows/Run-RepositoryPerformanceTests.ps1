@@ -13,11 +13,12 @@ if (!$CandidateWindowsRoot) { $CandidateWindowsRoot=Join-Path $PSScriptRoot '../
 function Get-DataSafeAppVolumeUniqueId([string]$ResolvedPath) { 'fixture-volume' }
 
 # Every observation gate must fail closed; do not time invalid workloads.
-$valid=@{depth=5;after=5;catalogMs=1;workerMs=1;transactions=5;reads=5;conversions=5;
+$valid=@{depth=5;after=5;catalogMs=1;inspectMs=1;workerMs=1;transactions=5;reads=5;conversions=5;
   copied=0;badState='invalid';pendingState='recovery-required';recovery='none'}
 $changed=@{applyMs=1;workerMs=1;before=1;after=2;previous=1;original='A';archived='A';
   edited='B';latest='B';copied=50000000;recovery='none'}
 foreach ($case in @(
+  @{inspectMs=0},@{inspectMs=$null},
   @{catalogMs=$null},@{depth=4},@{after=6},@{copied=1},@{badState='committed'},
   @{pendingState='committed'},@{recovery='committed'},@{archived='B'},@{latest='A'},@{applyMs=$null}
 )) {
@@ -25,14 +26,14 @@ foreach ($case in @(
   $bad=$valid.Clone()
   $kind='History'
   if ($key -in 'archived','latest','applyMs') { $bad=$changed.Clone(); $kind='Save' }
-  $bad[$key]=$case[$key]
+  if ($key -eq 'inspectMs' -and $null -eq $case[$key]) { $bad.Remove($key) } else { $bad[$key]=$case[$key] }
   try { Assert-RepositorySample $bad $kind 5 }
   catch { if ($_.Exception.Message -like 'Invalid sample:*') { continue }; throw }
   throw "Invalid sample accepted: $key"
 }
 Assert-RepositorySample $valid History 5
 Assert-RepositorySample $changed Save 1
-Write-Host 'PASS: 10 invalid samples rejected and 2 controls accepted.'
+Write-Host 'PASS: 12 invalid samples rejected and 2 controls accepted.'
 
 $pairs=if ($Smoke) { 1 } else { 3 }
 $depths=if ($Smoke) { 1 } else { 1,5,30 }

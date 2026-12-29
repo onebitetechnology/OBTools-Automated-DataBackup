@@ -33,9 +33,13 @@ function Test-JournalPublication($Journal,$JournalPath) {
   }
   $reader=${function:Read-DataSafeTransactionDocument}
   function Read-DataSafeTransactionDocument($Path,$ExpectedPath) {
+    if ($probe.fault -eq 'whitespace') { [IO.File]::AppendAllText($Path,' ') }
     if ($probe.fault -eq 'substitute') {
-      # Different, still schema-valid JSON for the very same transaction.
-      [IO.File]::AppendAllText($Path,' ')
+      # Change createdUtc without changing the transaction ID or byte count.
+      $original=[IO.File]::ReadAllText($Path)
+      $changed=$original.Replace($Journal.createdUtc,'2020-01-02T00:00:00.0000000Z')
+      if ($changed -ceq $original -or $changed.Length -ne $original.Length) { throw 'Invalid timestamp substitution.' }
+      [IO.File]::WriteAllText($Path,$changed)
     }
     if ($probe.fault -eq 'corrupt') { [IO.File]::WriteAllText($Path,'{') }
     $document=& $reader $Path $ExpectedPath
@@ -47,7 +51,7 @@ function Test-JournalPublication($Journal,$JournalPath) {
   $before=Get-DataSafeSha256 $JournalPath
   $Journal.createdUtc='2020-01-01T00:00:00.0000000Z'
   $null=Assert-DataSafeTransactionSchema $Journal $JournalPath
-  foreach ($fault in 'collision','locked','oversize','interrupt','corrupt','substitute') {
+  foreach ($fault in 'collision','locked','oversize','interrupt','corrupt','whitespace','substitute') {
     $probe.fault=$fault
     $held=$null
     if ($fault -eq 'locked') { $held=[IO.File]::Open($JournalPath,'Open','Read','None') }
@@ -58,10 +62,10 @@ function Test-JournalPublication($Journal,$JournalPath) {
     if (!$failure -or (Get-DataSafeSha256 $JournalPath) -cne $before) { throw "Journal authority lost: $fault" }
     if ($fault -eq 'oversize' -and $failure -notmatch 'allowance') { throw $failure }
     if ($fault -eq 'interrupt' -and $failure -notmatch 'Fixture interrupted') { throw $failure }
-    if ($fault -eq 'substitute' -and $failure -notmatch 'payload') { throw $failure }
+    if ($fault -in 'whitespace','substitute' -and $failure -notmatch 'payload') { throw $failure }
     if ([IO.Directory]::GetFiles([IO.Path]::GetDirectoryName($JournalPath),'*.tmp').Length) { throw "Temporary leaked: $fault" }
   }
-  Write-Host 'PASS one serialization and six journal publication failures'
+  Write-Host 'PASS one serialization and seven journal publication failures'
 }
 
 function Test-FinalSave([switch]$Measured,[switch]$Interrupt,[switch]$BrokenReport) {
