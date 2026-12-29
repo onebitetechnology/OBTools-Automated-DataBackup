@@ -44,10 +44,24 @@ function Measure-Reader($Mode,$Files,$Bytes) {
   $counters=New-DataSafeVerificationMetrics
   $optIn=if ($Mode -eq 'candidate') { $counters }
   $clock=[Diagnostics.Stopwatch]::StartNew()
+  $lastSample=@{}
+  $report=$null
+  if ($optIn) {
+    $report=New-DataSafeVerificationProgress $counters $Files.Count $Bytes {
+      param($work)
+      $lastSample.work=$work
+      $null=ConvertTo-Json $work -Compress
+    }
+    & $report 0 $counters -Boundary
+  }
   foreach ($row in $Files) {
-    if (!(Test-DataSafeTransactionObject $row.path $row.entry -Metadata -VerificationMetrics $optIn)) {
+    if (!(Test-DataSafeTransactionObject $row.path $row.entry -Metadata -VerificationMetrics $optIn -OnBytes $report)) {
       throw "$Mode digest or metadata mismatch."
     }
+  }
+  if ($report) {
+    & $report 0 $counters -Boundary
+    if ($lastSample.work.verifiedBytes -ne $Bytes -or $lastSample.work.verifiedFiles -ne $Files.Count) { throw 'Incomplete progress.' }
   }
   $clock.Stop()
   if ($counters.Bytes -ne $Bytes -or $counters.Reads -lt 2*$Files.Count) { throw 'Incomplete benchmark reads.' }

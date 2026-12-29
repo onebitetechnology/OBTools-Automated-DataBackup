@@ -19,10 +19,9 @@ public sealed class ShortReader : MemoryStream {
 function Test-Stream($Path,$Length,$FailAt,$Failure) {
   $streamFixture=[ShortReader]::new([IO.File]::ReadAllBytes($Path))
   $streamFixture.FailAt=$FailAt
-  function Open-DataSafeVerificationStream($Path) { return $streamFixture }
   $deltas=[Collections.Generic.List[int]]::new()
   try {
-    $actual=Get-DataSafeVerificationDigest $Path $Length $null {param($delta) $deltas.Add($delta)}
+    $actual=Get-DataSafeVerificationDigest $Path $Length $null {param($delta) $deltas.Add($delta)} $streamFixture
   } catch {
     if (!$Failure -or $_.Exception.Message -notmatch $Failure) { throw }
     if ($streamFixture.CanRead) { throw 'Leaked failed read.' }
@@ -49,7 +48,25 @@ try {
       Test-Stream $path 10 6 'Injected read fault'
     }
   }
-  Write-Host 'Full reads passed: empty, partial block, short reads, premature EOF, extra bytes and injected IO fault.'
+  $events=[Collections.Generic.List[object]]::new()
+  $clock=@{ElapsedMilliseconds=0}
+  $metrics=New-DataSafeVerificationMetrics
+  $report=New-DataSafeVerificationProgress $metrics 1 $size {param($work) $events.Add($work)} $clock
+  & $report 0 $metrics -Boundary
+  $entry=@{entryType='file';length=$size;sha256=$actual}
+  $clock.ElapsedMilliseconds=500
+  if (!(Test-DataSafeTransactionObject $path $entry -VerificationMetrics $metrics -OnBytes $report)) { throw 'Unexpected mismatch.' }
+  & $report 0 $metrics -Boundary
+  if ($events.Count -ne 3 -or $events[0].verifiedBytes -ne 0 -or $events[1].verifiedBytes -ne 1MB -or
+      $events[1].verifiedFiles -ne 0 -or $events[2].verifiedFiles -ne 1 -or $events[2].verifiedBytes -ne $size -or
+      $events[2].verificationTotalBytes -ne $size -or $events[2].verificationTotalFiles -ne 1) { throw 'Incorrect checking progress.' }
+  $events.Clear()
+  $metrics=New-DataSafeVerificationMetrics
+  $report=New-DataSafeVerificationProgress $metrics 1 $size {param($work) $events.Add($work)} $clock
+  $entry.sha256='incorrect'
+  if (Test-DataSafeTransactionObject $path $entry -VerificationMetrics $metrics -OnBytes $report) { throw 'Missed bad digest.' }
+  if ($events.Count -gt 1 -or ($events.Count -and $events[0].verifiedFiles)) { throw 'Reported failed file.' }
+  Write-Host 'Full reads and checking progress passed: empty, partial block, short reads, premature EOF, extra bytes and injected IO fault.'
 } finally { Remove-AppFixture $f }
 
 Test-AppUnchangedVerification $windowsRoot -VerificationOnly

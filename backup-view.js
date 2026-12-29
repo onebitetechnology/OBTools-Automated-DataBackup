@@ -42,15 +42,25 @@
       "finished-with-issue": "Backup needs attention" };
     let label = labels[measured ? activity : phase] || "Working on your backup…";
     const checked = timing?.filesChecked;
-    if (measured && Number.isSafeInteger(checked) && checked > 0) {
-      label += ` ${checked.toLocaleString()} ${checked === 1 ? "file" : "files"} checked`;
+    const checking = measured && activity === "checking" && [timing.verifiedBytes, timing.verifiedFiles,
+      timing.verificationTotalBytes, timing.verificationTotalFiles].every(n => Number.isSafeInteger(n) && n >= 0) &&
+      timing.verifiedBytes <= timing.verificationTotalBytes && timing.verifiedFiles <= timing.verificationTotalFiles;
+    if (checking) {
+      label = "Checking your backup";
+      if (timing.verificationTotalBytes) {
+        label += ` · ${formatBackupBytes(timing.verifiedBytes)} of ${formatBackupBytes(timing.verificationTotalBytes)} checked`;
+      }
+      label += ` · ${timing.verifiedFiles.toLocaleString()} of ${timing.verificationTotalFiles.toLocaleString()} ${timing.verificationTotalFiles === 1 ? "file" : "files"} verified`;
+    } else if (measured && Number.isSafeInteger(checked) && checked > 0) {
+      label += ` ${checked.toLocaleString()} ${checked === 1 ? "file" : "files"} ${phase === "checking" ? "scanned" : "checked"}`;
     }
     const sampled = Date.parse(timing?.sampledAt);
     const age = (current - sampled) / 1000;
     let etaSeconds = null;
     const saveReminder = "Keep your drive connected.";
     let etaText = phase === "complete" ? "Finishing up…" :
-      phase === "applying" ? saveReminder :
+      phase === "checking" ? saveReminder :
+      phase === "applying" ? "Still saving your changes. " + saveReminder :
       phase === "finished-with-issue" ? "Check the backup result." : "Calculating backup time…";
     const copyOnly = timing?.etaScope === "copy";
     const fresh = measured && sampled >= started && age >= 0 && age < 30;
@@ -58,7 +68,9 @@
       const done = formatBackupBytes(timing.bytesDone), total = formatBackupBytes(timing.bytesTotal);
       if (done && total) etaText = `${done} of ${total} copied`;
     }
-    if (fresh && phase !== "checking" && (!copyOnly || activity === "copying") &&
+    const validScope = phase === "checking" ? checking && timing.etaScope === "checking" &&
+      timing.verifiedFiles < timing.verificationTotalFiles : timing?.etaScope !== "checking";
+    if (fresh && validScope && (!copyOnly || activity === "copying") &&
         Number.isSafeInteger(timing.etaSeconds) && timing.etaSeconds > age) {
       etaSeconds = timing.etaSeconds - Math.floor(age);
       const minutes = Math.round(etaSeconds / 60);
@@ -66,7 +78,9 @@
         `About ${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
       etaText = copyOnly ? `${duration} of copying left. Saving and checking come next.` : `${duration} remaining`;
       if (phase === "applying") etaText += ". " + saveReminder;
+      if (checking) etaText = `${duration} of checking left.`;
     }
+    if (phase === "applying" && etaSeconds === null) label = "Backup in progress";
     return { label, elapsedSeconds, indeterminate: true, percent: null, etaSeconds, etaText };
   }
 

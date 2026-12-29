@@ -197,7 +197,7 @@ test('dashboard exposes pending replacement without private enrollment evidence'
 
 test('live adapter logs only aggregate timing fields and hides private verification evidence',async t=>{
   const h = harness(t);
-  const projected = vm.runInContext(`publicProjection({lastAttempt:{outcome:'verified-unchanged',scheduledBinding:'SECRET',
+  const projected = vm.runInContext(`publicProjection({verificationHistory:[{key:'SECRET'}], timingHistory:[{key:'SECRET'}], lastAttempt:{outcome:'verified-unchanged',scheduledBinding:'SECRET',
     baseline:{sourceFingerprint:'SECRET',currentManifestId:'hash',computerId:'pc'}}})`, h.context);
   assert.doesNotMatch(JSON.stringify(projected),/SECRET/);
   assert.equal(projected.lastAttempt.currentManifestId,'hash');

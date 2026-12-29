@@ -40,12 +40,77 @@ function median(values) {
   return values.length ? (values[mid] + values[(values.length - 1) - mid]) / 2 : 0;
 }
 
+function verificationRuns(saved) {
+  if (!Array.isArray(saved)) return [];
+  return saved.slice(-5).filter(h => h && Object.keys(h).length === 4 &&
+    typeof h.key === 'string' && /^[a-f0-9]{64}$/.test(h.key) && count(h.bytes) &&
+    count(h.files) && h.files && count(h.ms) && h.ms > 0 && h.ms <= maxDuration);
+}
+
+function consistentSpeed(samples) {
+  if (samples.length < 5) return 0;
+  const end = samples.at(-1), span = end.now - samples[0].now;
+  if (span < 8000) return 0;
+  const speed = (end.done - samples[0].done) / span;
+  for (let i = 1; i < samples.length; i++) {
+    const a = samples[i - 1], b = samples[i];
+    const intervalRate = (b.done - a.done) / (b.now - a.now);
+    if (Math.abs(intervalRate - speed) > speed * 0.25) return 0;
+  }
+  return speed;
+}
+
+function measureChecking(key, history) {
+  let first, last, previous, interrupted = false;
+  const samples = [];
+  function observe(work, now) {
+    const { activity, filesChecked, bytesScanned, verifiedBytes, verifiedFiles,
+      verificationTotalBytes: bytes, verificationTotalFiles: files } = work;
+    if (![verifiedBytes, verifiedFiles, bytes, files].every(count) ||
+        bytes !== bytesScanned || files !== filesChecked || verifiedBytes > bytes || verifiedFiles > files ||
+        (verifiedFiles === files && verifiedBytes !== bytes) ||
+        (previous && (bytes !== previous.bytesScanned || files !== previous.filesChecked ||
+          verifiedBytes < previous.verifiedBytes || verifiedFiles < previous.verifiedFiles ||
+          (verifiedBytes === previous.verifiedBytes && verifiedFiles === previous.verifiedFiles)))) return;
+    if (!previous) {
+      first = now;
+      interrupted = Boolean(verifiedBytes || verifiedFiles);
+    }
+    if (now < last) { interrupted = true; return; }
+    const stalled = now - last >= 30000;
+    if (stalled) interrupted = true;
+    if (stalled || now === last) samples.length = 0;
+    last = now;
+    previous = work;
+    const total = bytes || files, done = bytes ? verifiedBytes : verifiedFiles;
+    if (samples.at(-1)?.done !== done) samples.push({now, done});
+    while (samples.length > 5 && now - samples[1].now >= 8000) samples.shift();
+    const comparable = history.filter(h => h.key === key &&
+      h.files >= files / 2 && h.files <= files * 2 && h.bytes >= bytes / 2 && h.bytes <= bytes * 2);
+    const learned = interrupted ? 0 : median(comparable.map(h => (h.bytes || h.files) / h.ms));
+    const speed = consistentSpeed(samples) || learned;
+    const remaining = speed && (total - done) / speed;
+    return { activity, filesChecked, verifiedBytes, verifiedFiles, verificationTotalBytes: bytes,
+      verificationTotalFiles: files, sampledAt: new Date(now).toISOString(),
+      ...(remaining > 0 && remaining <= maxDuration ?
+        {etaSeconds: Math.ceil(remaining / 1000), etaScope:'checking'} : {etaSeconds:null}) };
+  }
+  function finish(now, data) {
+    if (!previous || interrupted || now < last || now - last >= 30000) return;
+    const { verifiedBytes:bytes, verifiedFiles:files, filesChecked, bytesScanned } = previous;
+    if (files !== filesChecked || bytes !== bytesScanned || files !== data.filesVerified || bytes !== data.bytesVerified) return;
+    return verificationRuns([{ key, bytes, files, ms:last-first }])[0];
+  }
+  return { observe, finish };
+}
+
 // Durations and rates use milliseconds throughout. Only an independently
 // confirmed clean result can promote this operation's observations to history.
-function measureBackup(config, saved, started, hasPreviousTree) {
+function measureBackup(config, saved, started, hasPreviousTree, verificationHistory) {
   const key = createHash('sha256').update(JSON.stringify([config.destination.id,
     config.destination.volumeUniqueId, getBackupFormat(config), sourceFingerprint(config)])).digest('hex');
   const history = saved.filter(run => run.key === key);
+  const checking = measureChecking(key, verificationHistory);
   const run = { key };
   const samples = [];
   let previous, phaseStart, last = started, rate = 0, reliable = true;
@@ -77,15 +142,8 @@ function measureBackup(config, saved, started, hasPreviousTree) {
       if (!copy || !left || unit !== 'bytes') return null;
       if (rate) return { ms: left / rate, scope: 'copy' };
       // Four advances across eight seconds; a short burst must not set the pace.
-      const span = last - samples[0].now;
-      if (samples.length < 5 || span < 8000) return null;
-      const speed = (work.bytesDone - samples[0].done) / span;
-      for (let i = 1; i < samples.length; i++) {
-        const a = samples[i - 1], b = samples[i];
-        const intervalRate = (b.done - a.done) / (b.now - a.now);
-        if (Math.abs(intervalRate - speed) > speed * 0.25) return null;
-      }
-      return { ms: left / speed, scope: 'copy' };
+      const speed = consistentSpeed(samples);
+      return speed ? { ms: left / speed, scope: 'copy' } : null;
     }
     // Verification may include files not copied. Until its plan arrives,
     // scale the entire learned read time by the known copy workload.
@@ -104,10 +162,16 @@ function measureBackup(config, saved, started, hasPreviousTree) {
   function observe(phase, work, now) {
     const { activity, filesChecked, bytesScanned } = work;
     if (phase === 'checking' && activity === phase && count(filesChecked) && count(bytesScanned) &&
-        (!previous || previous.activity === 'scanning') && !(filesChecked < previous?.filesChecked)) {
+        (!previous || ['scanning','checking'].includes(previous.activity)) && Number.isFinite(now) && now >= last &&
+        !(filesChecked < previous?.filesChecked || bytesScanned < previous?.bytesScanned)) {
+      const legacy = !['verifiedBytes','verifiedFiles','verificationTotalBytes','verificationTotalFiles'].some(k => k in work);
+      if (legacy && previous?.activity === 'checking') return;
+      const timing = legacy ? { activity, filesChecked, sampledAt: new Date(now).toISOString(), etaSeconds: null }
+        : checking.observe(work, now);
+      if (!timing) return;
       reliable = false;
       previous = work;
-      return { activity, filesChecked, sampledAt: new Date(now).toISOString(), etaSeconds: null };
+      return timing;
     }
     if (previous?.activity === 'checking') return;
     const index = activities.indexOf(activity);
@@ -131,7 +195,11 @@ function measureBackup(config, saved, started, hasPreviousTree) {
     }
     const gap = now - last;
     const unit = work.bytesTotal ? 'bytes' : 'files';
-    const counter = staging ? unit + 'Done' : 'filesChecked';
+    const applying = activity === 'applying';
+    if (applying && ((work.saveSteps !== undefined && !count(work.saveSteps)) ||
+        (!changed && (!count(work.saveSteps) || work.saveSteps <= (previous.saveSteps ?? 0) ||
+          filesChecked !== previous.filesChecked || bytesScanned !== previous.bytesScanned)))) return;
+    const counter = staging ? unit + 'Done' : applying ? 'saveSteps' : 'filesChecked';
     const stale = previous && gap >= 30000;
     if (gap < 0 || stale) reliable = false;
     if (changed) {
@@ -171,13 +239,14 @@ function measureBackup(config, saved, started, hasPreviousTree) {
   function finish(now) {
     if (!reliable || previous?.activity !== 'applying' || now < last) return;
     run.applying = now - phaseStart;
-    // No ticks during final tree checks: allow sustained hashing but don't
-    // teach the estimator a sleep-sized outlier after a short scan.
+    // New workers report journal progress. Don't learn from a long silent tail.
+    if (count(previous.saveSteps) && now - last >= 30000) return;
+    // Legacy workers may be silent throughout final tree checks.
     const scanAllowance = run.scanning * (hasPreviousTree ? 3 : 2);
     if (run.applying > Math.max(300000, 10 * scanAllowance, 10 * applyDuration(comparableHistory()))) return;
     if (validRun(run)) return [...history, run].slice(-5);
   }
-  return { observe, finish };
+  return { observe, finish, finishChecking: checking.finish };
 }
 
 function verifiedScan(result, before, fresh, own, config, operation, now) {
@@ -285,6 +354,7 @@ function createBackupService(ports) {
       const saved = (await ports.readStatus()).appBackups?.[id];
       const history = saved?.timingHistory;
       records.set(id, { lastAttempt: clone(saved?.lastAttempt || null), lastCommitted: clone(saved?.lastCommitted || null),
+        verificationHistory: verificationRuns(saved?.verificationHistory),
         lastClean: clone(saved?.lastClean || null), timingHistory: Array.isArray(history) ? history.slice(-5).filter(validRun) : [] });
     }
     return records.get(id);
@@ -579,11 +649,13 @@ function createBackupService(ports) {
       return getState({ refresh: true });
     });
   }
-  async function persistAttempt(config, result, committed, clean, history) {
+  async function persistAttempt(config, result, committed, clean, history, checkSample) {
     const record = clone(await recordFor(config));
     const status = await ports.readStatus();
     const durable = status.appBackups?.[config.destination.id];
     const verifying = result.outcome === 'verified-unchanged';
+    record.verificationHistory = verificationRuns(durable?.verificationHistory);
+    if (verifying && clean && checkSample) record.verificationHistory = [...record.verificationHistory, checkSample].slice(-5);
     if (verifying) {
       if (!same(durable?.lastClean, record.lastClean) || !same(durable?.lastCommitted, record.lastCommitted) ||
           !same(await ports.readConfig(), config)) {
@@ -596,7 +668,8 @@ function createBackupService(ports) {
     if (committed) record.lastCommitted = committed;
     if (clean) record.lastClean = clean;
     record.lastAttempt = { ...clone(result), attemptedAt: activeOperation.startedAt };
-    const next = verifying ? { ...durable, lastClean: record.lastClean, lastAttempt: record.lastAttempt } : record;
+    const next = verifying ? { ...durable, verificationHistory: record.verificationHistory,
+      lastClean: record.lastClean, lastAttempt: record.lastAttempt } : record;
     await ports.writeStatus({ ...status, appBackups: { ...status.appBackups, [config.destination.id]: clone(next) } });
     records.set(config.destination.id, record);
   }
@@ -615,7 +688,7 @@ function createBackupService(ports) {
       activeOperation = { operationId, destinationId, backupFormatVersion: 2, startedAt: ports.now().toISOString(), phase: 'starting' };
       let result = { schema: 'datasafe.app-backup-result', formatVersion: 1, operationId, destinationId, backupFormatVersion: 2, outcome: 'blocked', transactionId: null, committedAt: null, recoveryAction: 'none', scanCounts: null, copyBytes: null, historyCounts: null, warnings: [], message: '' };
       let workerStarted = false, previousRepository = null, committed = null, clean = null;
-      let history, accepting = false;
+      let history, checkSample, accepting = false;
       let confirmationStart;
       try {
         compatibleSources(config);
@@ -636,7 +709,8 @@ function createBackupService(ports) {
         if (!same(await ports.readConfig(), config)) throw new Error('Configuration changed before backup started.');
         const operation = activeOperation;
         const timer = measureBackup(config, records.get(destinationId)?.timingHistory || [],
-          Date.parse(operation.startedAt), Boolean(previousRepository?.currentManifestId));
+          Date.parse(operation.startedAt), Boolean(previousRepository?.currentManifestId),
+          records.get(destinationId)?.verificationHistory || []);
         let received = 0, measured = false;
         async function onProgress(progress) {
           if (!accepting || progress?.operationId !== operationId || progress.destinationId !== destinationId ||
@@ -694,6 +768,7 @@ function createBackupService(ports) {
           await assertVolume(config);
           if (!same(await ports.readConfig(), config)) throw new Error('Configuration changed during verification.');
           clean = evidence;
+          checkSample = timer.finishChecking(confirmationStart, data);
         } else if (['committed', 'committed-with-warning'].includes(result.outcome)) {
           const own = ownedRepository(fresh);
           // Retained finalization evidence can need recovery even though the
@@ -730,7 +805,7 @@ function createBackupService(ports) {
               result.outcome === 'failed' && ['source','access','low-space','interrupted','transient'].includes(result.failureCode)
                 ? result.failureCode : result.outcome;
           }
-          await persistAttempt(config, result, committed, clean, history);
+          await persistAttempt(config, result, committed, clean, history, checkSample);
           if (confirmationStart !== undefined) {
             try {
               const end = ports.now().getTime();

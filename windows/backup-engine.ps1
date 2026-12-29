@@ -623,9 +623,14 @@ function Invoke-IncrementalBackup($Config, $Status) {
       }
       if ($MeasureBackup) { $stageClock.Restart() }
       $verification=New-DataSafeVerificationMetrics
+      $reportChecking=New-DataSafeVerificationProgress $verification $files $bytes {
+        param($work)
+        Write-ProgressMarker checking '' 3 4 'Checking the existing backup.' ($work + $scanTotals)
+      }
       Invoke-DataSafeUnchangedVerification $repo $plan $baseline $checkAuthority {
-        Write-ProgressMarker checking '' 3 4 'Checking the existing backup.' (@{activity='checking'} + $scanTotals)
-      } -VerificationMetrics $verification
+        & $reportChecking 0 $verification -Boundary
+      } -VerificationMetrics $verification -OnBytes $reportChecking
+      & $reportChecking 0 $verification -Boundary
       if ($MeasureBackup) {
         $total=$stageClock.ElapsedMilliseconds
         $read=$verification.ReadClock.ElapsedMilliseconds
@@ -654,7 +659,8 @@ function Invoke-IncrementalBackup($Config, $Status) {
   $script:incrementalOwner = Get-DataSafeTransactionOwner $transaction
   $null = Stage-DataSafeTransaction $transaction -OnProgress $reportWork
   $Status.copyBytes = $plan.StageBytes
-  Send-DataSafeWork @{activity='applying'} $reportWork
+  $saveProgress=@{activity='applying';saveSteps=0L}
+  Send-DataSafeWork $saveProgress $reportWork
   try {
     if ($MeasureBackup) {
       $timers = @{}
@@ -664,7 +670,12 @@ function Invoke-IncrementalBackup($Config, $Status) {
       $script:DataSafeApplyMetrics = $timers
       $stageClock.Restart()
     }
-    try { $result = Invoke-DataSafeTransaction $transaction }
+    try {
+      $result = Invoke-DataSafeTransaction $transaction -AfterOperation {
+        $saveProgress.saveSteps++
+        Send-DataSafeWork $saveProgress $reportWork
+      }
+    }
     finally {
       $script:DataSafeApplyMetrics = $null
       if ($MeasureBackup) {

@@ -2088,7 +2088,7 @@ async function dashboardHealth(config, status, projection) {
   return summary;
 }
 
-function publicProjection({lastClean, lastAttempt, ...projection}) {
+function publicProjection({lastClean, lastAttempt, timingHistory, verificationHistory, ...projection}) {
   if (!lastAttempt) return { ...projection, lastAttempt };
   const { baseline, scheduledBinding, ...attempt } = lastAttempt;
   if (attempt.outcome === 'verified-unchanged') {

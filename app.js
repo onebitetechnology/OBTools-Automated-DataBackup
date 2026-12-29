@@ -2015,6 +2015,9 @@ async function receiveBackupProgress(progress) {
       return;
     }
     if (["complete", "finished-with-issue"].includes(state.backupProgress?.phase)) return;
+    const previous = state.backupProgress;
+    if (previous?.operationId === progress.operationId && previous.timing &&
+        (!progress.timing || Date.parse(previous.timing.sampledAt) > Date.parse(progress.timing.sampledAt))) return;
   } else if (progress?.backupFormatVersion === 2 || progress?.destinationId && progress.destinationId !== state.config.destination.id) return;
   state.backupProgress = progress || null;
   if (progress && !state.backupTiming?.startedAt) state.backupTiming = { startedAt: state.activeOperation?.startedAt ? new Date(state.activeOperation.startedAt).getTime() : Date.now() };

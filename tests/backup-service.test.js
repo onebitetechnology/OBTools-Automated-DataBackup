@@ -199,6 +199,114 @@ async function verificationFixture() {
   return Object.assign(f, { before, baseline, history, now, instance: run.service });
 }
 
+test('savingTimeline refreshes only on advancing journal work', async () => {
+  const f = timedFixture();
+  for (const warm of [false,true]) {
+    const run = await f.start();
+    await run.send(0,'scanning');
+    await run.send(2,'copying',0,50000000);
+    await run.send(8,'verifying',0,50000000);
+    const mark = (seconds, saveSteps) => run.send(seconds,'applying',0,0,
+      {work:{activity:'applying',filesChecked:100,bytesScanned:1000,saveSteps}});
+    const first = await mark(15,0);
+    if (warm) {
+      assert.equal(first.etaSeconds,70);
+      assert.equal((await mark(9,0)).sampledAt,first.sampledAt);
+      assert.equal((await mark(1,3)).etaSeconds,60);
+      assert.equal((await mark(31,4)).etaSeconds,null);
+    } else {
+      await mark(25,1); await mark(25,2);
+    }
+    await run.finish('committed',20);
+  }
+});
+
+test('checkingTimeline learns only complete, confirmed checks; current speed adapts on slow catch-up', async () => {
+  const f = await verificationFixture(), worker = f.ports.runWorker;
+  let time = Date.parse(f.now);
+  f.ports.now = () => new Date(time);
+  const refresh = f.ports.catalogReader.refresh;
+  f.ports.catalogReader.refresh = async config => ({ ...await refresh(config), checkedAtUtc:f.ports.now().toISOString() });
+  f.mutate = data => { data.verifiedAt = f.ports.now().toISOString(); };
+  const samples = [];
+  async function replay(duration, mode) {
+    samples.length = 0;
+    f.ports.runWorker = async args => {
+      for (let i=0; i<=10; i++) {
+        if (i) time += duration * 100;
+        if (i===10 && mode==='partial') break;
+        const work = {activity:'checking',filesChecked:100,bytesScanned:1000,verifiedBytes:i*100,
+          verifiedFiles:i===10?100:0,verificationTotalBytes:1000,verificationTotalFiles:100};
+        await args.onProgress({operationId:args.operationId,destinationId:args.config.destination.id,backupFormatVersion:2,phase:'checking',work});
+        samples.push(f.events.at(-1).timing);
+      }
+      const response = await worker(args);
+      if (mode==='failure') response.ok=false;
+      return response;
+    };
+    return (await f.service().runBackup()).lastAttempt.outcome;
+  }
+  assert.equal(await replay(39),'verified-unchanged');
+  assert.equal(samples[3].etaSeconds,null);
+  assert.equal(samples[4].verifiedBytes,400);
+  assert.equal(samples[4].verifiedFiles,0);
+  assert.equal(samples[4].etaScope,'checking');
+  assert.equal(samples[4].etaSeconds,24);
+  assert.equal(samples[10].etaSeconds,null);
+  const record = () => f.status.appBackups[beta.id];
+  assert.equal(record().verificationHistory.length,1);
+  assert.equal(await replay(109),'verified-unchanged');
+  assert.equal(samples[0].etaSeconds,39);
+  assert.equal(samples[4].etaSeconds,66);
+  const learned = copy(record().verificationHistory);
+  await replay(39,'partial');
+  await replay(310);
+  assert.equal(await replay(39,'failure'),'failed');
+  assert.deepEqual(record().verificationHistory,learned);
+  assert.deepEqual(record().timingHistory,f.history);
+  for (let i=0; i<5; i++) await replay(39);
+  assert.equal(record().verificationHistory.length,5);
+  f.config.destination.id=legacy.id;
+  f.status.appBackups[legacy.id]=copy(record());
+  await replay(39);
+  assert.equal(samples[0].etaSeconds,null);
+});
+
+test('checkingTimeline drops malformed, regressing and cross-phase work without refreshing a stall', async () => {
+  const f = timedFixture(), run = await f.start();
+  const work = {activity:'checking',filesChecked:100,bytesScanned:1000,verifiedBytes:420,
+    verifiedFiles:2,verificationTotalBytes:1000,verificationTotalFiles:100};
+  await run.send(0,'scanning');
+  const first = await run.send(2,'checking',0,0,{work});
+  assert.equal(first.verifiedBytes,420);
+  for (const extra of [{},{verifiedBytes:-1},{verifiedBytes:419},{verifiedBytes:1001},{verifiedFiles:1},
+    {verifiedFiles:2.5},{verificationTotalBytes:undefined},{verificationTotalFiles:101},{bytesScanned:1100}]) {
+    assert.deepEqual(await run.send(5,'checking',0,0,{work:{...work,...extra}}),first);
+  }
+  assert.deepEqual(await run.send(1,'applying'),first);
+  assert.equal((await run.send(1,'checking',0,0,{work:{...work,verifiedBytes:500}})).etaSeconds,null);
+  await run.finish('failed');
+  const failure = f.events.at(-1);
+  await run.send(1,'checking',0,0,{work:{...work,verifiedBytes:700}});
+  assert.equal(f.events.at(-1),failure);
+  const empty = await f.start();
+  const zero = await empty.send(0,'checking',0,0,{work:{activity:'checking',filesChecked:0,bytesScanned:0,
+    verifiedBytes:0,verifiedFiles:0,verificationTotalBytes:0,verificationTotalFiles:0}});
+  assert.equal(zero.verificationTotalBytes,0);
+  assert.equal(zero.etaSeconds,null);
+  await empty.finish('failed');
+});
+
+test('savingTimeline ignores an unobserved stall at the end of a measured save', async () => {
+  const f=timedFixture(), run=await f.start();
+  await run.send(0,'scanning');
+  await run.send(1,'copying');
+  await run.send(2,'verifying');
+  await run.send(3,'applying',0,0,{work:{activity:'applying',filesChecked:100,bytesScanned:1000,saveSteps:0}});
+  await run.finish('committed',56);
+  assert.deepEqual(f.status.appBackups[beta.id].timingHistory,[]);
+});
+
 test('checking progress publishes counts without training ETA; confirmation has local metrics', async () => {
   const f = await verificationFixture(), run = f.ports.runWorker;
   const records = [];
@@ -398,7 +506,7 @@ test('coldUsbTimeline: 25 files and 1 GB give no whole-run estimate before confi
   assert.equal((await sample(246, 'verifying', 0)).etaSeconds, null);
   for (const second of [254, 430]) {
     assert.equal((await sample(second, 'applying')).etaSeconds, null);
-    assert.equal((await project()).etaText, 'Keep your drive connected.');
+    assert.match((await project()).etaText, /Keep your drive connected\.$/);
   }
   await run.finish();
 });

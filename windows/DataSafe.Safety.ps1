@@ -368,16 +368,15 @@ function New-DataSafeVerificationMetrics {
   }
 }
 
-function Open-DataSafeVerificationStream([string]$Path) {
-  return [IO.FileStream]::new((ConvertTo-DataSafeExtendedPath $Path),[IO.FileMode]::Open,
-    [IO.FileAccess]::Read,[IO.FileShare]::Read,4096,[IO.FileOptions]::SequentialScan)
-}
-
-function Get-DataSafeVerificationDigest([string]$Path,[long]$ExpectedLength,$Metrics,[scriptblock]$OnBytes) {
+function Get-DataSafeVerificationDigest([string]$Path,[long]$ExpectedLength,$Metrics,[scriptblock]$OnBytes,[IO.Stream]$Stream) {
   if ($null -eq $Metrics) { $Metrics=New-DataSafeVerificationMetrics }
   $buffer=$Metrics.Buffer
   $remaining=$ExpectedLength
-  $stream=Open-DataSafeVerificationStream $Path
+  if (!$Stream) {
+    if (!$Path.StartsWith('\\?\',[StringComparison]::Ordinal)) { $Path=ConvertTo-DataSafeExtendedPath $Path }
+    $stream=[IO.FileStream]::new($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,
+      4096,[IO.FileOptions]::SequentialScan)
+  }
   try {
     $algorithm=[Security.Cryptography.SHA256]::Create()
     try {
@@ -393,7 +392,7 @@ function Get-DataSafeVerificationDigest([string]$Path,[long]$ExpectedLength,$Met
         $Metrics.HashClock.Start()
         try { $null=$algorithm.TransformBlock($buffer,0,$count,$buffer,0) }
         finally { $Metrics.HashClock.Stop() }
-        if ($OnBytes) { $null=& $OnBytes $count }
+        if ($OnBytes) { $null=& $OnBytes $count $Metrics }
       }
       if ($remaining) { throw 'DataSafe verification encountered premature EOF.' }
       $Metrics.HashClock.Start()

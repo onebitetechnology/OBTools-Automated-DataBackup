@@ -624,6 +624,21 @@ function Test-DataSafeUnchangedPlan($Plan) {
                                          (ConvertTo-Json -InputObject $Plan.sourceEvidence -Compress))
 }
 
+function New-DataSafeVerificationProgress($Metrics,[long]$Files,[long]$Bytes,[scriptblock]$Publish,$Clock=[Diagnostics.Stopwatch]::StartNew()) {
+  $Metrics.Progress=@{lastMs=0L; files=0L; clock=$Clock; publish=$Publish; totalFiles=$Files; totalBytes=$Bytes}
+  return {
+    param([long]$Delta,$VerificationMetrics,[switch]$Boundary)
+    # Reader and file completion both use the tree's shared actual read counters.
+    $state=$VerificationMetrics.Progress
+    $ms=$state.clock.ElapsedMilliseconds
+    if ($Boundary -or ($ms-$state.lastMs -ge 500 -and $state.files -lt $state.totalFiles)) {
+      $state.lastMs=$ms
+      & $state.publish @{activity='checking'; verifiedBytes=$VerificationMetrics.Bytes; verificationTotalBytes=$state.totalBytes
+                   verifiedFiles=$state.files; verificationTotalFiles=$state.totalFiles}
+    }
+  }
+}
+
 function Invoke-DataSafeUnchangedVerification($Repository,$Plan,$Baseline,[scriptblock]$CheckAuthority,[scriptblock]$OnChecking,$VerificationMetrics,[scriptblock]$OnBytes) {
   if ($null -eq $VerificationMetrics) { $VerificationMetrics=New-DataSafeVerificationMetrics }
   $path=Join-Path $Repository.MetadataRoot 'operation.lock'
@@ -948,7 +963,10 @@ function Test-DataSafeTransactionObject([string]$Path, $Entry, [switch]$Metadata
     $info = New-Object IO.FileInfo($extended)
     if ($info.Length -ne $Entry.length) { return $false }
     $digest=if ($null -eq $VerificationMetrics) { Get-DataSafeSha256 $Path }
-            else { Get-DataSafeVerificationDigest $Path $Entry.length $VerificationMetrics $OnBytes }
+            elseif ($Entry.length -le $VerificationMetrics.Buffer.Length -and $VerificationMetrics.ContainsKey('Progress')) {
+              # Single-block files report on file completion using the same actual read counters.
+              Get-DataSafeVerificationDigest $extended $Entry.length $VerificationMetrics $null
+            } else { Get-DataSafeVerificationDigest $extended $Entry.length $VerificationMetrics $OnBytes }
     if ($digest -cne $Entry.sha256) { return $false }
   }
   if ($Metadata) {
@@ -957,6 +975,11 @@ function Test-DataSafeTransactionObject([string]$Path, $Entry, [switch]$Metadata
     $actual = [IO.File]::GetLastWriteTimeUtc($extended)
     if ((ConvertTo-DataSafePortableAttributes ([long][IO.File]::GetAttributes($extended)) ($Entry.entryType -ceq 'directory')) -ne $Entry.attributes -or
         -not (Test-DataSafeStoredTimestamp $actual $expected $TimestampToleranceTicks)) { return $false }
+  }
+  if ($OnBytes -and $VerificationMetrics -and $Entry.entryType -ceq 'file' -and $VerificationMetrics.ContainsKey('Progress')) {
+    $progress=$VerificationMetrics.Progress
+    $progress.files++
+    if ($progress.clock.ElapsedMilliseconds-$progress.lastMs -ge 500) { $null=& $OnBytes 0 $VerificationMetrics }
   }
   return $true
 }

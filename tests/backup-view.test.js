@@ -293,11 +293,41 @@ test('expired save estimates do not suggest confirmation', () => {
     phase: 'applying', timing: { activity: 'applying', etaScope: 'total', etaSeconds: 120, sampledAt } };
   const project = age => view.projectBackupProgress({ operation, now: Date.parse(sampledAt) + age * 1000 });
   assert.equal(project(0).etaText, 'About 2 minutes remaining. Keep your drive connected.');
-  assert.equal(project(30).etaText, 'Keep your drive connected.');
+  assert.equal(project(30).etaText, 'Still saving your changes. Keep your drive connected.');
   operation.timing.etaSeconds = 5;
-  assert.equal(project(5).etaText, 'Keep your drive connected.');
+  assert.equal(project(5).etaText, 'Still saving your changes. Keep your drive connected.');
   operation.phase = 'complete';
   assert.equal(project(5).etaText, 'Finishing up…');
+});
+
+test('checkingTimeline shows real bytes and verification-only ETA on both surfaces', async () => {
+  const f=fixture(), sampledAt=new Date().toISOString();
+  const op=f.activeOperation={operationId:'run', destinationId, backupFormatVersion:2, phase:'checking',startedAt:sampledAt,
+    timing:{activity:'checking',filesChecked:25,verifiedFiles:0,verificationTotalFiles:25,verifiedBytes:420000000,
+      verificationTotalBytes:1000000000,etaScope:'checking',etaSeconds:65,sampledAt}};
+  const h=renderer(f); await settle();
+  h.run("showResultModal({title:'Backup In Progress', message:'Working'}); refreshBackupProgress()");
+  for (const message of [h.node('protection-message').textContent,
+    h.node('result-progress-detail').textContent+' '+h.node('result-progress-eta').textContent]) {
+    assert.match(message,/420 MB of 1 GB checked/);
+    assert.match(message,/0 of 25 files verified/);
+    assert.match(message,/minute.*checking/i);
+    assert.doesNotMatch(message,/unchanged|complete|25 files checked/i);
+  }
+  const stale=view.projectBackupProgress({operation:op,now:Date.parse(sampledAt)+31000});
+  assert.equal(stale.etaSeconds,null);
+  assert.doesNotMatch(stale.etaText,/backup time|left|remaining/i);
+  h.subscriptions.progress({...op,timing:{...op.timing,verifiedBytes:530000000,sampledAt:new Date(Date.now()+1000).toISOString()}});
+  await settle();
+  h.subscriptions.progress(op);
+  await settle();
+  assert.match(h.node('protection-message').textContent,/530 MB/);
+  f.catalog.connection='disconnected';
+  await h.run('refreshBackupCatalog();');
+  h.run('refreshBackupProgress()');
+  for (const message of [h.node('protection-message').textContent,h.node('result-progress-eta').textContent]) {
+    assert.doesNotMatch(message,/minute|remaining|left|MB/);
+  }
 });
 
 test('checking a tree has no copying or saving ETA', () => {
@@ -305,7 +335,7 @@ test('checking a tree has no copying or saving ETA', () => {
     startedAt:'2026-10-19T00:00:00Z', timing:{ activity:'checking', filesChecked:4,
       sampledAt:'2026-10-19T00:00:00Z', etaSeconds:50 } };
   const result = view.projectBackupProgress({ operation, now:operation.startedAt });
-  assert.match(result.label,/checking.*4 files/i);
+  assert.match(result.label,/checking.*4 files scanned/i);
   assert.doesNotMatch(result.label,/copy|sav/i);
   assert.equal(result.etaSeconds,null);
 });
@@ -910,6 +940,11 @@ test('shortTransfer shows measured bytes then one saving message per surface', a
     assert.equal(message.match(/Saving changes/g)?.length, 1);
     assert.match(message, /About 2 minutes remaining\. Keep your drive connected\./);
     assert.doesNotMatch(message, /copied|finishing/i);
+  }
+  h.run("state.activeOperation.startedAt=new Date(Date.now()-56000).toISOString(); state.activeOperation.timing=null; state.backupProgress.timing.sampledAt=new Date(Date.now()-31000).toISOString(); refreshBackupProgress()");
+  for (const message of surfaces()) {
+    assert.match(message,/Still saving your changes\. Keep your drive connected\./);
+    assert.doesNotMatch(message,/remaining|complete|finishing|Saving changes…/i);
   }
 });
 test('reopened dashboard updates on the timer without replacing another dialog or masking disconnects', async () => {
