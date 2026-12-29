@@ -579,6 +579,30 @@ for(const reminders of [false,true]) {
   });
 }
 
+test('blockedRepeat: access failure on the 19:07 reconnect keeps its urgent action',async()=>{
+  const f=await blockedRepeat();
+  const dueAt=new Date(f.now).toISOString();
+  await f.c.tick();
+  f.now+=900000;
+  await f.c.tick();
+  assert.equal(f.alerts.length,0);
+  f.now+=900000;
+  f.catalog.connection='connected';
+  f.code='access';
+  const result=await f.c.tick();
+  assert.equal(result.overdueIncident.reason,'access');
+  assert.equal(result.overdueIncident.dueAt,dueAt);
+  assert.equal(f.alerts.length,1);
+  assert.equal(f.alerts[0].overdueIncident,null);
+  assert.equal(f.alerts[0].title,'Access denied');
+  assert.match(f.alerts[0].action,/permission/);
+  f.restart();
+  f.now+=900000;
+  assert.deepEqual((await f.c.tick()).overdueIncident,result.overdueIncident);
+  assert.equal(f.alerts.length,1);
+  assert.equal(f.calls.length,1);
+});
+
 test('blockedRepeat: accepted alert remains consumed if Windows revises the due instant',async()=>{
   const f=await blockedRepeat(true);
   const due=f.now;

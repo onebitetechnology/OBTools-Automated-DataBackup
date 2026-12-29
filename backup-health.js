@@ -252,7 +252,7 @@ function incidentState(input, facts, check) {
   const escalationReason = alreadyEscalated ? alerted : escalate ? reason : '';
   keep.push(incidentPrefix + [at,reason,escalationReason].join(':'));
   if (prior) keep.push(...receipts.filter(isAccepted));
-  return {incidentReceipts:keep, escalate, escalationReason, active:true,
+  return {incidentReceipts:keep, escalate, escalationReason, active:true, reasonChanged:prior && previous !== reason,
     overdueIncident:escalationReason ? {reason,dueAt:iso(at),lastVerifiedAt:iso(clean)} : null};
 }
 
@@ -299,7 +299,10 @@ function assessHealth(input, {check=false}={}) {
   if (incident.active && incident.incidentReceipts.includes(accepted)) {
     notificationKey = null;
   } else if (incident.escalate) {
-    notificationKey = immediate.some(key=>seen.has(key)) ? null : 'care:overdue';
+    // A reconnect can expose a new urgent failure on the escalation tick.
+    // Keep that action while reserving the overdue warning on the dashboard.
+    const distinctUrgent = incident.reasonChanged && fresh && (outstanding || journal.pending || issues.has('missed'));
+    if (!distinctUrgent) notificationKey = immediate.some(key=>seen.has(key)) ? null : 'care:overdue';
   } else if (incident.escalationReason &&
       (primary === incident.escalationReason || notificationKey === reminder)) {
     notificationKey = null;
