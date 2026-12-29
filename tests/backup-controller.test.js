@@ -544,6 +544,98 @@ test('inspection rejection replaces cached health, blocks writes and deduplicate
   assert.equal(f.calls.length,1);
 });
 
+async function blockedRepeat(reminders=false) {
+  const f=fixture();
+  await f.c.enable((await f.c.review()).reviewId,{...schedule,time:'18:37',reminders});
+  f.now=new Date(2026,1,1,18,37).getTime();
+  f.catalog.connection='disconnected';
+  return f;
+}
+
+for(const reminders of [false,true]) {
+  test('blockedRepeat: 18:37, 18:52, 19:07 and later slots; reminders='+reminders,async()=>{
+    const f=await blockedRepeat(reminders);
+    const dueAt=new Date(f.now).toISOString();
+    const lastVerifiedAt=f.status.appBackups[f.config.destination.id].lastClean.verifiedAt;
+    for(const offset of [0,15,30,1440,4320]){
+      f.now=Date.parse(dueAt)+offset*60000;
+      f.restart();
+      const expected=offset<30?null:{reason:'offline',dueAt,lastVerifiedAt};
+      assert.deepEqual((await f.c.tick()).overdueIncident,expected);
+      assert.deepEqual((await f.c.getHealth()).overdueIncident,expected);
+      assert.equal(f.alerts.length,Number(reminders||offset>=30));
+      assert.equal(f.calls.length,0);
+      assert.deepEqual(Object.keys(f.state.journal),['receipts']);
+    }
+    assert.equal(f.alerts[0].overdueIncident?.dueAt,reminders?undefined:dueAt);
+    f.catalog.connection='connected';
+    assert.ok((await f.c.getHealth()).overdueIncident);
+    f.code='access';
+    assert.equal((await f.c.tick()).overdueIncident.reason,'access');
+    assert.equal(f.alerts.length,2);
+    assert.equal(f.alerts[1].overdueIncident,null);
+    assert.equal(f.calls.length,1);
+    assert.equal((await f.c.disable()).overdueIncident,null);
+  });
+}
+
+test('blockedRepeat: accepted alert remains consumed if Windows revises the due instant',async()=>{
+  const f=await blockedRepeat(true);
+  const due=f.now;
+  await f.c.tick();
+  f.now+=3600000;
+  f.ports.tasks.inspect=()=>({verified:true,calendar:{dueAt:due+1800000,dueOffset:0,slotId:'2026-02-01T18:37'}});
+  f.restart();
+  assert.equal((await f.c.tick()).overdueIncident.dueAt,new Date(due).toISOString());
+  assert.equal(f.alerts.length,1);
+});
+
+test('blockedRepeat: delayed wake, rejected reminder and rejected escalation persist across restart',async()=>{
+  const f=await blockedRepeat(true);
+  f.now+=3600000;
+  f.ports.notify=h=>{f.alerts.push(h);return false;};
+  assert.equal((await f.c.tick()).overdueIncident,null);
+  f.restart();
+  assert.equal((await f.c.getHealth()).overdueIncident,null);
+  f.now+=900000;
+  await f.c.tick();
+  f.restart();
+  f.now+=86400000;
+  assert.ok((await f.c.tick()).overdueIncident);
+  assert.deepEqual(f.alerts.map(h=>Boolean(h.overdueIncident)),[false,true]);
+});
+
+test('blockedRepeat: no stale incident for a changed source, destination or schedule',async()=>{
+  const f=await blockedRepeat();
+  await f.c.tick();
+  f.now+=1800000;
+  assert.ok((await f.c.tick()).overdueIncident);
+  f.config.jobs[0].path='B';
+  assert.equal((await f.c.tick()).overdueIncident,null);
+  f.config.jobs[0].path='A';
+  f.config.destination.volumeUniqueId='new';
+  assert.equal((await f.c.tick()).overdueIncident,null);
+  f.config.destination.volumeUniqueId='volume';
+  f.catalog.connection='connected';
+  assert.equal((await f.c.enable((await f.c.review()).reviewId,schedule)).overdueIncident,null);
+  assert.equal(f.calls.length,0);
+});
+
+test('blockedRepeat: early recovery, recurrence and verified unchanged catch-up',async()=>{
+  const f=await unchanged();
+  for(const minutes of [15,30]){
+    f.catalog.connection='disconnected';
+    assert.equal((await f.c.tick()).overdueIncident,null);
+    f.now+=minutes*60000;
+    assert.equal(Boolean((await f.c.tick()).overdueIncident),minutes===30);
+    f.catalog.connection='connected';
+    assert.equal((await f.c.tick()).overdueIncident,null);
+    f.now=Date.parse((await f.c.getHealth()).dueAt);
+  }
+  assert.equal(f.calls.length,2);
+  assert.equal(f.alerts.length,2);
+});
+
 test('incremental reminder consent survives restart independently of paused legacy tasks',async()=>{
   for(const reminders of [true,false]){
     const f=fixture();

@@ -216,9 +216,51 @@ function hasDestinationMismatch({enrollment,config,taskState,destinationMismatch
       (enrollment.destinationId !== config.destination.id || enrollment.volumeUniqueId !== config.destination.volumeUniqueId))));
 }
 
-function assessHealth(input) {
+// The journal is replaced on re-enrollment and retained for reminder edits.
+// Keep one observation in its string receipts, independent of slot/attempts.
+const incidentPrefix = 'care:v1:';
+const acceptedPrefix = 'care:accepted:';
+const receiptStarts = prefix => key => typeof key === 'string' && key.startsWith(prefix);
+const isIncident = receiptStarts(incidentPrefix);
+const isAccepted = receiptStarts(acceptedPrefix);
+function incidentState(input, facts, check) {
+  const { enrollment, config, now, activeOperation } = input;
+  const { automatic, clean, journal, slotId, dueAt, blocked, outstanding } = facts;
+  const receipts = Array.isArray(journal.receipts) ? journal.receipts : [];
+  const keep = receipts.filter(key => !isIncident(key) && !isAccepted(key));
+  if (!automatic || enrollment.destinationId !== config.destination?.id ||
+      enrollment.volumeUniqueId !== config.destination?.volumeUniqueId ||
+      !Array.isArray(config.jobs) || enrollment.sourceFingerprint !== sourceFingerprint(config) ||
+      input.destinationChanged) return {incidentReceipts:keep};
+
+  const saved = receipts.find(isIncident);
+  const [epoch, previous, alerted] = saved?.slice(incidentPrefix.length).split(':') || [];
+  const originalDue = Number(epoch);
+  const recovered = clean != null && clean >= originalDue && !journal.pending &&
+    ['computerId','destinationId','volumeUniqueId','folderName','sourceFingerprint']
+      .every(key => enrollment[key] === input.lastClean?.[key]);
+  const prior = !recovered && Number.isSafeInteger(originalDue) && Number.isFinite(new Date(originalDue).getTime()) &&
+    originalDue > Date.parse(enrollment.enrolledAt) &&
+    Object.hasOwn(guidance, previous);
+  const current = check && slotId && !activeOperation &&
+    (blocked || (outstanding && failure(journal.failureCode)) || (journal.slotId >= slotId && 'missed'));
+  if (!prior && !current) return {incidentReceipts:keep};
+  const at = prior ? originalDue : dueAt;
+  const reason = current || previous;
+  const alreadyEscalated = prior && Object.hasOwn(guidance, alerted);
+  const escalate = prior && !alreadyEscalated && current && now >= at + 30 * minute;
+  const escalationReason = alreadyEscalated ? alerted : escalate ? reason : '';
+  keep.push(incidentPrefix + [at,reason,escalationReason].join(':'));
+  if (prior) keep.push(...receipts.filter(isAccepted));
+  return {incidentReceipts:keep, escalate, escalationReason, active:true,
+    overdueIncident:escalationReason ? {reason,dueAt:iso(at),lastVerifiedAt:iso(clean)} : null};
+}
+
+function assessHealth(input, {check=false}={}) {
   const { now, config, activeOperation, enrollment } = input;
-  const { issues, automatic, clean, dueAt, slotId, journal, outstanding, failedAt } = evaluate(input);
+  const facts = evaluate(input);
+  const { issues, automatic, clean, dueAt, slotId, journal, outstanding, failedAt } = facts;
+  const incident = incidentState(input,facts,check);
   const running = Boolean(activeOperation);
   const late = Boolean(slotId && !running && now >= dueAt + 15 * minute);
   if (!running && slotId && journal.slotId >= slotId && !issues.size) issues.add('missed');
@@ -251,7 +293,19 @@ function assessHealth(input) {
       notificationKey = fresh;
     } else if (enabled && late && !covered) notificationKey = reminder;
   }
+  // The dashboard persists even when Windows rejects the escalation. Only
+  // consume the same displayed condition; other urgent issues still qualify.
+  const accepted = acceptedPrefix + primary;
+  if (incident.active && incident.incidentReceipts.includes(accepted)) {
+    notificationKey = null;
+  } else if (incident.escalate) {
+    notificationKey = immediate.some(key=>seen.has(key)) ? null : 'care:overdue';
+  } else if (incident.escalationReason &&
+      (primary === incident.escalationReason || notificationKey === reminder)) {
+    notificationKey = null;
+  }
   const notificationReceipts = notificationKey ? [...immediate, ...(slotId ? [reminder] : [])] : [];
+  if (notificationKey && incident.active) notificationReceipts.push(accepted);
   const elapsed = late && stage ? ' Overdue by ' + Math.floor((now - dueAt) / day) + ' days.' : '';
   const clock = input.taskState?.calendar;
   const scheduleMismatchOnly = automatic && !running && dueAt != null &&
@@ -266,6 +320,8 @@ function assessHealth(input) {
     verifiedOffset:clean != null && clock?.verifiedMs === clean ? clock.verifiedOffset : undefined,
     attemptOffset:clock?.attemptMs === Date.parse(input.lastAttempt?.attemptedAt) ? clock.attemptOffset : undefined,
     level, lastSuccessAt: iso(clean), dueAt: iso(dueAt), slotId: slotId ?? null,
+    overdueIncident:incident.overdueIncident ?? null,
+    ...(check ? {incidentReceipts:incident.incidentReceipts} : {}),
     notificationKey, notificationReceipts };
 }
 

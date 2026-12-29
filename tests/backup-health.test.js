@@ -23,6 +23,23 @@ function fixture(now = due) {
         computerId: 'pc', folderName: 'repo', state: 'committed', currentTransactionId: 'tx', currentManifestId: 'm' }] } };
 }
 
+test('blockedRepeat: reading health and slow verification never count as checks',()=>{
+  const input=fixture(due+45*minute);
+  input.catalog.connection='disconnected';
+  input.enrollment.reminders=false;
+  assert.equal(assessHealth(input).overdueIncident,null);
+  const first=assessHealth(input,{check:true});
+  assert.equal(first.overdueIncident,null);
+  input.journal={receipts:first.incidentReceipts};
+  assert.equal(assessHealth(input).overdueIncident,null);
+  input.activeOperation={operationId:'running'};
+  assert.equal(assessHealth(input,{check:true}).overdueIncident,null);
+  delete input.activeOperation;
+  delete input.lastClean;
+  assert.deepEqual(assessHealth(input,{check:true}).overdueIncident,{
+    dueAt:new Date(due).toISOString(),lastVerifiedAt:null,reason:'offline'});
+});
+
 test('calendar offsets cannot be reused for different verification or attempt instants',()=>{
   const input=fixture();
   input.taskState.calendar={dueAt:due,dueOffset:-300,slotId:'2026-01-05T09:00',

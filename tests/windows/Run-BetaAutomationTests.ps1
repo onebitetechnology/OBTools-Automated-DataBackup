@@ -218,6 +218,15 @@ try {
     try { $r=Invoke-Pause -Confirmed } finally {Release-DataSafeOperationLock $handle ($statusPath+'.lock')}
     Assert-True (-not $r.confirmedPaused -and $global:BetaAutomationmutations.Count -eq 0) 'Busy transition changed tasks.'
   }
+  Test-Case 'MutedIncrementalMissDoesNotAuthorizeLegacyCatchupOrReminders' {
+    $global:BetaAutomationconfig.destination.backupFormatVersion=2
+    $global:BetaAutomationconfig.reminders.enabled=$false
+    Write-DataSafeJson $configPath $global:BetaAutomationconfig
+    $before=[IO.File]::ReadAllText($statusPath)
+    $null=& (Join-Path $bin 'check-backup-catchup.ps1') -ConfigPath $configPath -StatusPath $statusPath -ScriptRoot $bin
+    $null=& (Join-Path $bin 'check-reminders.ps1') -ConfigPath $configPath -StatusPath $statusPath
+    Assert-True ($global:BetaAutomationlaunches.Count -eq 0 -and $global:BetaAutomationmutations.Count -eq 0 -and [IO.File]::ReadAllText($statusPath) -ceq $before) 'Legacy automation acted on an incremental miss.'
+  }
   Test-Case 'EveryBackgroundEntryPointRefusesV2' {
     $global:BetaAutomationconfig.destination.backupFormatVersion=2; Write-DataSafeJson $configPath $global:BetaAutomationconfig
     foreach ($name in @('install-scheduled-backup.ps1','check-backup-catchup.ps1','check-reminders.ps1','verify-backup-integrity.ps1','check-cloud-health.ps1')) {

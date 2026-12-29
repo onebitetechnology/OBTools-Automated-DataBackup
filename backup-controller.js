@@ -100,6 +100,7 @@ function createBackupController(ports) {
     const input = { ...state, config, status:await ports.readStatus(), now:now(), enrollment, journal, taskState, invalid, cleanupNeeded, replacement };
     if (enrollment) {
       const destinationChanged = hash(config.destination)!==enrollment.destinationHash;
+      input.destinationChanged = destinationChanged;
       const notReady = state.catalog?.state==='committed' && !ready(input);
       // Keep inspection evidence separate from authorization. A changed
       // destination must still fail the task gate, including during settlement.
@@ -339,10 +340,19 @@ function createBackupController(ports) {
       input = await read();
       if (same(input.journal,started) && same(input.enrollment,enrollment)) input=await settle(input,true);
     }
-    const assessment = assessHealth(input);
+    const assessment = assessHealth(input,{check:true});
+    // Reserve the single escalation before asking Windows. A rejected toast
+    // or restart must not erase the warning or cause a second request.
+    if (input.enrollment && !same(input.journal.receipts,assessment.incidentReceipts)) {
+      input.journal = {...input.journal,receipts:assessment.incidentReceipts};
+      await save(input.enrollment,input.journal);
+    }
     if (assessment.notificationKey) {
       const receipts = [...new Set([...input.journal.receipts,...assessment.notificationReceipts])];
-      if (await ports.notify(health(input)) !== false) {
+      const alert = health(input);
+      // A new urgent failure retains its own action and click destination.
+      if (assessment.notificationKey !== 'care:overdue') alert.overdueIncident = null;
+      if (await ports.notify(alert) !== false) {
         await save(input.enrollment,{...input.journal,receipts});
       }
     }
