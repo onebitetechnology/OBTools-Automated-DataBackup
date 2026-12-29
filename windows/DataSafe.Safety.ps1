@@ -359,6 +359,51 @@ function Get-DataSafeFileDigest([string]$Path) {
   }
 }
 
+function New-DataSafeVerificationMetrics {
+  # Reuse one buffer for the serial tree walk. Counters include EOF probes,
+  # not physical IO. Accumulate fractional milliseconds across files.
+  return @{
+    Buffer=[byte[]]::new(1MB); Bytes=0L; Reads=0L
+    ReadClock=[Diagnostics.Stopwatch]::new(); HashClock=[Diagnostics.Stopwatch]::new()
+  }
+}
+
+function Open-DataSafeVerificationStream([string]$Path) {
+  return [IO.FileStream]::new((ConvertTo-DataSafeExtendedPath $Path),[IO.FileMode]::Open,
+    [IO.FileAccess]::Read,[IO.FileShare]::Read,4096,[IO.FileOptions]::SequentialScan)
+}
+
+function Get-DataSafeVerificationDigest([string]$Path,[long]$ExpectedLength,$Metrics,[scriptblock]$OnBytes) {
+  if ($null -eq $Metrics) { $Metrics=New-DataSafeVerificationMetrics }
+  $buffer=$Metrics.Buffer
+  $remaining=$ExpectedLength
+  $stream=Open-DataSafeVerificationStream $Path
+  try {
+    $algorithm=[Security.Cryptography.SHA256]::Create()
+    try {
+      while ($true) {
+        $Metrics.Reads++
+        $Metrics.ReadClock.Start()
+        try { $count=$stream.Read($buffer,0,$buffer.Length) }
+        finally { $Metrics.ReadClock.Stop() }
+        if (!$count) { break }
+        $Metrics.Bytes+=$count
+        $remaining-=$count
+        if ($remaining -lt 0) { throw 'DataSafe verification found extra bytes.' }
+        $Metrics.HashClock.Start()
+        try { $null=$algorithm.TransformBlock($buffer,0,$count,$buffer,0) }
+        finally { $Metrics.HashClock.Stop() }
+        if ($OnBytes) { $null=& $OnBytes $count }
+      }
+      if ($remaining) { throw 'DataSafe verification encountered premature EOF.' }
+      $Metrics.HashClock.Start()
+      try { $null=$algorithm.TransformFinalBlock($buffer,0,0) }
+      finally { $Metrics.HashClock.Stop() }
+      return [BitConverter]::ToString($algorithm.Hash).Replace('-','')
+    } finally { $algorithm.Dispose() }
+  } finally { $stream.Dispose() }
+}
+
 function Get-DataSafeProperty($Value, [string]$Name, $DefaultValue = $null) {
   if ($null -eq $Value -or $null -eq $Value.PSObject.Properties[$Name]) {
     return $DefaultValue

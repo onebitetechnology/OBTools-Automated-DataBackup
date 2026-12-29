@@ -1577,6 +1577,7 @@ async function measureOperation(action) {
 function recordBackupMetrics(values, target = backupMetrics.getStore()) {
   if (!target) return;
   const fields = ['launchMs','inspectionMs','catalogMs','sourceScanMs','planningMs','verificationMs',
+    'verificationBytes','verificationReads','verificationReadMs','verificationHashMs','verificationOtherMs',
     'applyMs','journalValidationMs','journalValidationCount','journalWriteMs','journalWriteCount',
     'hashMs','hashCount','commitCheckMs','commitCheckCount',
     'filesChecked','bytesScanned','confirmationMs','operationMs','uiCompletionMs'];

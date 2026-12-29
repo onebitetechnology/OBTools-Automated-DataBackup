@@ -81,9 +81,19 @@ function Initialize-Sample($F,$Case) {
   # Each measured worker starts fresh. Count completed hashes, not progress events.
   [IO.File]::AppendAllText($app,({
     $script:hashFile=(Get-Command Get-DataSafeSha256).ScriptBlock
+    $script:verifyFile=(Get-Command Get-DataSafeVerificationDigest).ScriptBlock
     $script:seenFiles=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     function Get-DataSafeSha256($Path) {
       $digest=& $script:hashFile $Path
+      Record-HashRead $Path
+      $digest
+    }
+    function Get-DataSafeVerificationDigest($Path,$ExpectedLength,$Metrics,$OnBytes) {
+      $digest=& $script:verifyFile $Path $ExpectedLength $Metrics $OnBytes
+      Record-HashRead $Path
+      $digest
+    }
+    function Record-HashRead($Path) {
       if ($Path -like '*\Latest Backup\*') {
         [Console]::WriteLine('__READ_LATEST__')
         if ($script:seenFiles.Add([IO.Path]::GetFullPath($Path))) { [Console]::WriteLine('__FIRST_LATEST__') }
@@ -92,7 +102,6 @@ function Initialize-Sample($F,$Case) {
         [Console]::WriteLine('__READ_SOURCE__')
         if ($script:seenFiles.Add([IO.Path]::GetFullPath($Path))) { [Console]::WriteLine('__FIRST_SOURCE__') }
       }
-      $digest
     }
   }).ToString())
   return @{repo=$repo;baseline=$baseline}

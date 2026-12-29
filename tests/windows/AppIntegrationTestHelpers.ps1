@@ -79,7 +79,7 @@ function Invoke-AppVerificationWorker($Fixture,$Baseline=$null,[switch]$ExpectFa
   return $result
 }
 
-function Test-AppUnchangedVerification($WorkerRoot,[switch]$LockSwapOnly) {
+function Test-AppUnchangedVerification($WorkerRoot,[switch]$LockSwapOnly,[switch]$VerificationOnly) {
   $f=New-AppFixture $WorkerRoot
   try {
     Write-DataSafeJson $f.StatusPath ([PSCustomObject]@{lastBackupAt=$null;lastBackupAttemptAt=$null;lastBackupResult=$null;lastBackupMessage='';destinationStatus='Unknown';recentSnapshots=@()})
@@ -96,8 +96,8 @@ function Test-AppUnchangedVerification($WorkerRoot,[switch]$LockSwapOnly) {
     # Count real Latest Backup hash reads and inject faults only in the copied fixture.
     [IO.File]::AppendAllText((Join-Path $f.Bin DataSafe.AppIntegration.ps1),@'
 
-$script:fixtureHash=(Get-Command Get-DataSafeSha256).ScriptBlock
-function Get-DataSafeSha256($Path) {
+$script:fixtureHash=(Get-Command Get-DataSafeVerificationDigest).ScriptBlock
+function Get-DataSafeVerificationDigest($Path,$ExpectedLength,$Metrics,$OnBytes) {
   if ($Path -like '*\Latest Backup\*') {
     [IO.File]::AppendAllText((Join-Path $PSScriptRoot reads.txt),'x')
     $pending=Join-Path $PSScriptRoot pending-status.json
@@ -116,7 +116,7 @@ function Get-DataSafeSha256($Path) {
     }
     if (Test-Path (Join-Path $PSScriptRoot interrupt)) { throw 'Interrupted verification.' }
   }
-  & $script:fixtureHash $Path
+  & $script:fixtureHash $Path $ExpectedLength $Metrics $OnBytes
 }
 '@)
     $before=Get-AppFixtureInventory @{Root=$f.Destination}
@@ -178,6 +178,7 @@ function Get-DataSafeSha256($Path) {
       if ($before -cne (Get-AppFixtureInventory @{Root=$f.Destination})) { throw "Verification modified repository during $damage." }
     }
     Write-Host 'Rejected damaged, redirected, swapped, interrupted and stale verification.'
+    if ($VerificationOnly) { return }
     $source=Join-Path $f.Source a.txt
     $renamed=Join-Path $f.Source renamed.txt
     foreach ($change in @('content','empty-file','directory','metadata','rename','delete','ordinary')) {

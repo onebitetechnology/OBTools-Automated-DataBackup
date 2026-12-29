@@ -85,7 +85,7 @@ function harness(t, v2 = true) {
       else if (action === 'ResolveLocation') { data = resolveError ? { error: resolveError } : { destinationId: c.destination.id, computerId: 'pc', locationId: 'latest', path: path.join(root, 'resolved-private') }; code = resolveError ? 1 : 0; }
       else if (script === 'inspect-backup-catalog.ps1') data = { schema: 'datasafe.app-catalog', formatVersion: 1, destinationId: c.destination.id, backupFormatVersion: 2, connection: 'connected', volumeMatch: true, state: 'committed', currentComputerId: 'pc', lastKnown: false, checkedAtUtc: '2026-10-19T00:00:00Z', repositories: [{ computerId: 'pc', ownedByCurrentComputer: true, state: 'committed', currentManifestId: 'sha256:old', currentTransactionId: 'old', committedAt: null, backupCreatedAt: '2026-10-18T00:00:00Z', locations: [{ locationId: 'latest', kind: 'latest', partial: false }], capabilities: { browse: true, manualBackup: true, legacyRestore: false, manualVerify: false, automaticRetention: false } }], legacySnapshots: [], warnings: [], latestCommittedAt: null };
       else if (script === 'backup-engine.ps1') {
-        child.stdout.emit('data',Buffer.from('__OB_METRICS__:{"ready":true}\n__OB_METRICS__:{"sourceScanMs":11,"planningMs":3,"verificationMs":9,"filesChecked":4,"bytesScanned":40,"path":"PRIVATE","copyBytes":"SECRET"}\n'));
+        child.stdout.emit('data',Buffer.from('__OB_METRICS__:{"ready":true}\n__OB_METRICS__:{"sourceScanMs":11,"planningMs":3,"verificationMs":9,"verificationBytes":40,"verificationReads":8,"verificationReadMs":3,"verificationHashMs":2,"verificationOtherMs":4,"filesChecked":4,"bytesScanned":40,"path":"PRIVATE","copyBytes":"SECRET"}\n__OB_METRICS__:{"verificationBytes":-1,"verificationReads":-2,"verificationId":"SECRET"}\n'));
         child.stdout.emit('data',Buffer.from('__OB_METRICS__:{"applyMs":42,"journalValidationMs":28,"journalValidationCount":9,"journalWriteMs":31,"journalWriteCount":4,"hashMs":0,"hashCount":8,"commitCheckMs":2,"commitCheckCount":2}\n__OB_METRICS__:{"applyMs":"99","hashCount":-1,"commitCheckMs":"C:/PRIVATE","filePath":12}\n'));
         const operationId = args[args.indexOf('-AppOperationId') + 1];
         child.stdout.emit('data', Buffer.from('__OB_PROGRESS__:' + JSON.stringify({ operationId, destinationId: c.destination.id, backupFormatVersion: 2, phase: 'complete', percent: 100 }) + '\n'));
@@ -204,6 +204,8 @@ test('live adapter logs only aggregate timing fields and hides private verificat
   assert.equal(data.sourceScanMs,11);
   assert.equal(data.planningMs,3);
   assert.equal(data.verificationMs,9);
+  assert.deepEqual([data.verificationBytes,data.verificationReads,data.verificationReadMs,
+    data.verificationHashMs,data.verificationOtherMs],[40,8,3,2,4]);
   assert.equal(data.bytesScanned,40);
   assert.equal(data.filesChecked,4);
   assert.equal(data.applyMs,42);

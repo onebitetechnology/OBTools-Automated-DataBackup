@@ -624,7 +624,8 @@ function Test-DataSafeUnchangedPlan($Plan) {
                                          (ConvertTo-Json -InputObject $Plan.sourceEvidence -Compress))
 }
 
-function Invoke-DataSafeUnchangedVerification($Repository,$Plan,$Baseline,[scriptblock]$CheckAuthority,[scriptblock]$OnChecking) {
+function Invoke-DataSafeUnchangedVerification($Repository,$Plan,$Baseline,[scriptblock]$CheckAuthority,[scriptblock]$OnChecking,$VerificationMetrics,[scriptblock]$OnBytes) {
+  if ($null -eq $VerificationMetrics) { $VerificationMetrics=New-DataSafeVerificationMetrics }
   $path=Join-Path $Repository.MetadataRoot 'operation.lock'
   Assert-DataSafeNoReparsePath $path
   if (Test-DataSafeFile $path) { throw 'Repository requires review before verification.' }
@@ -649,7 +650,7 @@ function Invoke-DataSafeUnchangedVerification($Repository,$Plan,$Baseline,[scrip
       if ($phase -eq 'before') {
         $tx=Read-DataSafeTransaction (Join-Path $repo.TransactionRoot ($pointer.transactionId+'.json'))
         & $OnChecking
-        Assert-DataSafeTransactionTree $repo $Plan.PreviousManifest -Metadata -TimestampToleranceTicks $tx.timestampToleranceTicks
+        Assert-DataSafeTransactionTree $repo $Plan.PreviousManifest -Metadata -TimestampToleranceTicks $tx.timestampToleranceTicks -VerificationMetrics $VerificationMetrics -OnBytes $OnBytes
       }
     }
   } finally { $handle.Dispose() }
@@ -937,7 +938,7 @@ function Test-DataSafeStoredTimestamp([datetime]$Actual,[datetime]$Expected,[lon
           ($Actual.Ticks % 20000000) -eq 0)
 }
 
-function Test-DataSafeTransactionObject([string]$Path, $Entry, [switch]$Metadata, [long]$TimestampToleranceTicks = 0) {
+function Test-DataSafeTransactionObject([string]$Path, $Entry, [switch]$Metadata, [long]$TimestampToleranceTicks = 0, $VerificationMetrics, [scriptblock]$OnBytes) {
   Assert-DataSafeNoReparsePath $Path
   if ($null -eq $Entry) { return (-not (Test-DataSafeFile $Path) -and -not (Test-DataSafeDirectory $Path)) }
   $extended = ConvertTo-DataSafeExtendedPath $Path
@@ -945,7 +946,10 @@ function Test-DataSafeTransactionObject([string]$Path, $Entry, [switch]$Metadata
   else {
     if (-not (Test-DataSafeFile $Path)) { return $false }
     $info = New-Object IO.FileInfo($extended)
-    if ($info.Length -ne $Entry.length -or (Get-DataSafeSha256 $Path) -cne $Entry.sha256) { return $false }
+    if ($info.Length -ne $Entry.length) { return $false }
+    $digest=if ($null -eq $VerificationMetrics) { Get-DataSafeSha256 $Path }
+            else { Get-DataSafeVerificationDigest $Path $Entry.length $VerificationMetrics $OnBytes }
+    if ($digest -cne $Entry.sha256) { return $false }
   }
   if ($Metadata) {
     if ($TimestampToleranceTicks -notin @([long]0,[long]100000,[long]20000000)) { throw 'DataSafe destination timestamp tolerance is invalid.' }
@@ -973,14 +977,14 @@ function Get-DataSafeTransactionTreePaths($Repository, $Manifest) {
   return ,$paths
 }
 
-function Assert-DataSafeTransactionTree($Repository, $Manifest, [switch]$Metadata, [long]$TimestampToleranceTicks = 0) {
+function Assert-DataSafeTransactionTree($Repository, $Manifest, [switch]$Metadata, [long]$TimestampToleranceTicks = 0, $VerificationMetrics, [scriptblock]$OnBytes) {
   $paths = Get-DataSafeTransactionTreePaths $Repository $Manifest
   foreach ($path in $paths.Keys) {
     $entry = $paths[$path]
     if ($null -ne $entry.PSObject.Properties['structural']) {
       Assert-DataSafeNoReparsePath $path
       if (-not (Test-DataSafeDirectory $path)) { throw 'DataSafe manifest parent directory is missing.' }
-    } elseif (-not (Test-DataSafeTransactionObject $path $entry -Metadata:$Metadata -TimestampToleranceTicks $TimestampToleranceTicks)) { throw "DataSafe current tree hash/type/metadata verification failed: $path" }
+    } elseif (-not (Test-DataSafeTransactionObject $path $entry -Metadata:$Metadata -TimestampToleranceTicks $TimestampToleranceTicks -VerificationMetrics $VerificationMetrics -OnBytes $OnBytes)) { throw "DataSafe current tree hash/type/metadata verification failed: $path" }
   }
   $pending = New-Object 'System.Collections.Generic.Stack[string]'; $pending.Push($Repository.LatestRoot)
   while ($pending.Count) {

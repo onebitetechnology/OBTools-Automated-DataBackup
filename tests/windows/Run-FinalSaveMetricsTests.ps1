@@ -60,6 +60,28 @@ function Get-DataSafeDestinationCapabilities($Path) {
     if ($result.outcome -cne 'committed') { throw 'Unexpected backup outcome.' }
     $authority=Read-AppFixtureAuthority $f.Root
     $repo=$authority.repository
+    if ($Measured -and !$BrokenReport) {
+      $baseline=@{transactionId=$result.transactionId;currentManifestId='sha256:'+$authority.pointer.sha256;computerId=$repo.ComputerId;folderName=[IO.Path]::GetFileName($repo.Root);volumeUniqueId='fixture-volume';sourceFingerprint=('a'*64)}
+      $clean=$baseline.Clone()
+      $clean.verifiedAt=$result.verifiedAt
+      $clean.destinationId=$f.Config.destination.id
+      $status=ConvertFrom-DataSafeTransactionJson ([IO.File]::ReadAllText($f.StatusPath))
+      $status | Add-Member appBackups @{$f.Config.destination.id=@{lastClean=$clean}}
+      Write-DataSafeJson $f.StatusPath $status
+      $options+=@('-VerifyBaseline',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $baseline -Compress))))
+      $lines=& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $f.Bin backup-engine.ps1) -ConfigPath $f.ConfigPath -StatusPath $f.StatusPath @options
+      $rows=@($lines -like '__OB_METRICS__:*"verificationMs"*')
+      if ($LASTEXITCODE -or $rows.Count -ne 1) { throw "Expected measured verification: $lines" }
+      $data=ConvertFrom-Json $rows[0].Substring('__OB_METRICS__:'.Length)
+      $fields=@('verificationMs','verificationBytes','verificationReads','verificationReadMs','verificationHashMs','verificationOtherMs')
+      if (Compare-Object $fields @($data.PSObject.Properties.Name) -CaseSensitive) { throw 'Unexpected verification fields.' }
+      foreach ($key in $fields) {
+        if (($data.$key -isnot [int] -and $data.$key -isnot [long]) -or $data.$key -lt 0) { throw "Invalid $key." }
+      }
+      if ($data.verificationBytes -ne 40 -or $data.verificationReads -ne 8 -or
+          $data.verificationMs -ne ($data.verificationReadMs+$data.verificationHashMs+$data.verificationOtherMs)) { throw 'Wrong verification totals.' }
+      Write-Host $rows[0]
+    }
     $journal=Read-DataSafeTransaction (Join-Path $repo.TransactionRoot ($result.transactionId+'.json'))
     if ($journal.state -cne 'committed' -or $authority.pointer.transactionId -cne $journal.transactionId) { throw 'Inconsistent commit.' }
     $null=Assert-DataSafeCurrentPointer $repo $authority.pointer $journal.currentManifest

@@ -622,11 +622,18 @@ function Invoke-IncrementalBackup($Config, $Status) {
         throw 'Scan totals do not match the verification baseline.'
       }
       if ($MeasureBackup) { $stageClock.Restart() }
+      $verification=New-DataSafeVerificationMetrics
       Invoke-DataSafeUnchangedVerification $repo $plan $baseline $checkAuthority {
         Write-ProgressMarker checking '' 3 4 'Checking the existing backup.' (@{activity='checking'} + $scanTotals)
-      }
+      } -VerificationMetrics $verification
       if ($MeasureBackup) {
-        [Console]::WriteLine('__OB_METRICS__:' + (ConvertTo-Json @{verificationMs=$stageClock.ElapsedMilliseconds} -Compress))
+        $total=$stageClock.ElapsedMilliseconds
+        $read=$verification.ReadClock.ElapsedMilliseconds
+        $hash=$verification.HashClock.ElapsedMilliseconds
+        [Console]::WriteLine('__OB_METRICS__:' + (ConvertTo-Json @{
+          verificationMs=$total; verificationBytes=$verification.Bytes; verificationReads=$verification.Reads
+          verificationReadMs=$read; verificationHashMs=$hash; verificationOtherMs=$total-$read-$hash
+        } -Compress))
       }
       # Scheduled catalog inspection treats an active repository lock as recovery.
       if ($ScheduledAppRun) {
