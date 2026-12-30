@@ -86,6 +86,31 @@ try {
   Check ((ScanGroup $report brave profile).status -eq 'included') 'environment expansion'
   Check ((ScanGroup $report outlookData pst).status -eq 'included') 'redirected Documents'
   Check ((ScanGroup $report outlookData pst).count -eq 1 -and @($report.apps.groups | Where-Object kind -eq pst).Count -eq 1) 'one shared archive'
+  foreach ($edition in 'outlookClassic','outlookNew') {
+    $row=$report.apps | Where-Object id -eq $edition
+    Check ($row.installation -eq 'detected' -and !$row.groups.Count) "shared data separate from $edition"
+  }
+  $denied=$ctx.Clone()
+  $denied.GetAttributes={
+    param($p)
+    if ($p -in "$fixture\Local\Google\Chrome\User Data\Profile 2","$fixture\Local\Microsoft\Outlook","$fixture\Roam\Thunderbird\Profiles\b") {
+      throw [UnauthorizedAccessException]::new()
+    }
+    [IO.File]::GetAttributes($p)
+  }
+  $mixed=ConvertTo-DataSafeApplicationReport (Get-DataSafeApplicationInventory standard $denied) @(@{enabled=$true;type='folder';path=$fixture}) $denied
+  foreach ($group in (ScanGroup $mixed chrome bookmarks),(ScanGroup $mixed outlookData pst),(ScanGroup $mixed thunderbird localMail)) {
+    Check ($group.count -eq 1 -and $null -eq $group.bytes -and $group.status -eq 'unknown') "denied sibling $($group.kind)"
+  }
+  Put 'User\Moved\Mail\Local Folders\Other\Sent'
+  $individual=@(
+    @{enabled=$true;type='file';path="$fixture\Roam\Microsoft\Templates\item.oft"}
+    @{enabled=$true;type='folder';path="$fixture\User\Moved\Mail\Local Folders\Other"}
+  )
+  $parts=ConvertTo-DataSafeApplicationReport (Get-DataSafeApplicationInventory standard $ctx) $individual $ctx
+  Check ((ScanGroup $parts outlookData templates).status -eq 'included') 'individual template'
+  $mail=ScanGroup $parts thunderbird localMail
+  Check ($mail.count -eq 1 -and $mail.bytes -eq 6 -and $mail.status -eq 'review') 'mixed local folders'
   Check (($report.apps | Where-Object id -eq chrome).installation -eq 'unknown') 'unknown installation'
   $lone=$scan.Clone()
   $lone.items=@(Found $scan outlookData ost)
@@ -146,6 +171,23 @@ function New-DataSafeApplicationContext {
   Put 'private-sentinel.json' '{"jobs":[],"destination":{"mode":"driveLetter","driveLetter":"","selectedPath":"","baseFolder":"DataSafe Backup"}}'
   $unconfigured=Invoke-DataSafeApplicationScan standard "$fixture\private-sentinel.json" $ctx
   Check (!$unconfigured.partial -and (ScanGroup $unconfigured outlookData pst).count -eq 1) 'unconfigured destination permits discovery'
+  $changing=$ctx.Clone()
+  $changing.GetAttributes={
+    param($p)
+    if ($p -eq "$fixture\Docs\Outlook Files") { Put 'private-sentinel.json' '{"jobs":[]}' }
+    [IO.File]::GetAttributes($p)
+  }
+  Check ($null -eq (Invoke-DataSafeApplicationScan standard "$fixture\private-sentinel.json" $changing)) 'external save discards report'
+  Put 'Settings\config.json' '{"jobs":[]}'
+  $reads=@{folder=0;file=0}
+  $changing.GetAttributes={
+    param($p)
+    if ($p -eq "$fixture\Settings" -and (++$reads.folder) -eq 2) { return 0x410 }
+    if ($p -eq "$fixture\Settings\config.json") { $reads.file++ }
+    [IO.File]::GetAttributes($p)
+  }
+  $recheck=Invoke-DataSafeApplicationScan standard "$fixture\Settings\config.json" $changing
+  Check ($null -eq $recheck -and $reads.folder -eq 2 -and $reads.file -eq 1) 'settings recheck stops at changed ancestor'
   $huge=$scan.Clone()
   $huge.items=@([pscustomobject]@{app='chrome';kind='profile';path=$fixture;bytes=9007199254740992L;incomplete=$false;review=$false})
   $over=ConvertTo-DataSafeApplicationReport $huge @() $ctx

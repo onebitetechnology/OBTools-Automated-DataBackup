@@ -696,8 +696,8 @@ test('application IPC restricts scan and cancel to the live local main frame and
   const url=require('url').pathToFileURL(path.join(path.dirname(mainPath),'index.html')).href;
   Object.assign(sender,{isDestroyed:()=>sender.dead,mainFrame:{url}});
   vm.runInContext(`
-    mainWindow={webContents:ownerFixture};
-    watchApplicationOwner(ownerFixture);
+    mainWindow=Object.assign(new ownerFixture.constructor(),{webContents:ownerFixture});
+    watchApplicationOwner(mainWindow);
     writeLauncherLog=()=>{throw Error('unexpected launcher logging')};
   `,h.context);
   const event={sender,senderFrame:sender.mainFrame};
@@ -730,6 +730,10 @@ test('application IPC restricts scan and cancel to the live local main frame and
   assert.equal(h.calls.length,1);
   assert.equal((await blocked).code,'busy');
   child.emit('close',1);
+  const hidden=scan(event,'standard');
+  vm.runInContext("mainWindow.emit('close')",h.context);
+  assert.equal(h.calls.at(-1).child.killed,true);
+  assert.equal((await hidden).code,'cancelled');
   for(const reason of ['did-start-navigation','render-process-gone','destroyed']) {
     const run=scan(event,'standard');
     sender.emit(reason);
@@ -749,14 +753,14 @@ test('saving settings cancels pending application coverage',async t=>{
   vm.runInContext('writeJson(dataPaths().configPath,{jobs:[]})',h.context);
   assert.equal((await run).code,'cancelled');
   assert.equal(h.calls[0].child.killed,true);
+  const probe=t.mock.method(fs,'lstatSync',()=>{throw Error('unexpected main process probe')});
   const again=h.handlers.get('application:scan')({sender,senderFrame:sender.mainFrame},'standard');
-  fs.writeFileSync(h.configPath,JSON.stringify(h.config));
+  assert.equal(probe.mock.callCount(),0);
   const child=h.calls[1].child;
-  const apps=['chrome','edge','brave','firefox','opera','thunderbird','outlookClassic','outlookNew','outlookData']
-    .map(id=>({id,installation:'unknown',groups:[]}));
-  child.stdout.emit('data',Buffer.from(JSON.stringify({version:1,mode:'standard',partial:false,apps})));
-  child.emit('close',0);
+  child.emit('close',2); // Worker detected an external edit after discovery.
   assert.equal((await again).code,'cancelled');
+  assert.equal(probe.mock.callCount(),0);
+  probe.mock.restore();
 });
 
 test('recovery accepts only main app frame; shares backup queue and cleans up private requests without saving state',async t=>{

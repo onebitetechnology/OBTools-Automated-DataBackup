@@ -76,9 +76,12 @@ test('preview hidden; manual check uses saved settings and labels separate evide
   h.pending.shift()(sample());
   await scan;
   assert.match(h.status.text,/incomplete/i);
-  for (const pattern of [/Chrome.*Installation unknown.*Bookmarks.*2 MB.*Included.*profile.*1 GB.*Not included/i,
-    /Edge.*Installation detected.*Needs review/i,/Local mail.*Unable to check/i,/OST.*not portable/i,
-    /passwords/i,/sync/i,/reconnect/i,/PST/i]) assert.match(h.results.text,pattern);
+  const section=name=>h.results.children.find(node=>node.children[0]?.textContent===name).text;
+  assert.match(section('Google Chrome'),/Installation unknown.*Bookmarks.*2 MB.*Included.*Profile data.*1 GB.*Not included/);
+  assert.match(section('Microsoft Edge'),/Installation detected.*Bookmarks.*Needs review/);
+  assert.match(section('Thunderbird'),/Local mail.*Unable to check.*reconnect/);
+  assert.match(section('Shared Outlook data'),/OST caches.*Needs review.*PST.*not portable/);
+  assert.match(h.results.text,/sync.*passwords/);
   h.help.click();
   assert.deepEqual(h.calls,['standard','help']);
   assert.equal(h.results.text,'');

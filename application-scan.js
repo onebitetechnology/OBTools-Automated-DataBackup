@@ -87,6 +87,7 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
         });
         child.once('close', exit => {
           if (active !== finish) return;
+          if (exit === 2 && !size) return finish('cancelled'); // Settings changed during discovery.
           if (exit !== 0) return unavailable();
           try {
             const line = Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');

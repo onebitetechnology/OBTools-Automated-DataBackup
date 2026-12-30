@@ -1985,7 +1985,9 @@ const applicationScan = require('./application-scan').createApplicationScanServi
   configPath: dataPaths().configPath
 });
 
-function watchApplicationOwner(owner) {
+function watchApplicationOwner(window) {
+  const owner = window.webContents;
+  window.on('close', applicationScan.cancel);
   owner.on('did-start-navigation', applicationScan.cancel);
   owner.on('render-process-gone', applicationScan.cancel);
   owner.once('destroyed', applicationScan.cancel);
@@ -1997,21 +1999,10 @@ function applicationFrame({sender,senderFrame}) {
     senderFrame.url === require('url').pathToFileURL(path.join(APP_ROOT,'index.html')).href;
 }
 
-// Also discard coverage if another process replaced or edited the saved selections.
-function scanConfigStamp() {
-  const file = fs.lstatSync(dataPaths().configPath,{bigint:true,throwIfNoEntry:false});
-  return file && [file.ino,file.size,file.mtimeNs,file.ctimeNs].join(':');
-}
-
 ipcMain.handle('application:scan', async (event,...args) => {
   if (!applicationFrame(event) || args.length !== 1) return {ok:false,code:'invalid'};
   if (isQuitting || !/^[a-z]:[\\/]/i.test(scanExe)) return {ok:false,code:'unavailable'};
-  try {
-    const stamp = scanConfigStamp();
-    const result = await applicationScan.scan(args[0]);
-    if (result.ok && stamp !== scanConfigStamp()) return {ok:false,code:'cancelled'};
-    return result;
-  } catch { return {ok:false,code:'unavailable'}; }
+  return applicationScan.scan(args[0]);
 });
 ipcMain.handle('application:cancel', (event,...args) =>
   applicationFrame(event) && !args.length ? applicationScan.cancel() : false);
@@ -2184,7 +2175,7 @@ function createWindow() {
   });
   mainWindow = window;
   const owner = window.webContents;
-  watchApplicationOwner(owner);
+  watchApplicationOwner(window);
   owner.on('did-start-navigation',()=>recovery.invalidate(owner));
   owner.on('render-process-gone',()=>recovery.invalidate(owner));
   owner.once('destroyed',()=>recovery.invalidate(owner));

@@ -51,7 +51,7 @@ function Get-DataSafeApplicationInventory {
           if (Test-DataSafeScanWithin $Path $dir) { $Review=$true; break }
         }
       }
-      $item=[pscustomobject]@{app=$App;kind=$Kind;path=$Path;bytes=[long]0;incomplete=$false;review=$Review}
+      $item=[pscustomobject]@{app=$App;kind=$Kind;path=$Path;bytes=[long]0;incomplete=$false;review=$Review;files=$null}
       $known[$key]=$item
       $items.Add($item)
     }
@@ -63,6 +63,17 @@ function Get-DataSafeApplicationInventory {
     if (!$Owner) { $Owner=Add-Item $App $Kind $null }
     $Owner.incomplete=$true
     $Owner.bytes=$null
+  }
+  function Set-LocationIncomplete($App,$Kind,$Owner=$null) {
+    Set-Incomplete $App $Kind $Owner
+    # A candidate directory can contain more than its primary data kind.
+    if ($Kind -eq 'profile') {
+      if ($App -eq 'thunderbird') { Set-Incomplete $App localMail }
+      elseif ($App) { Set-Incomplete $App bookmarks }
+    } elseif ($App -eq 'outlookData') {
+      if ($Kind -ne 'pst') { Set-Incomplete $App pst }
+      if ($Kind -ne 'ost') { Set-Incomplete $App ost }
+    }
   }
   function Assert-Budget {
     if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw 'Scan limit' }
@@ -129,7 +140,14 @@ function Get-DataSafeApplicationInventory {
 
   function Add-File($File,$Owner) {
     if ($Owner -and $counted.Add($File.FullName) -and !$Owner.incomplete) {
-      try { $Owner.bytes+=$File.Length }
+      try {
+        $Owner.bytes+=$File.Length
+        if ($Owner.kind -in 'profile','localMail','templates','signatures') {
+          # At most one reference per counted file, bounded by the traversal budget.
+          if ($null -eq $Owner.files) { $Owner.files=[Collections.Generic.List[string]]::new() }
+          $Owner.files.Add($File.FullName)
+        }
+      }
       catch { Set-Incomplete $Owner.app $Owner.kind $Owner }
     }
   }
@@ -172,7 +190,7 @@ function Get-DataSafeApplicationInventory {
   # Stream one directory at a time. Defer descent until sibling marker names establish
   # ownership, so file ordering cannot change the totals. Never open data files.
   function Visit-Directory($Dir,$App,$Kind,$Depth,$Owner=$null) {
-    if ($Depth -gt $limits.MaxDepth) { Set-Incomplete $App $Kind $Owner; return }
+    if ($Depth -gt $limits.MaxDepth) { Set-LocationIncomplete $App $Kind $Owner; return }
     # A shallow known-profile probe must not block later deep traversal.
     $visitKey=if ($Kind -eq 'profile' -and !$Owner) { "$App|$Dir" } else { $Dir }
     if (!$visited.Add($visitKey) -or ($visitKey -ne $Dir -and $visited.Contains($Dir))) { return }
@@ -208,7 +226,7 @@ function Get-DataSafeApplicationInventory {
         }
       }
     } catch {
-      Set-Incomplete $App $Kind $Owner
+      Set-LocationIncomplete $App $Kind $Owner
       if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
       return
     } finally {
@@ -237,7 +255,7 @@ function Get-DataSafeApplicationInventory {
         $Owner=Add-Item $App profile $Dir
       }
     }
-    if ($failed) { Set-Incomplete $App $Kind $Owner }
+    if ($failed) { Set-LocationIncomplete $App $Kind $Owner }
     foreach ($file in $files) {
       if ($clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw 'Scan limit' }
       if ($file.Extension -eq '.pst' -and ($App -eq 'outlookData' -or (In-DeepScope $file.FullName))) {
@@ -266,7 +284,7 @@ function Get-DataSafeApplicationInventory {
       if (!($attr -band 16)) { throw 'Directory expected' }
       Visit-Directory (ConvertTo-DataSafeScanPath $Path) $App $Kind 0
     } catch {
-      Set-Incomplete $App $Kind
+      Set-LocationIncomplete $App $Kind
       if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
     }
   }
@@ -309,7 +327,7 @@ function Get-DataSafeApplicationInventory {
           Scan-Known $target $id
         }
       } catch {
-        Set-Incomplete $id profile
+        Set-LocationIncomplete $id profile
         if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
       }
     }
@@ -418,6 +436,26 @@ function ConvertTo-DataSafeApplicationReport {
     if (!$item.path) { continue }
     $group.count++
     if (!$selected) { continue }
+    # Keep one logical count per folder, testing its assigned files independently.
+    # Sibling files arrive consecutively, so walk their ancestors just once.
+    if ($item.PSObject.Properties['files'] -and $item.files) {
+      $lastDir=$null
+      $any=$false
+      $miss=$false
+      foreach ($file in $item.files) {
+        $dir=[IO.Path]::GetDirectoryName($file)
+        if ($dir -ne $lastDir) {
+          $lastDir=$dir
+          while ($dir -and !$selected.folders.Contains($dir)) { $dir=[IO.Path]::GetDirectoryName($dir) }
+          $folderSelected=[bool]$dir
+        }
+        if ($folderSelected -or $selected.files.Contains($file)) { $any=$true }
+        else { $miss=$true }
+        if ($any -and $miss) { $group.review=$true; break }
+      }
+      if ($any) { $group.covered++ }
+      continue
+    }
     # Walk ancestors lexically, never stat an arbitrary saved selection.
     $cursor=$item.path
     if ($item.kind -in 'bookmarks','pst','ost') {
@@ -501,20 +539,24 @@ function Get-DataSafeScanExclusions($Config,$FixedDrives) {
   }
 }
 
+function Read-DataSafeScanSettings($ConfigPath,$ctx) {
+  $path=ConvertTo-DataSafeScanPath $ConfigPath
+  $attr=Get-DataSafeScanLocalAttributes $path $ctx
+  if ($null -eq $attr -or ($attr -band 16)) { throw 'Invalid settings' }
+  $stream=[IO.File]::OpenRead($path)
+  try {
+    if ($stream.Length -gt 8388608) { throw 'Settings limit' }
+    $reader=[IO.BinaryReader]::new($stream)
+    $bytes=$reader.ReadBytes([int]$stream.Length)
+    if ($bytes.Length -ne $stream.Length) { throw 'Settings changed' }
+  } finally { $stream.Dispose() }
+  return [Text.UTF8Encoding]::new($false,$true).GetString($bytes).TrimStart([char]0xfeff)
+}
+
 function Invoke-DataSafeApplicationScan($Mode,$ConfigPath,$Context) {
   $ctx=$Context.Clone()
   try {
-    $path=ConvertTo-DataSafeScanPath $ConfigPath
-    $attr=Get-DataSafeScanLocalAttributes $path $ctx
-    if ($null -eq $attr -or ($attr -band 16)) { throw 'Invalid settings' }
-    $stream=[IO.File]::OpenRead($path)
-    try {
-      if ($stream.Length -gt 8388608) { throw 'Settings limit' }
-      $reader=[IO.BinaryReader]::new($stream)
-      $bytes=$reader.ReadBytes([int]$stream.Length)
-      if ($bytes.Length -ne $stream.Length) { throw 'Settings changed' }
-    } finally { $stream.Dispose() }
-    $json=[Text.UTF8Encoding]::new($false,$true).GetString($bytes).TrimStart([char]0xfeff)
+    $json=Read-DataSafeScanSettings $ConfigPath $ctx
     if ($json -notmatch '^\s*\{') { throw 'Invalid settings' }
     $config=ConvertFrom-Json -InputObject $json -ErrorAction Stop
     if ($config.jobs -isnot [array]) { throw 'Invalid jobs' }
@@ -526,5 +568,12 @@ function Invoke-DataSafeApplicationScan($Mode,$ConfigPath,$Context) {
     $config=@{jobs=$null}
   }
   $inventory=Get-DataSafeApplicationInventory $Mode $ctx
-  ConvertTo-DataSafeApplicationReport $inventory $config.jobs $ctx
+  $report=ConvertTo-DataSafeApplicationReport $inventory $config.jobs $ctx
+  if ($null -ne $config.jobs) {
+    # Revalidate all ancestors before comparing the bounded saved settings.
+    try {
+      if (!$json.Equals((Read-DataSafeScanSettings $ConfigPath $ctx))) { return }
+    } catch { return }
+  }
+  return $report
 }
