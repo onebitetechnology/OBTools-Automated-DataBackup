@@ -1,0 +1,95 @@
+'use strict';
+
+const browser = ['profile','bookmarks'];
+const kinds = new Map([
+  ['chrome',browser], ['edge',browser], ['brave',browser], ['firefox',browser], ['opera',browser],
+  ['thunderbird',['profile','localMail']], ['outlookClassic',[]], ['outlookNew',[]],
+  ['outlookData',['pst','ost','signatures','templates']]
+]);
+
+function exact(value, keys) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value,key));
+}
+
+function amount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function validReport(report, mode) {
+  if (!exact(report,['version','mode','partial','apps']) || report.version !== 1 ||
+      report.mode !== mode || typeof report.partial !== 'boolean' ||
+      !Array.isArray(report.apps) || report.apps.length !== kinds.size) return false;
+  const remaining = new Set(kinds.keys());
+  for (const app of report.apps) {
+    if (!exact(app,['id','installation','groups']) || !remaining.delete(app.id) ||
+        !['detected','unknown'].includes(app.installation) || !Array.isArray(app.groups)) return false;
+    const allowed = new Set(kinds.get(app.id));
+    for (const group of app.groups) {
+      if (!exact(group,['kind','count','bytes','status']) || !allowed.delete(group.kind) ||
+          !amount(group.count) || !(group.bytes === null || amount(group.bytes)) ||
+          !['included','excluded','review','unknown'].includes(group.status)) return false;
+      if (!report.partial && (group.bytes === null || group.status === 'unknown')) return false;
+      if ((group.bytes === null || !group.count) && ['included','excluded'].includes(group.status)) return false;
+    }
+  }
+  return true;
+}
+
+function createApplicationScanService({spawn,exe,worker,configPath}) {
+  let active;
+  function cancel() {
+    if (!active) return false;
+    active('cancelled');
+    return true;
+  }
+
+  async function scan(mode) {
+    if (mode !== 'standard' && mode !== 'deep') return {ok:false,code:'invalid'};
+    if (active) return {ok:false,code:'busy'};
+    return new Promise(resolve => {
+      let child, timer, size = 0;
+      const chunks = [];
+      function finish(code, report) {
+        // A killed worker may still emit data or close after a retry starts.
+        if (active !== finish) return;
+        active = null;
+        clearTimeout(timer);
+        if (code) {
+          try { child?.kill(); } catch { /* Already gone. */ }
+          resolve({ok:false,code});
+        } else resolve({ok:true,report});
+      }
+      const unavailable = () => finish('unavailable');
+      active = finish;
+      try {
+        child = spawn(exe,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+          worker,'-Mode',mode,'-ConfigPath',configPath],
+          {windowsHide:true,shell:false,stdio:['ignore','pipe','pipe']});
+        timer = setTimeout(() => finish('timeout'), mode === 'deep' ? 105000 : 25000);
+        for (const source of [child,child.stdout,child.stderr]) source.on('error', unavailable);
+        child.stderr.on('data', chunk => { if (chunk.length) unavailable(); });
+        child.stdout.on('data', chunk => {
+          if (active !== finish) return;
+          size += Buffer.byteLength(chunk);
+          if (size > 65536) return unavailable();
+          chunks.push(Buffer.from(chunk));
+        });
+        child.once('close', exit => {
+          if (active !== finish) return;
+          if (exit !== 0) return unavailable();
+          try {
+            const line = Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
+            if (/[\r\n]/.test(line)) return unavailable();
+            const report = JSON.parse(line);
+            if (!validReport(report,mode)) return unavailable();
+            finish(null,report);
+          } catch { unavailable(); }
+        });
+      } catch { unavailable(); }
+    });
+  }
+  return {scan,cancel};
+}
+
+module.exports = {createApplicationScanService};

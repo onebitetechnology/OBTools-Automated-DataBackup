@@ -84,6 +84,13 @@ function harness(t, v2 = true) {
     }, Tray: function() {}, dialog: {} };
   let resolveError = null, held = null;
   const spawn = (_exe, args, options) => {
+    if (args.some(arg => path.basename(arg) === 'scan-applications.ps1')) {
+      const child = Object.assign(new EventEmitter(), {
+        stdout:new EventEmitter(), stderr:new EventEmitter(), kill(){ this.killed=true; }
+      });
+      calls.push({exe:_exe,args,options,child});
+      return child;
+    }
     if (args.includes('-RequestPath')) {
       const file = args[args.indexOf('-RequestPath')+1];
       calls.push({file, request:JSON.parse(fs.readFileSync(file,'utf8')), args});
@@ -681,6 +688,72 @@ test('active guided operation excludes manual, scheduled and legacy operations',
   await tasks;
   assert.deepEqual([...h.context.started],['manual','scheduled','legacy']);
 });
+test('application IPC restricts scan and cancel to the live local main frame and fixed arguments',async t=>{
+  const h=harness(t);
+  const scan=h.handlers.get('application:scan'), cancel=h.handlers.get('application:cancel');
+  assert.equal(typeof scan,'function');
+  const sender=h.context.ownerFixture=new EventEmitter();
+  const url=require('url').pathToFileURL(path.join(path.dirname(mainPath),'index.html')).href;
+  Object.assign(sender,{isDestroyed:()=>sender.dead,mainFrame:{url}});
+  vm.runInContext(`
+    mainWindow={webContents:ownerFixture};
+    watchApplicationOwner(ownerFixture);
+    writeLauncherLog=()=>{throw Error('unexpected launcher logging')};
+  `,h.context);
+  const event={sender,senderFrame:sender.mainFrame};
+  for(const args of [[],['standard','extra'],[{}],['fast']])
+    assert.equal((await scan(event,...args)).code,'invalid');
+  sender.dead=true;
+  assert.equal((await scan(event,'standard')).code,'invalid');
+  sender.dead=false;
+  sender.mainFrame.url='file:///wrong.html';
+  assert.equal((await scan(event,'standard')).code,'invalid');
+  sender.mainFrame.url=url;
+  assert.equal(h.calls.length,0);
+  const pending=scan(event,'deep');
+  const {exe,args,options,child}=h.calls[0];
+  assert.equal(exe,path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe'));
+  assert.deepEqual([...args],['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+    path.join(path.dirname(mainPath),'windows','scan-applications.ps1'),'-Mode','deep','-ConfigPath',h.configPath]);
+  assert.equal(options.windowsHide,true);
+  assert.equal(options.shell,false);
+  for(const bad of [{sender,senderFrame:{}},{sender:{...sender},senderFrame:sender.mainFrame}]) {
+    assert.equal((await scan(bad,'deep')).code,'invalid');
+    assert.equal(await cancel(bad),false);
+  }
+  assert.equal(await cancel(event,{}),false);
+  assert.equal(await cancel(event),true);
+  assert.equal(child.killed,true);
+  assert.equal((await pending).code,'cancelled');
+  for(const reason of ['did-start-navigation','render-process-gone','destroyed']) {
+    const run=scan(event,'standard');
+    sender.emit(reason);
+    assert.equal((await run).code,'cancelled');
+    assert.equal(h.calls.at(-1).child.killed,true);
+  }
+  assert.deepEqual(h.readConfig(),h.config);
+  assert.equal(fs.readFileSync(path.join(h.root,'status.json'),'utf8'),'{}');
+});
+
+test('saving settings cancels pending application coverage',async t=>{
+  const h=harness(t);
+  const sender=vm.runInContext(`
+    mainWindow={webContents:{isDestroyed:()=>false,mainFrame:{url:require('url').pathToFileURL(path.join(APP_ROOT,'index.html')).href}}};
+    mainWindow.webContents`,h.context);
+  const run=h.handlers.get('application:scan')({sender,senderFrame:sender.mainFrame},'standard');
+  vm.runInContext('writeJson(dataPaths().configPath,{jobs:[]})',h.context);
+  assert.equal((await run).code,'cancelled');
+  assert.equal(h.calls[0].child.killed,true);
+  const again=h.handlers.get('application:scan')({sender,senderFrame:sender.mainFrame},'standard');
+  fs.writeFileSync(h.configPath,JSON.stringify(h.config));
+  const child=h.calls[1].child;
+  const apps=['chrome','edge','brave','firefox','opera','thunderbird','outlookClassic','outlookNew','outlookData']
+    .map(id=>({id,installation:'unknown',groups:[]}));
+  child.stdout.emit('data',Buffer.from(JSON.stringify({version:1,mode:'standard',partial:false,apps})));
+  child.emit('close',0);
+  assert.equal((await again).code,'cancelled');
+});
+
 test('recovery accepts only main app frame; shares backup queue and cleans up private requests without saving state',async t=>{
   const h=harness(t);
   const choose=h.handlers.get('recovery:choose');

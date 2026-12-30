@@ -147,6 +147,7 @@ function readJson(filePath) {
 
 function writeJson(filePath, value) {
   fs.writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  if (filePath === dataPaths().configPath) applicationScan.cancel();
 }
 
 function defaultUpdateChannelForVersion(version = app.getVersion()) {
@@ -1976,6 +1977,45 @@ function withMainBackupOperation(action) {
   return operation;
 }
 
+const scanExe = path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
+const applicationScan = require('./application-scan').createApplicationScanService({
+  spawn,
+  exe: scanExe,
+  worker: path.join(WINDOWS_DIR,'scan-applications.ps1'),
+  configPath: dataPaths().configPath
+});
+
+function watchApplicationOwner(owner) {
+  owner.on('did-start-navigation', applicationScan.cancel);
+  owner.on('render-process-gone', applicationScan.cancel);
+  owner.once('destroyed', applicationScan.cancel);
+}
+
+function applicationFrame({sender,senderFrame}) {
+  return process.platform === 'win32' && sender && sender === mainWindow?.webContents &&
+    !sender.isDestroyed() && senderFrame && senderFrame === sender.mainFrame &&
+    senderFrame.url === require('url').pathToFileURL(path.join(APP_ROOT,'index.html')).href;
+}
+
+// Also discard coverage if another process replaced or edited the saved selections.
+function scanConfigStamp() {
+  const file = fs.lstatSync(dataPaths().configPath,{bigint:true,throwIfNoEntry:false});
+  return file && [file.ino,file.size,file.mtimeNs,file.ctimeNs].join(':');
+}
+
+ipcMain.handle('application:scan', async (event,...args) => {
+  if (!applicationFrame(event) || args.length !== 1) return {ok:false,code:'invalid'};
+  if (isQuitting || !/^[a-z]:[\\/]/i.test(scanExe)) return {ok:false,code:'unavailable'};
+  try {
+    const stamp = scanConfigStamp();
+    const result = await applicationScan.scan(args[0]);
+    if (result.ok && stamp !== scanConfigStamp()) return {ok:false,code:'cancelled'};
+    return result;
+  } catch { return {ok:false,code:'unavailable'}; }
+});
+ipcMain.handle('application:cancel', (event,...args) =>
+  applicationFrame(event) && !args.length ? applicationScan.cancel() : false);
+
 // Only original-location recovery needs the local config and computer identity.
 async function recoveryWorker(request, progress) {
   const dir = await fs.promises.mkdtemp(path.join(app.getPath('userData'), '.recovery-'));
@@ -2144,6 +2184,7 @@ function createWindow() {
   });
   mainWindow = window;
   const owner = window.webContents;
+  watchApplicationOwner(owner);
   owner.on('did-start-navigation',()=>recovery.invalidate(owner));
   owner.on('render-process-gone',()=>recovery.invalidate(owner));
   owner.once('destroyed',()=>recovery.invalidate(owner));
@@ -2423,6 +2464,7 @@ app.on("child-process-gone", (_event, details) => {
 });
 
 app.on("before-quit", event => {
+  applicationScan.cancel();
   if (recovery.isCopying()) {
     event.preventDefault();
     isQuitting = false;

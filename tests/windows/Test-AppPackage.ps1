@@ -42,7 +42,7 @@ function compare(relative, target) {
   if (!original.equals(packaged)) throw new Error('Source/resource mismatch: ' + relative);
   hashes.push({ path: relative.replaceAll('\\', '/'), sha256: crypto.createHash('sha256').update(packaged).digest('hex') });
 }
-const modules = ['backup-safety.js', 'backup-format.js', 'backup-catalog.js', 'backup-service.js', 'backup-view.js',
+const modules = ['application-scan.js', 'backup-safety.js', 'backup-format.js', 'backup-catalog.js', 'backup-service.js', 'backup-view.js',
   'backup-health.js', 'backup-controller.js', 'health-runtime.js', 'customer-care.js', 'recovery-service.js', 'recovery-view.js'];
 for (const name of modules) {
   compare(name, path.join(app, name));
@@ -83,8 +83,9 @@ function walk(relative, targetRoot) {
 walk('windows', resources);
 // Even a matching pair of trees is incomplete if a required worker is absent.
 for (const name of ['guided-restore.ps1', 'DataSafe.RecoveryIndex.ps1', 'DataSafe.RecoveryCopy.ps1',
+  'scan-applications.ps1', 'DataSafe.ApplicationScan.ps1',
   'backup-engine.ps1', 'DataSafe.Transaction.ps1', 'DataSafe.IncrementalPlan.ps1', 'DataSafe.AppIntegration.ps1']) {
-  if (!hashes.some(file => file.path === 'windows/' + name)) throw new Error('Missing recovery resource: ' + name);
+  if (!hashes.some(file => file.path === 'windows/' + name)) throw new Error('Missing required resource: ' + name);
 }
 walk('data', resources);
 walk('assets', app);

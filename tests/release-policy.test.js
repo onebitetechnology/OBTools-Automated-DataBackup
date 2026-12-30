@@ -48,7 +48,7 @@ test('stable config preserves existing stable metadata behavior', async () => {
 test('packaging includes new policy modules and complete Windows resources', () => {
   const builder = config('1.0.10-beta.70');
   for (const name of ['backup-safety.js', 'backup-format.js', 'backup-catalog.js', 'backup-service.js', 'backup-view.js',
-    'backup-health.js', 'backup-controller.js', 'health-runtime.js', 'customer-care.js']) {
+    'backup-health.js', 'backup-controller.js', 'health-runtime.js', 'customer-care.js', 'application-scan.js']) {
     assert.ok(builder.files.includes(name), name);
   }
   assert.ok(builder.extraResources.some(resource => resource.from === 'windows' && resource.to === 'windows' && !resource.filter));
@@ -281,7 +281,8 @@ test('package checker uses real Electron ASAR resolution and rejects omitted or 
       const audit = JSON.parse(result.stdout);
       assert.equal(audit.moduleResolution, 'packaged-electron-asar');
       assert.ok(audit.hashes.some(file => file.path === 'windows/DataSafe.AppIntegration.ps1'));
-      for (const asset of ['recovery-service.js', 'recovery-view.js', 'windows/guided-restore.ps1',
+      for (const asset of ['application-scan.js', 'windows/scan-applications.ps1', 'windows/DataSafe.ApplicationScan.ps1',
+        'recovery-service.js', 'recovery-view.js', 'windows/guided-restore.ps1',
         'windows/DataSafe.RecoveryCopy.ps1', 'windows/DataSafe.RecoveryIndex.ps1',
         'windows/backup-engine.ps1', 'windows/DataSafe.Transaction.ps1', 'windows/DataSafe.IncrementalPlan.ps1']) {
         assert.ok(audit.hashes.some(file => file.path === asset), asset);

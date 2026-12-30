@@ -1,0 +1,97 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { createApplicationScanService } = require('../application-scan');
+
+function fixture() {
+  const children = [];
+  function spawn(exe, args, options) {
+    const child = Object.assign(new EventEmitter(), {
+      exe, args, options, stdout: new EventEmitter(), stderr: new EventEmitter(),
+      kill() { this.killed = true; return true; },
+      reply(line, code = 0) {
+        this.stdout.emit('data', Buffer.from(line.slice(0, 10)));
+        this.stdout.emit('data', Buffer.from(line.slice(10)));
+        this.emit('close', code);
+      }
+    });
+    children.push(child);
+    return child;
+  }
+  return {children, ...createApplicationScanService({spawn, exe:'C:/system/powershell.exe',
+    worker:'C:/app/windows/scan-applications.ps1', configPath:'C:/fixture/config.json'})};
+}
+
+function report() {
+  const apps = ['chrome','edge','brave','firefox','opera','thunderbird','outlookClassic','outlookNew','outlookData']
+    .map(id => ({id, installation:'unknown', groups:[]}));
+  apps[0].groups.push({kind:'bookmarks', count:1, bytes:100, status:'included'});
+  apps[3].groups.push({kind:'profile', count:0, bytes:null, status:'review'});
+  apps[5].groups.push({kind:'localMail', count:1, bytes:42, status:'excluded'});
+  apps[8].groups.push({kind:'pst', count:0, bytes:null, status:'unknown'});
+  return {version:1, mode:'standard', partial:true, apps};
+}
+
+test('only a matching, bounded worker report reaches the caller', async () => {
+  const h = fixture();
+  const pending = h.scan('standard');
+  h.children[0].reply(JSON.stringify(report()) + '\r\n');
+  assert.deepEqual(await pending, {ok:true, report:report()});
+  for (const mutate of [
+    r => r.path='PRIVATE', r => r.version=2, r => r.mode='deep', r => r.partial=false,
+    r => r.apps.pop(), r => r.apps[0].id='edge', r => r.apps[1].name='PRIVATE',
+    r => r.apps[1].installation='yes', r => r.apps[6].groups.push(...r.apps[8].groups),
+    r => r.apps[0].groups.push(...r.apps[0].groups),
+    (_,g) => g.kind='pst', (_,g) => g.status='PRIVATE', (_,g) => g.path='PRIVATE',
+    (_,g) => g.count=-1, (_,g) => g.count=1.5, (_,g) => g.bytes=2**53, (_,g) => g.bytes=null
+  ]) {
+    const r = report();
+    mutate(r, r.apps[0].groups[0]);
+    const result = h.scan('standard');
+    h.children.at(-1).reply(JSON.stringify(r));
+    assert.deepEqual(await result, {ok:false, code:'unavailable'}, String(mutate));
+  }
+});
+
+test('malformed, multiline, oversized and failed worker output stays private', async () => {
+  const line = JSON.stringify(report());
+  for (const fail of [
+    c => c.reply('PRIVATE'), c => c.reply(line+'\n\n'), c => c.reply(line,1),
+    c => c.stdout.emit('data', Buffer.alloc(65537)), c => c.stderr.emit('data', 'PRIVATE'),
+    c => c.emit('error', new Error('PRIVATE')), c => c.stdout.emit('error', new Error('PRIVATE'))
+  ]) {
+    const h = fixture();
+    const pending = h.scan('standard');
+    fail(h.children[0]);
+    assert.deepEqual(await pending, {ok:false, code:'unavailable'});
+  }
+});
+
+test('single flight, stop and late replies cannot affect a retry', async () => {
+  const h = fixture();
+  assert.equal((await h.scan(['deep'])).code,'invalid');
+  const first = h.scan('deep');
+  assert.equal((await h.scan('standard')).code,'busy');
+  assert.equal(h.children.length,1);
+  assert.equal(h.cancel(),true);
+  assert.equal(h.cancel(),false);
+  assert.equal(h.children[0].killed,true);
+  assert.deepEqual(await first,{ok:false,code:'cancelled'});
+  const retry = h.scan('standard');
+  h.children[0].reply('PRIVATE');
+  h.children[1].reply(JSON.stringify(report()));
+  assert.equal((await retry).ok,true);
+});
+
+test('both modes kill stalled workers at their deadline', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const [mode, limit] of [['standard',25000],['deep',105000]]) {
+    const h = fixture();
+    const pending = h.scan(mode);
+    t.mock.timers.tick(limit-1);
+    assert.equal(h.children[0].killed,undefined);
+    t.mock.timers.tick(1);
+    assert.equal(h.children[0].killed,true);
+    assert.deepEqual(await pending,{ok:false,code:'timeout'});
+  }
+});

@@ -63,6 +63,8 @@ contextBridge.exposeInMainWorld("onebiteDesktop", {
   inspectPath: (targetPath) => ipcRenderer.invoke("job:inspect-path", targetPath),
   pickDestinationFolder: () => ipcRenderer.invoke("destination:pick-folder"),
   pickBrandingLogo: () => ipcRenderer.invoke("branding:pick-logo"),
+  scanApplications: mode => ipcRenderer.invoke("application:scan", mode),
+  cancelApplicationScan: () => ipcRenderer.invoke("application:cancel"),
   chooseRecoveryDrive: () => ipcRenderer.invoke("recovery:choose"),
   listRecovery: payload => ipcRenderer.invoke("recovery:list", payload),
   reviewRecovery: payload => ipcRenderer.invoke("recovery:review", payload),
