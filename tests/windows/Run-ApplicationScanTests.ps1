@@ -112,6 +112,16 @@ try {
     Check ($conflict.partial -and @($conflict.items | Where-Object { $_.app -eq $id -and $_.review }).Count -gt 0) 'disputed profile review'
   }
   Check (@($conflict.items | Where-Object { $_.kind -eq 'profile' -and $_.path -eq "$fixture\Docs\Alternate" }).Count -le 1) 'shared profile not counted twice'
+  $oldFirefox=[IO.File]::ReadAllText("$fixture\Roam\Mozilla\Firefox\profiles.ini")
+  $mailMapping="[Profile0]" + [Environment]::NewLine + "IsRelative=0" + [Environment]::NewLine + "Path=$fixture\User\Moved"
+  Put 'Roam\Mozilla\Firefox\profiles.ini' $mailMapping
+  Put 'Roam\Thunderbird\profiles.ini' $mailMapping
+  $late=Get-DataSafeApplicationInventory standard $ctx
+  foreach ($kind in 'profile','localMail') {
+    $disputed=@(Found $late thunderbird $kind | Where-Object { $_.path.StartsWith("$fixture\User\Moved") })
+    Check ($disputed.Count -eq 1 -and $disputed[0].review) "late disputed $kind"
+  }
+  Put 'Roam\Mozilla\Firefox\profiles.ini' $oldFirefox
   Put 'Roam\Thunderbird\profiles.ini' $oldIni
   foreach ($bad in '\\host\share','\\?\C:\root','C:\x\..\outside','C:\x\file:stream','C:relative') {
     Check ($null -eq (ConvertTo-DataSafeScanPath $bad)) 'invalid path'

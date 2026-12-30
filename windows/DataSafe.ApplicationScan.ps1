@@ -34,6 +34,7 @@ function Get-DataSafeApplicationInventory {
   $inventory=@{apps=$apps;items=$items;partial=$false}
   $known=@{}
   $claims=@{}
+  $disputes=@{}
   $counted=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $visited=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $roots=@{}
@@ -43,6 +44,13 @@ function Get-DataSafeApplicationInventory {
   function Add-Item($App,$Kind,$Path,$Review=$false) {
     $key="$App|$Kind|$Path|$Review"
     if (!$known.ContainsKey($key)) {
+      # A mapping can establish a dispute before either app has a marker here.
+      if ($Path -and $disputes.ContainsKey($App)) {
+        foreach ($dir in $disputes[$App].Keys) {
+          Assert-Budget
+          if (Test-DataSafeScanWithin $Path $dir) { $Review=$true; break }
+        }
+      }
       $item=[pscustomobject]@{app=$App;kind=$Kind;path=$Path;bytes=[long]0;incomplete=$false;review=$Review}
       $known[$key]=$item
       $items.Add($item)
@@ -67,6 +75,9 @@ function Get-DataSafeApplicationInventory {
     if (!$claims.ContainsKey($Dir)) { $claims[$Dir]=$App; return }
     if ($claims[$Dir] -eq $App) { return }
     foreach ($id in $claims[$Dir],$App) {
+      if (!$disputes.ContainsKey($id)) { $disputes[$id]=@{} }
+      if ($disputes[$id].ContainsKey($Dir)) { continue }
+      $disputes[$id][$Dir]=$true
       Set-Incomplete $id profile (Add-Item $id profile $null $true)
       foreach ($item in $items) {
         Assert-Budget
