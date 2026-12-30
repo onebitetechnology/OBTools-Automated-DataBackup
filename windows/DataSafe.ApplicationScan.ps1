@@ -418,12 +418,12 @@ function ConvertTo-DataSafeApplicationReport {
     if (!$item.path) { continue }
     $group.count++
     if (!$selected) { continue }
-    if ($item.kind -in 'bookmarks','pst','ost' -and $selected.files.Contains($item.path)) {
-      $group.covered++
-      continue
-    }
     # Walk ancestors lexically, never stat an arbitrary saved selection.
     $cursor=$item.path
+    if ($item.kind -in 'bookmarks','pst','ost') {
+      if ($selected.files.Contains($cursor)) { $group.covered++; continue }
+      $cursor=[IO.Path]::GetDirectoryName($cursor)
+    }
     while ($cursor) {
       if ($selected.folders.Contains($cursor)) { $group.covered++; break }
       $cursor=[IO.Path]::GetDirectoryName($cursor)
@@ -436,7 +436,7 @@ function ConvertTo-DataSafeApplicationReport {
       $group=$groups["$id|$kind"]
       if (!$group) { continue }
       $status=if (!$selected -or $group.unknown) { 'unknown' }
-        elseif ($group.review -or ($kind -eq 'ost' -and !$groups['outlookData|pst']) -or
+        elseif ($group.review -or ($kind -eq 'ost' -and (!$groups['outlookData|pst'] -or !$groups['outlookData|pst'].count)) -or
           ($group.covered -and $group.covered -lt $group.count)) { 'review' }
         elseif ($group.covered) { 'included' }
         else { 'excluded' }
@@ -449,14 +449,19 @@ function ConvertTo-DataSafeApplicationReport {
 
 function Get-DataSafeScanExclusions($Config,$FixedDrives) {
   $records=@()
-  if ($Config.PSObject.Properties['destination']) { $records+=@($Config.destination) }
+  $current=$null
+  if ($Config.PSObject.Properties['destination']) {
+    $current=$Config.destination
+    if ($current -isnot [System.Management.Automation.PSCustomObject]) { throw 'Invalid destination' }
+    $records+=,$current
+  }
   if ($Config.PSObject.Properties['knownDestinations']) {
     if ($Config.knownDestinations -isnot [array]) { throw 'Invalid destinations' }
     $records+=$Config.knownDestinations
   }
   foreach ($record in $records) {
-    if ($record -isnot [pscustomobject]) { throw 'Invalid destination' }
-    $fields=@{selectedPath='';driveLetter='';baseFolder='';mode=''}
+    if ($record -isnot [System.Management.Automation.PSCustomObject]) { throw 'Invalid destination' }
+    $fields=@{selectedPath='';driveLetter='';baseFolder='';mode='';label=''}
     foreach ($key in @($fields.Keys)) {
       if ($record.PSObject.Properties[$key]) {
         if ($record.$key -isnot [string]) { throw 'Invalid destination' }
@@ -466,7 +471,6 @@ function Get-DataSafeScanExclusions($Config,$FixedDrives) {
     if ($fields.driveLetter -and $fields.driveLetter -notmatch '^[A-Z]:?$') { throw 'Invalid drive' }
     $selected=ConvertTo-DataSafeScanPath $fields.selectedPath
     if ($fields.selectedPath -and !$selected) { throw 'Invalid destination' }
-    if ($selected -and $selected.Length -gt 3) { $selected }
     $letter=$fields.driveLetter.TrimEnd(':')
     if ($selected) {
       if ($letter -and $letter -ne $selected[0].ToString()) { throw 'Invalid drive' }
@@ -474,10 +478,22 @@ function Get-DataSafeScanExclusions($Config,$FixedDrives) {
     }
     # Label-based destinations may have moved. Never inspect volume labels.
     $roots=@()
-    if ($fields.mode -eq 'label') { $roots=@($FixedDrives) }
+    if ($fields.mode -eq 'label' -and $fields.label) { $roots=@($FixedDrives) }
     elseif ($letter) { $roots=@($letter+':\') }
+    elseif ([object]::ReferenceEquals($record,$current) -and
+      (!@($record.PSObject.Properties).Count -or
+        ($record.PSObject.Properties['driveLetter'] -and $record.driveLetter -eq '' -and
+          !$fields.label -and $fields.mode -in '','driveLetter' -and
+          $fields.baseFolder -in '','DataSafe Backup','DataSafe Backups'))) {
+      # The default active destination has no drive yet. Historical records must resolve.
+      continue
+    }
+    if (!$roots.Count) { throw 'Unresolved destination' }
     foreach ($root in $roots) {
-      if ($selected -and $selected.Length -gt 3 -and !$record.PSObject.Properties['baseFolder']) { continue }
+      if ($selected -and $selected.Length -gt 3) {
+        $root+$selected.Substring(3)
+        if (!$record.PSObject.Properties['baseFolder']) { continue }
+      }
       $path=ConvertTo-DataSafeScanPath ($root+$fields.baseFolder)
       if (!$path) { throw 'Invalid destination' }
       $path

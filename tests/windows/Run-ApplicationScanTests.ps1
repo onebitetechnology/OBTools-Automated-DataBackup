@@ -92,6 +92,10 @@ try {
   Check ((ScanGroup (ConvertTo-DataSafeApplicationReport $lone @() $ctx) outlookData ost).status -eq 'review') 'cache only'
   $exact=@(@{enabled=$true;type='file';path="$fixture\Docs\Outlook Files\SHARED.pst"})
   Check ((ScanGroup (ConvertTo-DataSafeApplicationReport $scan $exact $ctx) outlookData pst).status -eq 'included') 'exact file'
+  $exact[0].type='folder'
+  Check ((ScanGroup (ConvertTo-DataSafeApplicationReport $scan $exact $ctx) outlookData pst).status -eq 'excluded') 'folder job cannot match a file exactly'
+  $lone.items+=[pscustomobject]@{app='outlookData';kind='pst';path=$null;bytes=$null;incomplete=$true;review=$false}
+  Check ((ScanGroup (ConvertTo-DataSafeApplicationReport $lone @() $ctx) outlookData ost).status -eq 'review') 'unreadable archive is not PST evidence'
   $worker=Join-Path $PSScriptRoot '../../windows/scan-applications.ps1'
   function Run-FixtureWorker {
     $start=[Diagnostics.ProcessStartInfo]::new()
@@ -132,6 +136,16 @@ function New-DataSafeApplicationContext {
   Check ($blockedReport.partial -and $unsafeProbes.Count -eq 1) 'config reparse ancestor stops all reads'
   $blockedReport=Invoke-DataSafeApplicationScan standard '\\host\share\sentinel.json' $blockedCtx
   Check ($blockedReport.partial -and $unsafeProbes.Count -eq 1) 'network config never probed'
+  $blockedCtx.GetAttributes={param($p) $unsafeProbes.Add($p); [IO.File]::GetAttributes($p)}
+  foreach ($invalid in '"destination":[]','"destination":{"baseFolder":"custom"}','"knownDestinations":[{"baseFolder":"custom"}]','"knownDestinations":[{}]') {
+    $unsafeProbes.Clear()
+    Put 'private-sentinel.json' ('{"jobs":[],'+$invalid+'}')
+    $blockedReport=Invoke-DataSafeApplicationScan deep "$fixture\private-sentinel.json" $blockedCtx
+    Check ($blockedReport.partial -and !($unsafeProbes -match '\\(User|Docs|Local|Roam)$' | Where-Object { $_.StartsWith($fixture) })) 'invalid destination prevents discovery'
+  }
+  Put 'private-sentinel.json' '{"jobs":[],"destination":{"mode":"driveLetter","driveLetter":"","selectedPath":"","baseFolder":"DataSafe Backup"}}'
+  $unconfigured=Invoke-DataSafeApplicationScan standard "$fixture\private-sentinel.json" $ctx
+  Check (!$unconfigured.partial -and (ScanGroup $unconfigured outlookData pst).count -eq 1) 'unconfigured destination permits discovery'
   $huge=$scan.Clone()
   $huge.items=@([pscustomobject]@{app='chrome';kind='profile';path=$fixture;bytes=9007199254740992L;incomplete=$false;review=$false})
   $over=ConvertTo-DataSafeApplicationReport $huge @() $ctx
