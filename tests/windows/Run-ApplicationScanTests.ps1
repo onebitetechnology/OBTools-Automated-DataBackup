@@ -66,6 +66,91 @@ try {
   Check (@(Found $deep outlookData pst).Count -eq 2) 'deep-only archive and backup exclusions'
   Check (@(Found $deep firefox bookmarks).Count -eq 3) 'additional marker without duplicates'
   Check ((Snapshot) -eq $before) 'read only'
+  function ScanGroup($Report,$Id,$Kind) {
+    ($Report.apps | Where-Object id -eq $Id).groups | Where-Object kind -eq $Kind
+  }
+  $jobs=@(
+    @{enabled=$true;type='folder';path="$fixture\User\Documents";windowsKnownFolder='MyDocuments'}
+    @{enabled=$true;type='file';path="$fixture\Local\Google\Chrome\User Data\Default\Bookmarks"}
+    @{enabled=$false;type='folder';path="$fixture\Local"}
+    @{enabled=$true;type='folder';path="$fixture\Local\Microsoft\Ed"}
+    @{enabled=$true;type='file';path="$fixture\Local\Microsoft\Edge"}
+    @{enabled=$true;type='folder';path='%DS_SCAN_TEST%\BraveSoftware'}
+  )
+  $env:DS_SCAN_TEST="$fixture\Local"
+  $report=ConvertTo-DataSafeApplicationReport -Inventory $scan -Jobs $jobs -Context $ctx
+  Check ($report.apps.Count -eq 9 -and !$report.partial) 'all rows'
+  Check ((ScanGroup $report chrome bookmarks).status -eq 'review') 'mixed bookmarks'
+  Check ((ScanGroup $report chrome profile).status -eq 'excluded') 'disabled folder'
+  Check ((ScanGroup $report edge profile).status -eq 'excluded') 'file and sibling prefix do not cover'
+  Check ((ScanGroup $report brave profile).status -eq 'included') 'environment expansion'
+  Check ((ScanGroup $report outlookData pst).status -eq 'included') 'redirected Documents'
+  Check ((ScanGroup $report outlookData pst).count -eq 1 -and @($report.apps.groups | Where-Object kind -eq pst).Count -eq 1) 'one shared archive'
+  Check (($report.apps | Where-Object id -eq chrome).installation -eq 'unknown') 'unknown installation'
+  $lone=$scan.Clone()
+  $lone.items=@(Found $scan outlookData ost)
+  Check ((ScanGroup (ConvertTo-DataSafeApplicationReport $lone @() $ctx) outlookData ost).status -eq 'review') 'cache only'
+  $exact=@(@{enabled=$true;type='file';path="$fixture\Docs\Outlook Files\SHARED.pst"})
+  Check ((ScanGroup (ConvertTo-DataSafeApplicationReport $scan $exact $ctx) outlookData pst).status -eq 'included') 'exact file'
+  $worker=Join-Path $PSScriptRoot '../../windows/scan-applications.ps1'
+  function Run-FixtureWorker {
+    $start=[Diagnostics.ProcessStartInfo]::new()
+    $start.FileName=(Get-Process -Id $PID).Path
+    $start.Arguments="-NoProfile -ExecutionPolicy Bypass -File ""$fixture\scan-applications.ps1"" -Mode deep -ConfigPath ""$fixture\private-sentinel.json"""
+    $start.UseShellExecute=$false
+    $start.CreateNoWindow=$true
+    $start.RedirectStandardOutput=$true
+    $start.RedirectStandardError=$true
+    $process=[Diagnostics.Process]::Start($start)
+    try {
+      $out=$process.StandardOutput.ReadToEndAsync()
+      $err=$process.StandardError.ReadToEndAsync()
+      if (!$process.WaitForExit(30000)) { $process.Kill(); throw 'Fixture worker timeout' }
+      Check (!$err.Result -and !$process.ExitCode) 'silent worker'
+      Check ($out.Result -match '^\{[^\r\n]+\}\r?\n\z' -and $out.Result -notmatch 'sentinel|ds-scan-|@|\\|shared|\.pst') 'private JSON line'
+      $out.Result | ConvertFrom-Json
+    } finally { $process.Dispose() }
+  }
+  # Only the disposable worker copy has a fixture-only discovery provider.
+  [IO.File]::Copy($worker,"$fixture\scan-applications.ps1")
+  Put 'DataSafe.ApplicationScan.ps1' (@'
+. $env:DS_SCAN_MODULE
+function New-DataSafeApplicationContext {
+  @{Profile="$PSScriptRoot\User"; Documents="$PSScriptRoot\Docs"; LocalAppData="$PSScriptRoot\Local";
+    RoamingAppData="$PSScriptRoot\Roam"; FixedDrives=@([IO.Path]::GetPathRoot($PSScriptRoot)); Installed=@(); ExcludedRoots=@()}
+}
+'@)
+  $env:DS_SCAN_MODULE=$scanner
+  $legacy=[pscustomobject]@{destination=[pscustomobject]@{mode='label';label='sentinel';baseFolder='legacy'}}
+  Check (@(Get-DataSafeScanExclusions $legacy @('C:\','D:\')) -contains 'D:\legacy') 'exclude by label without volume query'
+  $rootOnly=[pscustomobject]@{destination=[pscustomobject]@{driveLetter='Q:';baseFolder=''}}
+  Check ((Get-DataSafeScanExclusions $rootOnly @()) -eq 'Q:\') 'legacy root destination'
+  $blockedCtx=$ctx.Clone()
+  $unsafeProbes=[Collections.Generic.List[string]]::new()
+  $blockedCtx.GetAttributes={param($p) $unsafeProbes.Add($p); return 0x410}
+  $blockedReport=Invoke-DataSafeApplicationScan standard "$fixture\sentinel.json" $blockedCtx
+  Check ($blockedReport.partial -and $unsafeProbes.Count -eq 1) 'config reparse ancestor stops all reads'
+  $blockedReport=Invoke-DataSafeApplicationScan standard '\\host\share\sentinel.json' $blockedCtx
+  Check ($blockedReport.partial -and $unsafeProbes.Count -eq 1) 'network config never probed'
+  $huge=$scan.Clone()
+  $huge.items=@([pscustomobject]@{app='chrome';kind='profile';path=$fixture;bytes=9007199254740992L;incomplete=$false;review=$false})
+  $over=ConvertTo-DataSafeApplicationReport $huge @() $ctx
+  Check ($over.partial -and $null -eq (ScanGroup $over chrome profile).bytes) 'safe integer limit'
+  Put 'User\sentinel.pst'
+  Put 'private-sentinel.json' (@{jobs=$jobs;name='sentinel@example.invalid';destination=@{selectedPath="$fixture\User\Destination"}
+    knownDestinations=@(@{driveLetter=$fixture.Substring(0,1);baseFolder=$fixture.Substring(3)+'\User\Nested'})} | ConvertTo-Json -Depth 6)
+  $snapshot=Snapshot
+  $wire=Run-FixtureWorker
+  Check ($wire.version -eq 1 -and $wire.mode -eq 'deep' -and !$wire.partial -and $wire.apps.Count -eq 9) 'wire contract'
+  Check ((ScanGroup $wire outlookData pst).count -eq 2) 'saved destinations excluded, including historical'
+  Check ((ScanGroup $wire outlookData pst).status -eq 'review') 'saved mixed archive'
+  Check ((Snapshot) -eq $snapshot) 'worker read only'
+  [IO.File]::Delete("$fixture\User\sentinel.pst")
+  foreach ($badConfig in '{sentinel','{"jobs":"sentinel"}','{"jobs":[{"enabled":"false","type":"folder","path":"sentinel"}]}') {
+    Put 'private-sentinel.json' $badConfig
+    $badReport=Run-FixtureWorker
+    Check ($badReport.partial -and !@($badReport.apps.groups | Where-Object status -ne unknown).Count) 'malformed settings fail closed'
+  }
   Put 'Docs\places.sqlite\not-a-marker'
   Put 'Docs\unrelated\places.sqlite'
   Put 'Docs\unrelated\prefs.js\Mail'
@@ -117,6 +202,7 @@ try {
   Put 'Roam\Mozilla\Firefox\profiles.ini' $mailMapping
   Put 'Roam\Thunderbird\profiles.ini' $mailMapping
   $late=Get-DataSafeApplicationInventory standard $ctx
+  Check ((ScanGroup (ConvertTo-DataSafeApplicationReport $late @() $ctx) thunderbird localMail).status -eq 'review') 'disputed path review'
   foreach ($kind in 'profile','localMail') {
     $disputed=@(Found $late thunderbird $kind | Where-Object { $_.path.StartsWith("$fixture\User\Moved") })
     Check ($disputed.Count -eq 1 -and $disputed[0].review) "late disputed $kind"
@@ -157,6 +243,11 @@ try {
     [IO.File]::GetAttributes($p)
   }
   $unsafe=Get-DataSafeApplicationInventory deep $ctx
+  $partialReport=ConvertTo-DataSafeApplicationReport $unsafe $jobs $ctx
+  $archives=ScanGroup $partialReport outlookData pst
+  Check ($partialReport.partial -and $archives.count -eq 3 -and $null -eq $archives.bytes -and $archives.status -eq 'unknown') 'partial counts'
+  $unreadable=ScanGroup $partialReport chrome bookmarks
+  Check ($unreadable.count -eq 0 -and $null -eq $unreadable.bytes -and $unreadable.status -eq 'unknown') 'inaccessible group'
   Check ($unsafe.partial) 'unsafe locations'
   Check (@($unsafe.items | Where-Object { $_.app -eq 'firefox' -and $_.review -and !$_.path }).Count -eq 1) 'unsupported mapping needs review'
   Check (@($unsafe.items | Where-Object { $_.app -eq 'chrome' -and $_.kind -eq 'bookmarks' -and $_.incomplete }).Count -gt 0) 'unknown inaccessible bookmarks'

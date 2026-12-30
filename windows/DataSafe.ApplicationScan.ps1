@@ -31,7 +31,7 @@ function Get-DataSafeApplicationInventory {
     $apps[$id]=if ($Context.Installed -contains $id) { 'detected' } else { 'unknown' }
   }
   $items=[Collections.Generic.List[object]]::new()
-  $inventory=@{apps=$apps;items=$items;partial=$false}
+  $inventory=@{apps=$apps;items=$items;partial=$false;mode=$Mode.ToLowerInvariant()}
   $known=@{}
   $claims=@{}
   $disputes=@{}
@@ -321,4 +321,194 @@ function Get-DataSafeApplicationInventory {
     foreach ($item in $items) { $item.incomplete=$true; $item.bytes=$null }
   }
   return $inventory
+}
+
+function New-DataSafeApplicationContext {
+  $context=@{Installed=@();ExcludedRoots=@();FixedDrives=@()}
+  foreach ($drive in [IO.DriveInfo]::GetDrives()) {
+    if ($drive.DriveType -eq 'Fixed') { $context.FixedDrives+=$drive.Name }
+  }
+  $folders=@{Profile='UserProfile';Documents='MyDocuments';LocalAppData='LocalApplicationData'
+    RoamingAppData='ApplicationData';Desktop='DesktopDirectory';MyPictures='MyPictures'}
+  foreach ($key in $folders.Keys) {
+    try { $context[$key]=[Environment]::GetFolderPath($folders[$key],'DoNotVerify') }
+    catch { $context[$key]=$null }
+  }
+  # Check only registration keys; do not resolve executable paths or commands.
+  $executables=@{chrome='chrome';edge='msedge';brave='brave';firefox='firefox'
+    opera='opera';thunderbird='thunderbird';outlookClassic='OUTLOOK';outlookNew='olk'}
+  foreach ($id in $executables.Keys) {
+    $suffix="Microsoft\Windows\CurrentVersion\App Paths\$($executables[$id]).exe"
+    $paths=@("Software\$suffix","Software\WOW6432Node\$suffix")
+    if ($id -eq 'outlookNew') {
+      $paths+='Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Families\Microsoft.OutlookForWindows_8wekyb3d8bbwe'
+    }
+    foreach ($root in [Microsoft.Win32.Registry]::CurrentUser,[Microsoft.Win32.Registry]::LocalMachine) {
+      foreach ($path in $paths) {
+        try {
+          $marker=$root.OpenSubKey($path,$false)
+          if ($null -ne $marker) { $marker.Dispose(); $context.Installed+=$id; break }
+        } catch { continue }
+      }
+      if ($context.Installed -contains $id) { break }
+    }
+  }
+  return $context
+}
+
+function Get-DataSafeScanLocalAttributes($Path,$Context) {
+  $path=ConvertTo-DataSafeScanPath $Path
+  if (!$path -or $Context.FixedDrives -notcontains $path.Substring(0,3)) { throw 'Not local' }
+  $cursor=$path.Substring(0,3)
+  foreach ($part in @('')+$path.Substring(3).Split('\')) {
+    $cursor=[IO.Path]::Combine($cursor,$part)
+    try {
+      if ($Context['GetAttributes']) { $attr=[int](& $Context.GetAttributes $cursor) }
+      else { $attr=[int][IO.File]::GetAttributes($cursor) }
+    } catch [IO.FileNotFoundException],[IO.DirectoryNotFoundException] { return }
+    if ($attr -band 0x441400) { throw 'Unavailable' }
+  }
+  return $attr
+}
+
+function Get-DataSafeScanSelections($Jobs,$Context) {
+  $selections=@{files=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    folders=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)}
+  $known=@{MyDocuments='Documents';Desktop='Desktop';MyPictures='MyPictures'}
+  if ($Jobs -isnot [array]) { throw 'Invalid jobs' }
+  foreach ($job in $Jobs) {
+    if ($job.enabled -isnot [bool] -or $job.type -isnot [string] -or $job.type -notin 'file','folder' -or
+        $job.path -isnot [string] -or [string]::IsNullOrWhiteSpace($job.path)) { throw 'Invalid job' }
+    if (!$job.enabled) { continue }
+    $source=[Environment]::ExpandEnvironmentVariables($job.path)
+    $name=$null
+    if ($job -is [hashtable]) { $name=$job['windowsKnownFolder'] }
+    elseif ($job.PSObject.Properties['windowsKnownFolder']) { $name=$job.windowsKnownFolder }
+    if ($null -ne $name -and $name -isnot [string]) { throw 'Invalid known folder' }
+    if ($name -and $known.ContainsKey($name)) {
+      $redirect=$Context[$known[$name]]
+      if ($redirect -and ((Get-DataSafeScanLocalAttributes $redirect $Context) -band 16)) { $source=$redirect }
+    }
+    $path=ConvertTo-DataSafeScanPath $source
+    if (!$path) { throw 'Invalid selection' }
+    [void]$selections[$job.type+'s'].Add($path)
+  }
+  return $selections
+}
+
+function ConvertTo-DataSafeApplicationReport {
+  param($Inventory,$Jobs,[hashtable]$Context)
+  $mode=if ($Inventory.mode -eq 'deep') { 'deep' } else { 'standard' }
+  $report=[ordered]@{version=1;mode=$mode;partial=[bool]$Inventory.partial;apps=@()}
+  try { $selected=Get-DataSafeScanSelections $Jobs $Context }
+  catch { $selected=$null; $report.partial=$true }
+  $groups=@{}
+  foreach ($item in $Inventory.items) {
+    $key=$item.app+'|'+$item.kind
+    if (!$groups.ContainsKey($key)) {
+      $groups[$key]=@{count=0;bytes=[long]0;covered=0;review=$false;unknown=$false}
+    }
+    $group=$groups[$key]
+    if ($item.review) { $group.review=$true }
+    if ($item.incomplete -or $null -eq $item.bytes -or $item.bytes -lt 0 -or $item.bytes -gt (9007199254740991L-$group.bytes)) {
+      $report.partial=$true
+      $group.bytes=$null
+      if (!$item.review) { $group.unknown=$true }
+    } elseif ($null -ne $group.bytes) { $group.bytes+=$item.bytes }
+    if (!$item.path) { continue }
+    $group.count++
+    if (!$selected) { continue }
+    if ($item.kind -in 'bookmarks','pst','ost' -and $selected.files.Contains($item.path)) {
+      $group.covered++
+      continue
+    }
+    # Walk ancestors lexically, never stat an arbitrary saved selection.
+    $cursor=$item.path
+    while ($cursor) {
+      if ($selected.folders.Contains($cursor)) { $group.covered++; break }
+      $cursor=[IO.Path]::GetDirectoryName($cursor)
+    }
+  }
+  foreach ($id in 'chrome','edge','brave','firefox','opera','thunderbird','outlookClassic','outlookNew','outlookData') {
+    $installation=if ($Inventory.apps[$id] -eq 'detected') { 'detected' } else { 'unknown' }
+    $row=[ordered]@{id=$id;installation=$installation;groups=@()}
+    foreach ($kind in 'bookmarks','profile','localMail','pst','ost','signatures','templates') {
+      $group=$groups["$id|$kind"]
+      if (!$group) { continue }
+      $status=if (!$selected -or $group.unknown) { 'unknown' }
+        elseif ($group.review -or ($kind -eq 'ost' -and !$groups['outlookData|pst']) -or
+          ($group.covered -and $group.covered -lt $group.count)) { 'review' }
+        elseif ($group.covered) { 'included' }
+        else { 'excluded' }
+      $row.groups+=[ordered]@{kind=$kind;count=$group.count;bytes=$group.bytes;status=$status}
+    }
+    $report.apps+=$row
+  }
+  return $report
+}
+
+function Get-DataSafeScanExclusions($Config,$FixedDrives) {
+  $records=@()
+  if ($Config.PSObject.Properties['destination']) { $records+=@($Config.destination) }
+  if ($Config.PSObject.Properties['knownDestinations']) {
+    if ($Config.knownDestinations -isnot [array]) { throw 'Invalid destinations' }
+    $records+=$Config.knownDestinations
+  }
+  foreach ($record in $records) {
+    if ($record -isnot [pscustomobject]) { throw 'Invalid destination' }
+    $fields=@{selectedPath='';driveLetter='';baseFolder='';mode=''}
+    foreach ($key in @($fields.Keys)) {
+      if ($record.PSObject.Properties[$key]) {
+        if ($record.$key -isnot [string]) { throw 'Invalid destination' }
+        $fields[$key]=$record.$key.Trim()
+      }
+    }
+    if ($fields.driveLetter -and $fields.driveLetter -notmatch '^[A-Z]:?$') { throw 'Invalid drive' }
+    $selected=ConvertTo-DataSafeScanPath $fields.selectedPath
+    if ($fields.selectedPath -and !$selected) { throw 'Invalid destination' }
+    if ($selected -and $selected.Length -gt 3) { $selected }
+    $letter=$fields.driveLetter.TrimEnd(':')
+    if ($selected) {
+      if ($letter -and $letter -ne $selected[0].ToString()) { throw 'Invalid drive' }
+      $letter=$selected.Substring(0,1)
+    }
+    # Label-based destinations may have moved. Never inspect volume labels.
+    $roots=@()
+    if ($fields.mode -eq 'label') { $roots=@($FixedDrives) }
+    elseif ($letter) { $roots=@($letter+':\') }
+    foreach ($root in $roots) {
+      if ($selected -and $selected.Length -gt 3 -and !$record.PSObject.Properties['baseFolder']) { continue }
+      $path=ConvertTo-DataSafeScanPath ($root+$fields.baseFolder)
+      if (!$path) { throw 'Invalid destination' }
+      $path
+    }
+  }
+}
+
+function Invoke-DataSafeApplicationScan($Mode,$ConfigPath,$Context) {
+  $ctx=$Context.Clone()
+  try {
+    $path=ConvertTo-DataSafeScanPath $ConfigPath
+    $attr=Get-DataSafeScanLocalAttributes $path $ctx
+    if ($null -eq $attr -or ($attr -band 16)) { throw 'Invalid settings' }
+    $stream=[IO.File]::OpenRead($path)
+    try {
+      if ($stream.Length -gt 8388608) { throw 'Settings limit' }
+      $reader=[IO.BinaryReader]::new($stream)
+      $bytes=$reader.ReadBytes([int]$stream.Length)
+      if ($bytes.Length -ne $stream.Length) { throw 'Settings changed' }
+    } finally { $stream.Dispose() }
+    $json=[Text.UTF8Encoding]::new($false,$true).GetString($bytes).TrimStart([char]0xfeff)
+    if ($json -notmatch '^\s*\{') { throw 'Invalid settings' }
+    $config=ConvertFrom-Json -InputObject $json -ErrorAction Stop
+    if ($config.jobs -isnot [array]) { throw 'Invalid jobs' }
+    $ctx.ExcludedRoots=@($ctx.ExcludedRoots)+@(Get-DataSafeScanExclusions $config $ctx.FixedDrives)
+  } catch {
+    # Without trusted exclusions, do not enumerate possible backup destinations.
+    $ctx.FixedDrives=@()
+    $ctx.ExcludedRoots=@()
+    $config=@{jobs=$null}
+  }
+  $inventory=Get-DataSafeApplicationInventory $Mode $ctx
+  ConvertTo-DataSafeApplicationReport $inventory $config.jobs $ctx
 }
