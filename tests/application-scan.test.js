@@ -83,6 +83,29 @@ test('single flight, stop and late replies cannot affect a retry', async () => {
   assert.equal((await retry).ok,true);
 });
 
+test('failed termination blocks retries until exit or close confirms the worker stopped', async t => {
+  for (const event of ['exit','close']) {
+    const h = fixture();
+    t.after(h.cancel);
+    const pending = h.scan('standard');
+    const child = h.children[0];
+    child.kill = () => {
+      if (event === 'close') throw Error('PRIVATE');
+      return false;
+    };
+    assert.equal(h.cancel(),true);
+    assert.deepEqual(await pending,{ok:false,code:'cancelled'});
+    const blocked = h.scan('deep');
+    assert.equal(h.children.length,1);
+    assert.deepEqual(await blocked,{ok:false,code:'busy'});
+    child.emit(event,1);
+    const retry = h.scan('standard');
+    if (event === 'exit') child.emit('close',1);
+    h.children[1].reply(JSON.stringify(report()));
+    assert.equal((await retry).ok,true);
+  }
+});
+
 test('both modes kill stalled workers at their deadline', async t => {
   t.mock.timers.enable({apis:['setTimeout']});
   for (const [mode, limit] of [['standard',25000],['deep',105000]]) {

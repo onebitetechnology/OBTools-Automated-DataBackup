@@ -37,7 +37,7 @@ function validReport(report, mode) {
 }
 
 function createApplicationScanService({spawn,exe,worker,configPath}) {
-  let active;
+  let active, stopping;
   function cancel() {
     if (!active) return false;
     active('cancelled');
@@ -46,17 +46,25 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
 
   async function scan(mode) {
     if (mode !== 'standard' && mode !== 'deep') return {ok:false,code:'invalid'};
-    if (active) return {ok:false,code:'busy'};
+    if (active || stopping) return {ok:false,code:'busy'};
     return new Promise(resolve => {
-      let child, timer, size = 0;
+      let child, timer, size = 0, ended = false;
       const chunks = [];
+      function stopped() {
+        ended = true;
+        if (stopping === child) stopping = null;
+      }
       function finish(code, report) {
         // A killed worker may still emit data or close after a retry starts.
         if (active !== finish) return;
         active = null;
         clearTimeout(timer);
         if (code) {
-          try { child?.kill(); } catch { /* Already gone. */ }
+          if (child && !ended) {
+            // Settle the request promptly, but retain the slot if termination fails.
+            stopping = child;
+            try { if (child.kill()) stopping = null; } catch { /* Wait for exit or close. */ }
+          }
           resolve({ok:false,code});
         } else resolve({ok:true,report});
       }
@@ -66,6 +74,8 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
         child = spawn(exe,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
           worker,'-Mode',mode,'-ConfigPath',configPath],
           {windowsHide:true,shell:false,stdio:['ignore','pipe','pipe']});
+        child.once('exit', stopped);
+        child.once('close', stopped);
         timer = setTimeout(() => finish('timeout'), mode === 'deep' ? 105000 : 25000);
         for (const source of [child,child.stdout,child.stderr]) source.on('error', unavailable);
         child.stderr.on('data', chunk => { if (chunk.length) unavailable(); });

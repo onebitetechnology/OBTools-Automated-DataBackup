@@ -86,7 +86,7 @@ function harness(t, v2 = true) {
   const spawn = (_exe, args, options) => {
     if (args.some(arg => path.basename(arg) === 'scan-applications.ps1')) {
       const child = Object.assign(new EventEmitter(), {
-        stdout:new EventEmitter(), stderr:new EventEmitter(), kill(){ this.killed=true; }
+        stdout:new EventEmitter(), stderr:new EventEmitter(), kill(){ this.killed=true; return true; }
       });
       calls.push({exe:_exe,args,options,child});
       return child;
@@ -722,9 +722,14 @@ test('application IPC restricts scan and cancel to the live local main frame and
     assert.equal(await cancel(bad),false);
   }
   assert.equal(await cancel(event,{}),false);
+  child.kill=()=>{ child.killed=true; return false; };
   assert.equal(await cancel(event),true);
   assert.equal(child.killed,true);
   assert.equal((await pending).code,'cancelled');
+  const blocked=scan(event,'standard');
+  assert.equal(h.calls.length,1);
+  assert.equal((await blocked).code,'busy');
+  child.emit('close',1);
   for(const reason of ['did-start-navigation','render-process-gone','destroyed']) {
     const run=scan(event,'standard');
     sender.emit(reason);
