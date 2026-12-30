@@ -66,6 +66,53 @@ try {
   Check (@(Found $deep outlookData pst).Count -eq 2) 'deep-only archive and backup exclusions'
   Check (@(Found $deep firefox bookmarks).Count -eq 3) 'additional marker without duplicates'
   Check ((Snapshot) -eq $before) 'read only'
+  Put 'Docs\places.sqlite\not-a-marker'
+  Put 'Docs\unrelated\places.sqlite'
+  Put 'Docs\unrelated\prefs.js\Mail'
+  Put 'User\Other\Firefox\Profiles\extra\nested\places.sqlite'
+  Put 'Local\Google\Chrome\User Data\Default\nested\Bookmarks'
+  Put 'User\Chrome\Fake\Bookmarks\notes'
+  Put 'User\Chrome\Fake\Preferences'
+  Put 'User\Bogus\Mail'
+  Put 'User\Bogus\prefs.js'
+  $markers=Get-DataSafeApplicationInventory deep $ctx
+  Check (@(Found $markers firefox profile).Count -eq 3) 'directory and lone file do not claim unrelated data'
+  Check (@(Found $markers firefox bookmarks).Count -eq 3) 'only direct places database'
+  Check (@(Found $markers chrome bookmarks).Count -eq 2) 'only direct bookmark files'
+  Check (@(Found $markers chrome profile).Count -eq 2) 'directory is not bookmarks'
+  Check (@(Found $markers thunderbird profile).Count -eq 2) 'mail must be a directory'
+  Check ((Get-Command ConvertTo-DataSafeScanPath).Definition -notmatch '::GetFullPath') 'no framework expansion before checks'
+  Check ((ConvertTo-DataSafeScanPath 'C:/outside//dir~x/') -eq 'C:\outside\dir~x') 'lexical normalization'
+  $empty=$ctx.Clone()
+  foreach ($k in 'Documents','LocalAppData','RoamingAppData','Profile') {
+    $empty[$k]="$fixture\empty\$k"
+    [void][IO.Directory]::CreateDirectory($empty[$k])
+  }
+  [void][IO.Directory]::CreateDirectory("$fixture\empty\Profile\child")
+  $attrCount=@{n=0}
+  $empty.GetAttributes={param($p) $attrCount.n++; [IO.File]::GetAttributes($p)}
+  Check (!(Get-DataSafeApplicationInventory deep $empty).partial) 'empty tree clean'
+  $empty.MaxEntries=$attrCount.n
+  Check ((Get-DataSafeApplicationInventory deep $empty).partial) 'no movement into empty child after budget'
+  $invalid=$ctx.Clone()
+  $invalid.ExcludedRoots=@("$fixture\User\..\User\Destination")
+  $badExclusion=Get-DataSafeApplicationInventory deep $invalid
+  Check ($badExclusion.partial -and !$badExclusion.items.Count) 'unsupported exclusion fails closed'
+  Put 'User\real long name~1.pst'
+  $tilde=Get-DataSafeApplicationInventory deep $ctx
+  Check (@(Found $tilde outlookData pst).Count -eq 3) 'long tilde names preserved'
+  Put 'User\short~1.pst'
+  Check ((Get-DataSafeApplicationInventory deep $ctx).partial) 'unsupported alias marks scan partial'
+  Put 'Docs\Alternate\prefs.js'
+  Put 'Docs\Alternate\Mail\Local Folders\Inbox'
+  $oldIni=[IO.File]::ReadAllText("$fixture\Roam\Thunderbird\profiles.ini")
+  Put 'Roam\Thunderbird\profiles.ini' ("[Profile0]" + [Environment]::NewLine + "IsRelative=0" + [Environment]::NewLine + "Path=$fixture\Docs\Alternate")
+  $conflict=Get-DataSafeApplicationInventory standard $ctx
+  foreach ($id in 'firefox','thunderbird') {
+    Check ($conflict.partial -and @($conflict.items | Where-Object { $_.app -eq $id -and $_.review }).Count -gt 0) 'disputed profile review'
+  }
+  Check (@($conflict.items | Where-Object { $_.kind -eq 'profile' -and $_.path -eq "$fixture\Docs\Alternate" }).Count -le 1) 'shared profile not counted twice'
+  Put 'Roam\Thunderbird\profiles.ini' $oldIni
   foreach ($bad in '\\host\share','\\?\C:\root','C:\x\..\outside','C:\x\file:stream','C:relative') {
     Check ($null -eq (ConvertTo-DataSafeScanPath $bad)) 'invalid path'
   }
@@ -104,7 +151,8 @@ try {
   Check (@($unsafe.items | Where-Object { $_.app -eq 'firefox' -and $_.review -and !$_.path }).Count -eq 1) 'unsupported mapping needs review'
   Check (@($unsafe.items | Where-Object { $_.app -eq 'chrome' -and $_.kind -eq 'bookmarks' -and $_.incomplete }).Count -gt 0) 'unknown inaccessible bookmarks'
   Check (!($probes -match '\\(UserOther|blocked\\child|Destination\\|DataSafe Backups\\)')) 'no external or excluded probe'
-  Check (@(Found $unsafe outlookData pst).Count -eq 2) 'no placeholder archives'
+  Check (@(Found $unsafe outlookData pst).Count -eq 3) 'only expected archives'
+  Check (!(@(Found $unsafe outlookData pst) | Where-Object { $_.path -match '(offline|denied|recall)\.pst$' })) 'no placeholder archives'
   Check (@($unsafe.items | Where-Object { $_.kind -eq 'pst' -and $_.incomplete }).Count -gt 0) 'unknown on denied'
   $ctx.FixedDrives=@()
   $probes.Clear()

@@ -1,16 +1,15 @@
 # Source-only helpers. The worker must project this private inventory before emitting anything.
 function ConvertTo-DataSafeScanPath([string]$Path) {
-  $p=$Path.Replace('/','\')
+  # GetFullPath can resolve short names through filesystem probes on .NET Framework.
+  # Keep this strictly lexical until scope and every ancestor have been checked.
+  $p=$Path.Replace('/','\') -replace '\\{2,}','\'
   if ($p -notmatch '^[a-z]:\\' -or $p.Substring(3) -match '[<>:"|?*\x00-\x1F]') { return }
   foreach ($part in $p.Substring(3).Split('\')) {
     # No Win32 trimming, device names, parent traversal, or alternate short-name aliases.
-    if ($part -match '[. ]$|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)|~[0-9]+(\.|$)') { return }
+    if ($part -match '[. ]$|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)|^[^ .]{1,6}~[0-9]+(\.[^ .]{1,3})?$') { return }
   }
-  try {
-    $full=[IO.Path]::GetFullPath($p)
-    if ($full.Length -gt 3) { return $full.TrimEnd('\') }
-    return $full
-  } catch { return }
+  if ($p.Length -gt 3) { return $p.TrimEnd('\') }
+  return $p
 }
 
 function Test-DataSafeScanWithin([string]$Path,[string]$Root) {
@@ -34,6 +33,7 @@ function Get-DataSafeApplicationInventory {
   $items=[Collections.Generic.List[object]]::new()
   $inventory=@{apps=$apps;items=$items;partial=$false}
   $known=@{}
+  $claims=@{}
   $counted=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $visited=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $roots=@{}
@@ -56,9 +56,25 @@ function Get-DataSafeApplicationInventory {
     $Owner.incomplete=$true
     $Owner.bytes=$null
   }
-  function Use-Budget {
+  function Assert-Budget {
     if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw 'Scan limit' }
+  }
+  function Use-Budget {
+    Assert-Budget
     $limits.MaxEntries--
+  }
+  function Register-Claim($Dir,$App) {
+    if (!$claims.ContainsKey($Dir)) { $claims[$Dir]=$App; return }
+    if ($claims[$Dir] -eq $App) { return }
+    foreach ($id in $claims[$Dir],$App) {
+      Set-Incomplete $id profile (Add-Item $id profile $null $true)
+      foreach ($item in $items) {
+        Assert-Budget
+        if ($item.app -eq $id -and (Test-DataSafeScanWithin $item.path $Dir)) {
+          $item.review=$true
+        }
+      }
+    }
   }
   function In-DeepScope($Path) {
     return ($deep -and ((Test-DataSafeScanWithin $Path $roots['Profile']) -or
@@ -111,6 +127,7 @@ function Get-DataSafeApplicationInventory {
   function Read-Mappings($Base) {
     $ini=[IO.Path]::Combine($Base,'profiles.ini')
     if ($null -eq (Check-Path $ini)) { return }
+    Assert-Budget
     $stream=[IO.File]::OpenRead($ini)
     try {
       if ($stream.Length -gt 65536) { throw 'Mapping limit' }
@@ -151,17 +168,24 @@ function Get-DataSafeApplicationInventory {
     $files=[Collections.Generic.List[object]]::new()
     $dirs=[Collections.Generic.List[string]]::new()
     $names=@{}
+    $folders=@{}
     $failed=$false
+    $iterator=$null
     try {
-      foreach ($entry in [IO.DirectoryInfo]::new($Dir).EnumerateFileSystemInfos()) {
+      Assert-Budget
+      $iterator=[IO.DirectoryInfo]::new($Dir).EnumerateFileSystemInfos().GetEnumerator()
+      while ($true) {
+        Assert-Budget
+        if (!$iterator.MoveNext()) { break }
+        $entry=$iterator.Current
         $path=$entry.FullName
-        if ((Is-Pruned $path) -or !(ConvertTo-DataSafeScanPath $path)) { Use-Budget; continue }
+        if (Is-Pruned $path) { Use-Budget; continue }
+        if (!(ConvertTo-DataSafeScanPath $path)) { Use-Budget; $failed=$true; continue }
         try {
           $attr=Read-Attributes $path
           if ($null -eq $attr) { throw 'Changed' }
-          $names[$entry.Name]=$true
-          if ($attr -band 16) { $dirs.Add($path) }
-          else { $files.Add($entry) }
+          if ($attr -band 16) { $folders[$entry.Name]=$true; $dirs.Add($path) }
+          else { $names[$entry.Name]=$true; $files.Add($entry) }
         } catch {
           if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
           $failed=$true
@@ -176,12 +200,14 @@ function Get-DataSafeApplicationInventory {
       Set-Incomplete $App $Kind $Owner
       if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
       return
+    } finally {
+      if ($null -ne $iterator) { $iterator.Dispose() }
     }
 
     if (!$Owner -and $Kind -in 'profile','search') {
       if (!$App) {
-        if ($names['places.sqlite']) { $App='firefox' }
-        elseif ($names['prefs.js'] -and ($names['Mail'] -or $names['ImapMail'])) { $App='thunderbird' }
+        if ($names['places.sqlite'] -and ($names['prefs.js'] -or $Dir -match '\\Firefox\\Profiles\\[^\\]+$')) { $App='firefox' }
+        elseif ($names['prefs.js'] -and ($folders['Mail'] -or $folders['ImapMail'])) { $App='thunderbird' }
         elseif ($names['Bookmarks'] -and $names['Preferences']) {
           $App=switch -Regex ($Dir) {
             '\\Chrome\\' { 'chrome'; break }
@@ -193,7 +219,8 @@ function Get-DataSafeApplicationInventory {
       }
       if (($App -in 'chrome','edge','brave','opera' -and ($names['Bookmarks'] -or $names['Preferences'])) -or
         ($App -eq 'firefox' -and ($names['places.sqlite'] -or $names['prefs.js'])) -or
-        ($App -eq 'thunderbird' -and ($names['Mail'] -or $names['prefs.js']))) {
+        ($App -eq 'thunderbird' -and ($folders['Mail'] -or $names['prefs.js']))) {
+        Register-Claim $Dir $App
         [void]$visited.Add($Dir)
         $Kind='profile'
         $Owner=Add-Item $App profile $Dir
@@ -206,13 +233,14 @@ function Get-DataSafeApplicationInventory {
         Add-File $file (Add-Item outlookData pst $file.FullName)
       } elseif ($file.Extension -eq '.ost' -and $App -eq 'outlookData') {
         Add-File $file (Add-Item outlookData ost $file.FullName)
-      } elseif ($Owner -and (($App -eq 'firefox' -and $file.Name -eq 'places.sqlite') -or
+      } elseif ($Owner -and $Owner.path -eq $Dir -and (($App -eq 'firefox' -and $file.Name -eq 'places.sqlite') -or
         ($App -in 'chrome','brave','edge','opera' -and $file.Name -eq 'Bookmarks'))) {
         Add-File $file (Add-Item $App bookmarks $file.FullName)
       } elseif ($Owner) { Add-File $file $Owner }
       elseif ($Kind -in 'templates','signatures') { Add-File $file (Add-Item $App $Kind $Dir) }
     }
     foreach ($child in $dirs) {
+      Assert-Budget
       if ($App -eq 'thunderbird' -and $child -match '\\Mail\\Local Folders$') {
         Visit-Directory $child $App localMail ($Depth+1) (Add-Item $App localMail $child)
       } elseif ($Owner -or $Kind -ne 'profile' -or $Depth -lt 1) {
@@ -233,7 +261,8 @@ function Get-DataSafeApplicationInventory {
   }
   foreach ($raw in $Context.ExcludedRoots) {
     $skip=ConvertTo-DataSafeScanPath $raw
-    if ($skip) { $excluded+=$skip }
+    if (!$skip) { $inventory.partial=$true; return $inventory }
+    $excluded+=$skip
   }
   foreach ($key in 'Profile','Documents','LocalAppData','RoamingAppData') {
     $root=ConvertTo-DataSafeScanPath $Context[$key]
@@ -259,11 +288,13 @@ function Get-DataSafeApplicationInventory {
       Scan-Known "$base\Profiles" $id
       try {
         foreach ($mapped in (Read-Mappings $base)) {
+          Assert-Budget
           $target=ConvertTo-DataSafeScanPath $mapped
           if (!(In-Scope $target)) {
             Set-Incomplete $id profile (Add-Item $id profile $null $true)
             continue
           }
+          Register-Claim $target $id
           Scan-Known $target $id
         }
       } catch {
