@@ -42,7 +42,7 @@ function compare(relative, target) {
   if (!original.equals(packaged)) throw new Error('Source/resource mismatch: ' + relative);
   hashes.push({ path: relative.replaceAll('\\', '/'), sha256: crypto.createHash('sha256').update(packaged).digest('hex') });
 }
-const modules = ['application-scan.js', 'backup-safety.js', 'backup-format.js', 'backup-catalog.js', 'backup-service.js', 'backup-view.js',
+const modules = ['application-scan.js', 'application-scan-view.js', 'backup-safety.js', 'backup-format.js', 'backup-catalog.js', 'backup-service.js', 'backup-view.js',
   'backup-health.js', 'backup-controller.js', 'health-runtime.js', 'customer-care.js', 'recovery-service.js', 'recovery-view.js'];
 for (const name of modules) {
   compare(name, path.join(app, name));

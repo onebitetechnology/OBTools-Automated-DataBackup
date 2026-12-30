@@ -103,6 +103,7 @@
                 <button id="detect-user-folders" class="secondary" type="button">Common folders</button>
                 <button id="detect-browsers" class="secondary" type="button">Browser data</button>
                 <button id="detect-email-data" class="secondary" type="button">Email data</button>
+                <button id="application-scan-open" class="secondary" type="button" aria-haspopup="dialog" hidden>Apps &amp; Email</button>
                 <button id="add-job" class="secondary" type="button">Add item</button>
               </div>
             </div>
@@ -672,6 +673,24 @@
       </div>
     </dialog>
     <dialog id="recovery-dialog" aria-labelledby="recovery-heading"></dialog>
+    <dialog id="application-scan-dialog" aria-labelledby="application-scan-title" aria-describedby="application-scan-scope">
+      <header>
+        <h2 id="application-scan-title">Apps &amp; Email</h2>
+        <p id="application-scan-scope">Scan checks known browser and email locations for this Windows user. Deep Scan also searches your local user folders and Documents for profiles and Outlook archives, not all disks.</p>
+        <p>Included means selected in your saved, enabled backup items. Unsaved edits don’t count. This check changes nothing and cannot verify a backup or guarantee recovery. No backup drive needed.</p>
+        <div class="scan-actions">
+          <button id="application-scan-standard" type="button">Scan</button>
+          <button id="application-scan-deep" class="secondary" type="button">Deep Scan</button>
+          <button id="application-scan-stop" class="secondary" type="button" hidden>Stop</button>
+        </div>
+        <p id="application-scan-status" role="status" aria-live="polite" aria-atomic="true"></p>
+      </header>
+      <div id="application-scan-results" role="region" aria-label="Scan results" tabindex="0"></div>
+      <footer class="scan-actions">
+        <button id="application-scan-help" class="secondary" type="button">Get help from One Bite</button>
+        <button id="application-scan-close" class="secondary" type="button">Close</button>
+      </footer>
+    </dialog>
     <dialog id="support-dialog" aria-labelledby="support-title">
       <h2 id="support-title">Need help?</h2>
       <p id="support-details"></p>
@@ -779,6 +798,7 @@
 
     <script src="backup-view.js" defer></script>
     <script src="recovery-view.js" defer></script>
+    <script src="application-scan-view.js" defer></script>
     <script src="app.js" defer></script>
   </body>
 </html>

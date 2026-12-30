@@ -2966,6 +2966,7 @@ let savingSettings = false;
 const unconfirmedSettings = Symbol("unconfirmed settings");
 
 function postConfigChange(url, config) {
+  applicationScan?.invalidate();
   // A write can reach disk even if the response fails. Unlike initial load
   // (null), this must allow retries and never match a serialized draft.
   savedSettings = unconfirmedSettings;
@@ -3073,7 +3074,10 @@ function renderConfig({saved = false} = {}) {
   renderBetaControls();
   // Compare the same normalized values Save submits. Repainting a draft
   // (e.g. after browsing for a drive) must not count as persisting it.
-  if (saved) savedSettings = JSON.stringify(collectConfig());
+  if (saved) {
+    applicationScan?.invalidate();
+    savedSettings = JSON.stringify(collectConfig());
+  }
   updateSaveButton();
 }
 
@@ -3997,6 +4001,9 @@ if (el.manageDestination) {
 }
 el.openSettings.addEventListener("click", () => {
   openSettingsDrawer();
+});
+const applicationScan = window.ApplicationScanView?.mount({
+  root: document, api: window.onebiteDesktop, onHelp: openHealthHelp
 });
 const recovery = window.onebiteDesktop?.chooseRecoveryDrive
   ? window.createRecoveryView({document, desktop: window.onebiteDesktop, getHelp: openHealthHelp})
