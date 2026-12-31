@@ -92,6 +92,10 @@ test('elapsed time and real phases are scoped to the open run and timeout offers
   h.pending.shift()({ok:false,code:'timeout'});
   await second;
   assert.match(h.status.text,/timed out.*try again.*help/i);
+  assert.match(h.status.text,/select Deep Scan.*more time/i);
+  assert.equal(h.results.text,'');
+  assert.doesNotMatch(h.status.text,/found|checked|counts/i);
+  assert.deepEqual(h.calls,['deep','cancel','standard']);
   assert.equal(activeTimers.size,0);
   assert.equal(listeners.size,0);
   assert.equal(h.activity.hidden,true);
@@ -185,11 +189,57 @@ test('partial reasons offer visible next steps even without any findings', async
   h.pending.shift()(result);
   await scan;
   const visible = h.results.children.filter(n=>n.tag!=='details').map(n=>n.text).join(' ');
+  assert.match(h.status.text,/select Deep Scan/i);
   assert.match(visible,/OneDrive.*available locally/i);
   assert.match(visible,/access.*permission/i);
   assert.match(visible,/limit.*review/i);
   assert.match(visible,/settings.*Protected items/i);
   assert.match(visible,/skipped.*safety.*help/i);
+});
+
+test('a standard limit keeps findings and offers a manual longer check only once', async()=>{
+  const h = fixture(), result = sample();
+  result.report.reasons = ['limit'];
+  h.open.click();
+  const scan = h.standard.click();
+  h.pending.shift()(result);
+  await scan;
+  assert.match(h.status.text,/incomplete.*checked.*select Deep Scan.*more time/i);
+  assert.match(h.results.text,/2 bookmark collections/);
+  assert.doesNotMatch(h.results.text,/no evidence found|no local data found/i);
+  assert.deepEqual(h.calls,['standard']);
+  assert.equal(h.deep.disabled,false);
+  const deep = h.deep.click();
+  result.report.mode = 'deep';
+  h.pending.shift()(result);
+  await deep;
+  assert.match(h.status.text,/incomplete/i);
+  assert.doesNotMatch(h.status.text+h.results.text,/Deep Scan/i);
+  assert.match(h.results.text,/limit.*Protected items/i);
+  assert.deepEqual(h.calls,['standard','deep']);
+});
+
+test('a deep timeout directs users to help without suggesting another scan', async()=>{
+  const h = fixture();
+  h.open.click();
+  const scan = h.deep.click();
+  h.pending.shift()({ok:false,code:'timeout'});
+  await scan;
+  assert.match(h.status.text,/timed out.*help/i);
+  assert.doesNotMatch(h.status.text,/try again|select Deep Scan|found|checked/i);
+  assert.equal(h.results.text,'');
+  h.help.click();
+  assert.deepEqual(h.calls,['deep','help']);
+});
+
+test('non-limit warnings do not recommend a longer scan', async()=>{
+  const h = fixture(), result = sample();
+  result.report.reasons = ['access','cloudUnavailable','settings','unsafe'];
+  h.open.click();
+  const scan = h.standard.click();
+  h.pending.shift()(result);
+  await scan;
+  assert.doesNotMatch(h.status.text+h.results.text,/Deep Scan/i);
 });
 
 test('stop, retry, Escape and reopening discard late results and errors', async()=>{

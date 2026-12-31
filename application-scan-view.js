@@ -21,6 +21,7 @@
     unsafe:'Some locations were skipped for safety. Ask One Bite for help checking them.'
   };
   const priority = {unknown:0, excluded:1, review:2, included:3};
+  const deepHint = ' Select Deep Scan to allow more time. It may still stop early.';
 
   function rank(app) {
     return Math.min(4, ...app.groups.map(group => priority[group.status]));
@@ -78,9 +79,11 @@
     function render(report) {
       const anyData = report.apps.some(app => app.groups.some(group => group.count));
       status.textContent = report.partial
-        ? 'Scan incomplete. Counts and sizes may be lower than expected.'
+        ? 'Scan incomplete. Results cover only what was checked. Counts and sizes may be low.'
         : anyData ? 'Scan complete. Sizes are local estimates.' : 'No supported local data found in the locations checked.';
       if (report.partial) {
+        if (report.mode === 'standard' && report.reasons?.includes('limit'))
+          status.textContent += deepHint;
         const warnings = root.createElement('div');
         warnings.className = 'scan-warnings';
         for (const reason of report.reasons || []) {
@@ -124,7 +127,8 @@
       }
       if (other.length) {
         const details = root.createElement('details');
-        line(details,'summary','Other checks: no evidence found (' + other.length + ')');
+        const summary = report.partial ? 'Other apps: unconfirmed' : 'Other checks: no evidence found';
+        line(details,'summary',summary + ' (' + other.length + ')');
         line(details,'p',other.map(app => apps[app.id]).join(', '));
         results.append(details);
       }
@@ -189,7 +193,9 @@
       if (returnFocus) (mode === 'deep' ? deep : standard).focus();
       if (result?.ok) render(result.report);
       else if (result?.code === 'timeout')
-        status.textContent = title + ' timed out. Try again or select Get help from One Bite.';
+        status.textContent = mode === 'standard'
+          ? 'Scan timed out.' + deepHint + ' You can also try again or select Get help from One Bite.'
+          : 'Deep Scan timed out. Review your selections in Protected items or select Get help from One Bite.';
       else status.textContent = result?.code === 'busy'
         ? 'Another scan is still running. Please try again shortly.'
         : 'Unable to complete the scan. Please try again or contact One Bite.';
