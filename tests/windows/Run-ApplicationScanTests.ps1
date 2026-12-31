@@ -74,6 +74,26 @@ try {
   function ScanGroup($Report,$Id,$Kind) {
     ($Report.apps | Where-Object id -eq $Id).groups | Where-Object kind -eq $Kind
   }
+  $nested=$ctx.Clone()
+  $nested.Profile="$fixture\NestedUser"
+  [void][IO.Directory]::CreateDirectory($nested.Profile)
+  $nested.LocalAppData="$fixture\NestedLocal"
+  $nested.RoamingAppData="$fixture\NestedRoam"
+  $outer='NestedLocal\Google\Chrome\User Data\Default'
+  $inner="$outer\MappedFirefox"
+  Put "$outer\Preferences" 'outer'
+  Put "$inner\places.sqlite"
+  Put "$inner\prefs.js" 'settings'
+  Put 'NestedRoam\Mozilla\Firefox\profiles.ini' "[Profile0]`nIsRelative=0`nPath=$fixture\$inner"
+  $innerJob=@{enabled=$true;type='file';path="$fixture\$inner\prefs.js"}
+  foreach ($mode in 'standard','deep') {
+    $mapped=Get-DataSafeApplicationInventory $mode $nested
+    $mappedReport=ConvertTo-DataSafeApplicationReport $mapped @($innerJob) $nested
+    $ff=ScanGroup $mappedReport firefox profile
+    $chrome=ScanGroup $mappedReport chrome profile
+    Check ($ff.bytes -eq 8 -and $ff.status -eq 'included') "$mode nested Firefox settings: $($ff.bytes) B $($ff.status)"
+    Check ($chrome.bytes -eq 5 -and $chrome.status -eq 'excluded') "$mode Chrome only owns outer settings"
+  }
   $jobs=@(
     @{enabled=$true;type='folder';path="$fixture\User\Documents";windowsKnownFolder='MyDocuments'}
     @{enabled=$true;type='file';path="$fixture\Local\Google\Chrome\User Data\Default\Bookmarks"}

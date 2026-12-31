@@ -565,6 +565,9 @@ function Get-DataSafeApplicationInventory {
     }
     foreach ($child in $dirs) {
       Assert-Budget
+      # A mapped profile can be nested inside another owner. Only its queued
+      # sizing pass should visit the root and assign its settings files.
+      if ($scheduled.Contains($child)) { continue }
       $mail=$App -eq 'thunderbird' -and $child -match '\\Mail\\Local Folders$'
       if (!$mail -and !$Owner -and $Kind -eq 'profile' -and $Depth -ge 1) { continue }
       $next=$null
