@@ -83,6 +83,74 @@ try {
     @{enabled=$true;type='folder';path='%DS_SCAN_TEST%\BraveSoftware'}
   )
   $env:DS_SCAN_TEST="$fixture\Local"
+  # More entries in the first profile than the entire scan allowance.
+  $large=$ctx.Clone()
+  $large.LocalAppData="$fixture\Large"
+  $large.MaxEntries=400
+  $first='Large\Google\Chrome\User Data\Default'
+  Put "$first\Bookmarks"
+  Put "$first\Preferences"
+  Put "$first\Settings\more"
+  for ($i=0;$i -lt 500;$i++) { Put "$first\data$i" }
+  Put 'Large\Microsoft\Edge\User Data\Default\Bookmarks'
+  $limitedJobs=$jobs+@(@{enabled=$true;type='folder';path="$fixture\$first"})
+  foreach ($mode in 'standard','deep') {
+    $limited=Get-DataSafeApplicationInventory $mode $large
+    $projection=ConvertTo-DataSafeApplicationReport $limited $limitedJobs $large
+    Check ($projection.partial -and ($projection.reasons -join ',') -eq 'limit') "$mode entry limit"
+    $sets=@($limited.items | Where-Object { $_.kind -eq 'bookmarks' -and $_.path })
+    Check ($sets.Count -eq 5) "$mode bookmark discovery before sizing: found $($sets.Count) of 5"
+    foreach ($expected in @('outlookData','pst','included'),@('chrome','bookmarks','included'),@('edge','bookmarks','excluded')) {
+      $g=ScanGroup $projection $expected[0] $expected[1]
+      Check ($g.count -eq 1 -and $g.bytes -eq 3 -and $g.status -eq $expected[2]) "$mode completed $expected"
+    }
+    $g=ScanGroup $projection chrome profile
+    Check ($g.count -eq 1 -and $null -eq $g.bytes -and $g.status -eq 'unknown') "$mode stopped owner"
+  }
+  $large.Remove('MaxEntries')
+  $sized=Get-DataSafeApplicationInventory standard $large
+  Check ((Found $sized chrome profile).bytes -eq 1506) 'all profile files still sized'
+  $large.MaxDepth=1
+  $shallow=ConvertTo-DataSafeApplicationReport (Get-DataSafeApplicationInventory standard $large) $limitedJobs $large
+  Check ((ScanGroup $shallow chrome profile).status -eq 'unknown' -and
+    (ScanGroup $shallow chrome bookmarks).bytes -eq 3) 'depth only interrupts profile sizing'
+  $wide=$ctx.Clone()
+  $wide.Documents="$fixture\Wide"
+  $wide.Profile="$fixture\Large"
+  $wide.MaxEntries=400
+  Put 'Wide\complete.pst'
+  Put 'Large\Google\Chrome\User Data\Bookmarks'
+  Put 'Large\Google\Chrome\User Data\Preferences'
+  $wideScan=Get-DataSafeApplicationInventory deep $wide
+  $wideReport=ConvertTo-DataSafeApplicationReport $wideScan $jobs $wide
+  $archive=ScanGroup $wideReport outlookData pst
+  Check ($wideScan.reasons -contains 'limit' -and $archive.bytes -eq 3 -and $archive.status -eq 'included') 'completed deep archive before unrelated cutoff'
+  $unfinished=ScanGroup $wideReport chrome profile
+  Check ($unfinished.count -eq 3 -and $null -eq $unfinished.bytes -and $unfinished.status -eq 'unknown') 'deep child cutoff invalidates enclosing profile'
+  $changed=$ctx.Clone()
+  $changedPath="$fixture\Local\Google\Chrome\User Data\Default"
+  $seen=@{n=0}
+  $changed.GetAttributes={
+    param($p)
+    if ($p -eq $changedPath) {
+      $seen.n++
+      if ($seen.n -gt 1) { return 0x410 }
+    }
+    [IO.File]::GetAttributes($p)
+  }
+  $replaced=ConvertTo-DataSafeApplicationReport (Get-DataSafeApplicationInventory standard $changed) $jobs $changed
+  Check ($replaced.reasons -contains 'unsafe' -and (ScanGroup $replaced chrome bookmarks).status -eq 'unknown') 'changed ancestor invalidates queued bookmark'
+  $seen.n=0
+  $changed.GetAttributes={
+    param($p)
+    if ($p -eq "$changedPath\Bookmarks") {
+      $seen.n++
+      if ($seen.n -gt 1) { return 16 }
+    }
+    [IO.File]::GetAttributes($p)
+  }
+  $replaced=ConvertTo-DataSafeApplicationReport (Get-DataSafeApplicationInventory standard $changed) $jobs $changed
+  Check ((ScanGroup $replaced chrome bookmarks).status -eq 'unknown') 'marker replaced by a directory before sizing'
   $report=ConvertTo-DataSafeApplicationReport -Inventory $scan -Jobs $jobs -Context $ctx
   Check ($report.apps.Count -eq 9 -and !$report.partial) 'all rows'
   Check ((ScanGroup $report chrome bookmarks).status -eq 'review') 'mixed bookmarks'

@@ -1,12 +1,13 @@
 # Source-only helpers. The worker must project this private inventory before emitting anything.
+$script:invalidScanSegment='[<>:"/\\|?*\x00-\x1F]|[. ]$|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)|^[^ .]{1,6}~[0-9]+(\.[^ .]{1,3})?$'
 function ConvertTo-DataSafeScanPath([string]$Path) {
   # GetFullPath can resolve short names through filesystem probes on .NET Framework.
   # Keep this strictly lexical until scope and every ancestor have been checked.
   $p=$Path.Replace('/','\') -replace '\\{2,}','\'
-  if ($p -notmatch '^[a-z]:\\' -or $p.Substring(3) -match '[<>:"|?*\x00-\x1F]') { return }
+  if ($p -notmatch '^[a-z]:\\') { return }
   foreach ($part in $p.Substring(3).Split('\')) {
     # No Win32 trimming, device names, parent traversal, or alternate short-name aliases.
-    if ($part -match '[. ]$|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)|^[^ .]{1,6}~[0-9]+(\.[^ .]{1,3})?$') { return }
+    if ($part -match $script:invalidScanSegment) { return }
   }
   if ($p.Length -gt 3) { return $p.TrimEnd('\') }
   return $p
@@ -183,6 +184,14 @@ function Get-DataSafeApplicationInventory {
   $disputes=@{}
   $counted=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $visited=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $pending=[Collections.Generic.Queue[object]]::new()
+  $scheduled=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $openOwners=@{}
+  $cloudBoundaries=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($raw in $Context['OneDriveRoots']) {
+    $boundary=ConvertTo-DataSafeScanPath $raw
+    if ($boundary -and $boundary.Length -gt 3) { [void]$cloudBoundaries.Add($boundary) }
+  }
   $roots=@{}
   $excluded=@()
   $attrHook=$Context['GetAttributes']
@@ -290,6 +299,7 @@ function Get-DataSafeApplicationInventory {
   }
   function Set-LocationIncomplete($App,$Kind,$Owner=$null) {
     Set-Incomplete $App $Kind $Owner
+    if ($Owner -and $scheduled.Contains($Owner.path)) { return }
     # A candidate directory can contain more than its primary data kind.
     if ($Kind -eq 'profile') {
       if ($App -eq 'thunderbird') { Set-Incomplete $App localMail }
@@ -300,7 +310,9 @@ function Get-DataSafeApplicationInventory {
     }
   }
   function Assert-Budget {
-    if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw 'Scan limit' }
+    if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) {
+      throw [TimeoutException]::new('Scan limit')
+    }
   }
   function Use-Budget {
     Assert-Budget
@@ -412,6 +424,29 @@ function Get-DataSafeApplicationInventory {
     }
   }
 
+  # Probe only fixed names under an already checked local directory. Leave cloud
+  # candidates to the pinned-handle walker. Queue paths, never live handles.
+  function Queue-Browser($Dir,$App,$Depth) {
+    $markers=if ($App -eq 'firefox') { 'places.sqlite','prefs.js' } else { 'Bookmarks','Preferences' }
+    foreach ($name in $markers) {
+      $path=[IO.Path]::Combine($Dir,$name)
+      if (Is-Pruned $path) { continue }
+      if (Test-DataSafeOneDrivePath $path $Context) { return $false }
+      try { $attr=Read-Attributes $path }
+      catch { Assert-Budget; return $false }
+      if ($null -eq $attr -or ($attr -band 16)) { continue }
+      Register-Claim $Dir $App
+      $owner=Add-Item $App profile $Dir
+      if ($name -eq $markers[0]) {
+        Add-File ([IO.FileInfo]::new($path)) (Add-Item $App bookmarks $path)
+      }
+      [void]$scheduled.Add($Dir)
+      $pending.Enqueue(@{owner=$owner;depth=$Depth;marker=$path})
+      return $true
+    }
+    return $false
+  }
+
   # Stream one directory at a time. Defer descent until sibling marker names establish
   # ownership, so file ordering cannot change the totals. Never open data files.
   function Visit-Directory($Dir,$App,$Kind,$Depth,$Owner=$null,$DiskHandle=$null) {
@@ -423,6 +458,10 @@ function Get-DataSafeApplicationInventory {
     # A shallow known-profile probe must not block later deep traversal.
     $visitKey=if ($Kind -eq 'profile' -and !$Owner) { "$App|$Dir" } else { $Dir }
     if (!$visited.Add($visitKey) -or ($visitKey -ne $Dir -and $visited.Contains($Dir))) { return }
+    if ($visitKey -ne $Dir -and $scheduled.Contains($Dir)) { return }
+    if (!$DiskHandle -and !$Owner -and $Kind -eq 'profile' -and $App -in 'chrome','edge','brave','opera','firefox') {
+      if (Queue-Browser $Dir $App $Depth) { return }
+    }
     $files=[Collections.Generic.List[object]]::new()
     $dirs=[Collections.Generic.List[string]]::new()
     $directoryIds=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
@@ -445,12 +484,14 @@ function Get-DataSafeApplicationInventory {
             Extension=[IO.Path]::GetExtension($entry.Name)}
         } else { $path=$entry.FullName }
         if (Is-Pruned $path) { Use-Budget; continue }
-        if (!(ConvertTo-DataSafeScanPath $path)) { Use-Budget; $failed=$true; continue }
+        # Ancestors were validated on descent. Only the new segment can be unsafe.
+        if ($entry.Name -match $script:invalidScanSegment) { Use-Budget; $failed=$true; continue }
         try {
           if ($DiskHandle) {
             Use-Budget
             $attr=Check-Metadata $iterator.Current $true
-          } elseif (Test-DataSafeOneDrivePath $path $Context) {
+          # A direct child of a local parent can only cross at a registered root.
+          } elseif ($cloudBoundaries.Contains($path)) {
             Use-Budget
             $dirs.Add($path)
             continue
@@ -458,10 +499,13 @@ function Get-DataSafeApplicationInventory {
           if ($null -eq $attr) { throw 'Changed' }
           if ($attr -band 16) {
             if ($DiskHandle) { $directoryIds.Add($path,$iterator.Current.FileId) }
-            $folders[$entry.Name]=$true
+            if (!$Owner) { $folders[$entry.Name]=$true }
             $dirs.Add($path)
           }
-          else { $names[$entry.Name]=$true; $files.Add($entry) }
+          else {
+            if (!$Owner) { $names[$entry.Name]=$true }
+            $files.Add($entry)
+          }
         } catch {
           if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
           if (!$DiskHandle) { Note-Limit access }
@@ -505,8 +549,9 @@ function Get-DataSafeApplicationInventory {
       }
     }
     if ($failed) { Set-LocationIncomplete $App $Kind $Owner }
+    if ($Owner -and $Owner.path -eq $Dir) { $openOwners[$Dir]=$Owner }
     foreach ($file in $files) {
-      if ($clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw 'Scan limit' }
+      if ($clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw [TimeoutException]::new('Scan limit') }
       if ($file.Extension -eq '.pst' -and ($App -eq 'outlookData' -or (In-DeepScope $file.FullName))) {
         Add-File $file (Add-Item outlookData pst $file.FullName)
       } elseif ($file.Extension -eq '.ost' -and $App -eq 'outlookData') {
@@ -535,6 +580,7 @@ function Get-DataSafeApplicationInventory {
         Set-LocationIncomplete $App $Kind $Owner
       } finally { if ($next) { $next.Dispose() } }
     }
+    $openOwners.Remove($Dir)
   }
   function Scan-Known($Path,$App,$Kind='profile') {
     try {
@@ -600,13 +646,35 @@ function Get-DataSafeApplicationInventory {
         if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
       }
     }
+    while ($pending.Count) {
+      $task=$pending.Peek()
+      $owner=$task.owner
+      try {
+        # Revalidate the whole chain before resuming at the original depth.
+        if (!((Check-Path $owner.path) -band 16)) { throw 'Changed' }
+        $markerAttr=Read-Attributes $task.marker
+        if ($null -eq $markerAttr -or ($markerAttr -band 16)) { throw 'Changed' }
+        Visit-Directory $owner.path $owner.app profile $task.depth $owner
+      } catch [TimeoutException] {
+        throw
+      } catch {
+        Note-Limit access
+        Set-LocationIncomplete $owner.app profile
+        Set-Incomplete $owner.app profile $owner
+      }
+      [void]$pending.Dequeue()
+    }
     if ($deep) {
       if ($Context['Activity']) { & $Context.Activity 'folders' }
       foreach ($key in 'Documents','Profile') { Scan-Known $roots[$key] $null search }
     }
   } catch {
     Note-Limit limit
-    foreach ($item in $items) { $item.incomplete=$true; $item.bytes=$null }
+    foreach ($task in $pending) { Set-Incomplete $task.owner.app profile $task.owner }
+    # A nested interruption also leaves its enclosing profile unfinished.
+    foreach ($owner in $openOwners.Values) {
+      Set-Incomplete $owner.app $owner.kind $owner
+    }
   }
   return $inventory
 }
