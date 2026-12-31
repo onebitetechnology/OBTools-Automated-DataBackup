@@ -51,25 +51,24 @@
             <button id="open-restore" class="secondary" type="button">Restore files</button>
             <button id="run-backup" class="primary" type="button">Run backup</button>
           </div>
+          <section id="replacement-guide" aria-labelledby="replacement-heading" hidden>
+            <h2 id="replacement-heading" tabindex="-1">Backup drive</h2>
+            <p id="replacement-message" role="status"></p>
+            <div class="replacement-actions">
+              <button type="button" class="primary" id="replacement-reconnect">Reconnect original drive</button>
+              <button type="button" class="secondary" id="replacement-setup">Set up replacement drive</button>
+              <button type="button" class="primary" id="replacement-manual">Run first backup</button>
+              <button type="button" class="primary" id="replacement-schedule">Choose schedule</button>
+              <button type="button" class="secondary" id="replacement-switch">Switch back to previous drive</button>
+              <button type="button" class="secondary" id="replacement-help">Get help</button>
+            </div>
+          </section>
         </section>
 
         <section class="panel" id="overdue-warning" aria-labelledby="overdue-message" hidden>
           <p id="overdue-message" role="status"></p>
           <p id="overdue-detail"></p>
           <button id="overdue-help" class="secondary" type="button">Contact One Bite Technology</button>
-        </section>
-
-        <section class="panel" id="replacement-guide" aria-labelledby="replacement-heading" hidden>
-          <h2 id="replacement-heading" tabindex="-1">Backup drive</h2>
-          <p id="replacement-message" role="status"></p>
-          <div class="replacement-actions">
-            <button type="button" class="primary" id="replacement-reconnect">Reconnect original drive</button>
-            <button type="button" class="secondary" id="replacement-setup">Set up replacement drive</button>
-            <button type="button" class="primary" id="replacement-manual">Run first backup</button>
-            <button type="button" class="primary" id="replacement-schedule">Choose schedule</button>
-            <button type="button" class="secondary" id="replacement-switch">Switch back to previous drive</button>
-            <button type="button" class="secondary" id="replacement-help">Get help</button>
-          </div>
         </section>
 
         <section class="operational-metrics" aria-label="Backup summary">

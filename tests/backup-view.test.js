@@ -771,6 +771,53 @@ function renderer(payload = fixture(), desktop = true) {
   }
   return { context, node, calls, subscriptions, api, payload, run: source => vm.runInContext(source, context) };
 }
+test('drive notices require a blocker and independent evidence for each merge',()=>{
+  assert.equal(typeof view.projectDriveNotice,'function');
+  const result=view.projectDriveNotice({driveBlocked:true, overdue:true, relatedFailure:false});
+  assert.deepEqual(result, {combineOverdue:true, combineFailure:false});
+  assert.deepEqual(view.projectDriveNotice({driveBlocked:false, overdue:true, relatedFailure:true}),
+    {combineOverdue:false, combineFailure:false});
+  assert.deepEqual(view.projectDriveNotice({driveBlocked:true, overdue:false, relatedFailure:true}),
+    {combineOverdue:false, combineFailure:true});
+});
+
+for (const issue of ['offline','wrong-drive']) test(issue+' groups dates and drive actions without losing distinct failures',async()=>{
+  const f=fixture();
+  f.catalog.connection=issue==='offline'?'disconnected':'connected';
+  f.catalog.volumeMatch=false;
+  f.status.rememberedBackups=[{id:destinationId,computerId:'SECRET-PC'}];
+  const dueAt='2026-12-02T12:00:00Z', lastVerifiedAt='2026-11-30T12:00:00Z';
+  f.health={enabled:true,level:'warning',issues:[issue,'access','low-space','late'],
+    title:'Check drive',action:'Connect drive.',dueAt,lastSuccessAt:lastVerifiedAt,schedule:{frequency:'daily',time:'12:00'},
+    overdueIncident:{reason:issue,dueAt,lastVerifiedAt}};
+  const {node,api,run}=renderer(f);
+  api.previewReplacement=async()=>({});
+  await settle();
+  assert.equal(node('overdue-warning').hidden,true);
+  assert.equal(node('health-help').hidden,true);
+  assert.equal(node('replacement-guide').hidden,false);
+  assert.equal(node('replacement-help').hidden,false);
+  const copy=()=>node('protection-message').textContent+' '+node('replacement-message').textContent;
+  assert.match(copy(),/overdue.*Dec 2.*Nov 30/i);
+  assert.match(copy(),/permission/i);
+  assert.match(copy(),/space/i);
+  assert.match(copy(),/Sample USB/);
+  assert.doesNotMatch(copy(),/SECRET-PC|automatically|beta-destination/);
+  assert.equal(node('run-backup').disabled,true);
+  run("state.health.issues=['access','offline','late']; state.health.action='Review folder permission.'; renderStatus()");
+  assert.match(copy(),/Review folder permission/);
+  assert.equal(copy().match(/permission/gi).length,1);
+  assert.equal(copy().match(/overdue/gi).length,1);
+  run("state.actionInFlight=true; state.health.overdueIncident={reason:'offline'}; state.health.dueAt=null; state.health.lastSuccessAt=null; renderStatus()");
+  for (const id of ['replacement-reconnect','replacement-setup','run-backup']) assert.equal(node(id).disabled,true);
+  assert.doesNotMatch(copy(),/Invalid Date|undefined|Dec 2|Nov 30/);
+  run("state.actionInFlight=false; state.catalog.connection='connected'; state.catalog.volumeMatch=true; state.health.issues=['access','late']; state.health.action='Check permission.'; renderStatus()");
+  assert.equal(node('overdue-warning').hidden,false);
+  assert.equal(node('replacement-guide').hidden,true);
+  assert.equal(node('health-help').hidden,false);
+  assert.match(node('protection-message').textContent,/permission/i);
+});
+
 function replacementJourney(ready=false) {
   const f=fixture();
   f.catalog.volumeMatch=ready;

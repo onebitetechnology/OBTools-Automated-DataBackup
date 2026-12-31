@@ -191,6 +191,20 @@ test('legacy error and warning keep only this destination’s clean date across 
     assert.ok(health.issues.includes(result==='error'?'failed':'partial'));
   }
 });
+test('a late mismatch with a separate failed attempt remains blocked and independently reportable',()=>{
+  const input=fixture(due+day);
+  input.catalog.volumeMatch=false;
+  input.lastAttempt={outcome:'failed',failureCode:'access'};
+  const health=assessHealth(input);
+  assert.deepEqual(health.issues,['wrong-drive','access','late']);
+  assert.equal(nextAction(input).action,'blocked');
+  const {projectDriveNotice}=require('../backup-view');
+  assert.equal(typeof projectDriveNotice,'function');
+  const result=projectDriveNotice({driveBlocked:health.issues.includes('wrong-drive'),
+    overdue:health.issues.includes('late'),relatedFailure:false});
+  assert.deepEqual(result, {combineOverdue:true, combineFailure:false});
+});
+
 test('offline escalation explains how long the backup has been overdue',()=>{
   const input=fixture(due+14*day);
   input.catalog.connection='disconnected';

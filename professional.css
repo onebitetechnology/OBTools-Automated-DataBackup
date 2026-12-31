@@ -331,6 +331,38 @@ button:disabled {
   flex-wrap: wrap;
 }
 
+#replacement-guide {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--pro-line);
+  padding-top: 16px;
+}
+
+#overdue-warning {
+  margin-top: 16px;
+  padding: 20px;
+}
+
+.status-band, #overdue-warning {
+  overflow-wrap: anywhere;
+}
+
+#replacement-guide :is(h2, p), #overdue-warning p, #latest-attempt {
+  margin: 0 0 8px;
+  line-height: 1.5;
+}
+
+.status-band button, #overdue-warning button {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+}
+
+#health-help[hidden] { display: none; }
+
+@media (max-width: 1120px) {
+  .status-band { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+}
+
 .operational-metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

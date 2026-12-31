@@ -128,23 +128,47 @@
     return offsets;
   }
 
+  function projectDriveNotice({driveBlocked, overdue, relatedFailure}) {
+    return {combineOverdue:driveBlocked && overdue, combineFailure:driveBlocked && relatedFailure};
+  }
+
+  const actions = {
+    offline: "Reconnect your backup drive and leave this PC on and signed in.",
+    "wrong-drive": "A different drive is connected. Connect the drive you chose for backups.",
+    setup: "Review automatic backups in Settings to check your schedule and drive.",
+    integrity: "Backup verification needs attention. Get help checking the saved backup before trying again.",
+    interrupted: "The backup was interrupted. Get help reviewing the unfinished backup.",
+    "low-space": "There is not enough space. Get help checking available backup space.",
+    access: "Access was denied. Check permission to read your files and write to the backup drive.",
+    failed: "Your backup failed. Review your backup settings before trying again.",
+    partial: "Your backup was incomplete. Check that all protected files are available, then run a backup.",
+    never: "Run a manual backup to verify your files.",
+    missed: "The scheduled backup was not confirmed. Run a backup now."
+  };
+
+  function driveNoticeMessage(health, offsets, notice, running) {
+    const incident = notice.combineOverdue ? health.overdueIncident : null;
+    const dueAt = incident?.dueAt ?? health.dueAt;
+    const verifiedAt = incident?.lastVerifiedAt ?? health.lastSuccessAt;
+    const due = formatDisplayTime(dueAt, dueAt === health.dueAt ? health.dueOffset : undefined, offsets);
+    const last = formatDisplayTime(verifiedAt, verifiedAt === health.lastSuccessAt ? health.verifiedOffset : undefined, offsets);
+    const parts = [];
+    if (!notice.combineFailure) parts.push(health.action);
+    if (notice.combineOverdue) parts.push("Your backup is overdue.");
+    if (due) parts.push("Due: " + due + ".");
+    parts.push(last ? "Last verified: " + last + "." : "No verified backup on record.");
+    for (const issue of health.issues) {
+      if (!running && issue === health.issues[0]) continue;
+      if (["offline","wrong-drive","never","manual","late"].includes(issue)) continue;
+      if (Object.hasOwn(actions,issue)) parts.push(actions[issue]);
+    }
+    return parts.join(" ");
+  }
+
   function overdueSupport(health, offsets) {
     const incident = health?.overdueIncident;
     if (!incident || health.enabled === false) return null;
     const {reason, dueAt, lastVerifiedAt} = incident;
-    const actions = {
-      offline: "Reconnect your backup drive and leave this PC on and signed in.",
-      "wrong-drive": "A different drive is connected. Connect the drive you chose for backups.",
-      setup: "Review automatic backups in Settings to check your schedule and drive.",
-      integrity: "Backup verification needs attention. Get help checking the saved backup before trying again.",
-      interrupted: "The backup was interrupted. Get help reviewing the unfinished backup.",
-      "low-space": "There is not enough space. Get help checking available backup space.",
-      access: "Access was denied. Check permission to read your files and write to the backup drive.",
-      failed: "Your backup failed. Review your backup settings before trying again.",
-      partial: "Your backup was incomplete. Check that all protected files are available, then run a backup.",
-      never: "Run a manual backup to verify your files.",
-      missed: "The scheduled backup was not confirmed. Run a backup now."
-    };
     // The incident outlives its blocker until verified recovery.
     const issues = Array.isArray(health.issues) ? health.issues : [reason];
     const offline = issues.includes("offline");
@@ -366,6 +390,6 @@
     return { title: tone === "success" ? "OneDrive setup checked" : "Review OneDrive setup",
       message, checkedLabel: "Checked: " + date, action, tone };
   }
-  return { projectBackupView, projectBackupProgress, formatBackupBytes, projectHealth, overdueSupport, driveConnected, projectOneDriveSetup,
+  return { projectBackupView, projectBackupProgress, formatBackupBytes, projectHealth, overdueSupport, projectDriveNotice, driveNoticeMessage, driveConnected, projectOneDriveSetup,
     formatDisplayTime, displayEpoch, validOffset, recoveryDate, requestDisplayOffsets };
 });

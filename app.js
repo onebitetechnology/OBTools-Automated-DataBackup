@@ -2058,7 +2058,7 @@ function renderReplacement(view, busy) {
   replacement("heading").textContent = reconnect ? "Check your backup drive" :
     step === "manual" ? "Verify this drive" : "Your new backup drive is ready";
   replacement("message").textContent = reconnect
-    ? "Connect " + rememberedDrive(state.config.destination) + " and check again." + (pending ? " Automatic backups remain blocked." : "")
+    ? "Reconnect " + (state.config.destination.label || "your selected backup drive") + " and check again." + (pending ? " Automatic backups remain blocked." : "")
     : step === "manual" ? "Automatic backups are blocked. Complete a verified manual backup before setting a schedule."
     : "Automatic backups are blocked until you choose a schedule. You can still back up manually.";
   replacement("reconnect").hidden = !reconnect;
@@ -2563,7 +2563,16 @@ function renderStatus() {
   const attempt = projected ? state.lastAttempt : {outcome:state.status.lastBackupResult, attemptedAt:state.status.lastBackupAttemptAt};
   const summary = health ? window.DataSafeBackupView.projectHealth(health, attempt, state.displayOffsets) : projected || protectionSummary(state.status);
   const warning = window.DataSafeBackupView.overdueSupport(health, state.displayOffsets);
-  document.getElementById("overdue-warning").hidden = !warning;
+  const driveIssue = issue => issue === "offline" || issue === "wrong-drive";
+  const driveBlocked = projected?.replacementStep === "reconnect" &&
+    Boolean(window.onebiteDesktop?.previewReplacement && health?.issues.some(driveIssue));
+  const notice = window.DataSafeBackupView.projectDriveNotice({
+    driveBlocked, overdue:Boolean(warning || health?.issues.includes("late")),
+    // Only replace a drive-specific primary summary, never an active operation or unrelated failure.
+    relatedFailure:!state.activeOperation && driveIssue(health?.issues[0])
+  });
+  document.getElementById("health-help").hidden = driveBlocked;
+  document.getElementById("overdue-warning").hidden = !warning || notice.combineOverdue;
   document.getElementById("overdue-message").textContent = warning?.message || "";
   document.getElementById("overdue-detail").textContent = warning?.detail || "";
   if (projected?.tone === "good" && health && summary.tone === "good" && attempt?.outcome === "committed") {
@@ -2604,7 +2613,9 @@ function renderStatus() {
     }
   }
   el.protectionState.textContent = summary.title;
-  el.protectionMessage.textContent = summary.message;
+  el.protectionMessage.textContent = driveBlocked
+    ? window.DataSafeBackupView.driveNoticeMessage(health, state.displayOffsets, notice, Boolean(state.activeOperation))
+    : summary.message;
   if (projected && state.activeOperation) refreshBackupProgress();
   el.lastBackup.textContent = summary.last || formatDate(state.status.lastBackupAt);
   el.lastBackupDetail.textContent = el.lastBackup.textContent;
