@@ -122,10 +122,10 @@ try {
   $lone.items+=[pscustomobject]@{app='outlookData';kind='pst';path=$null;bytes=$null;incomplete=$true;review=$false}
   Check ((ScanGroup (ConvertTo-DataSafeApplicationReport $lone @() $ctx) outlookData ost).status -eq 'review') 'unreadable archive is not PST evidence'
   $worker=Join-Path $PSScriptRoot '../../windows/scan-applications.ps1'
-  function Run-FixtureWorker {
+  function Run-FixtureWorker($mode='deep') {
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=(Get-Process -Id $PID).Path
-    $start.Arguments="-NoProfile -ExecutionPolicy Bypass -File ""$fixture\scan-applications.ps1"" -Mode deep -ConfigPath ""$fixture\private-sentinel.json"""
+    $start.Arguments="-NoProfile -ExecutionPolicy Bypass -File ""$fixture\scan-applications.ps1"" -Mode $mode -ConfigPath ""$fixture\private-sentinel.json"""
     $start.UseShellExecute=$false
     $start.CreateNoWindow=$true
     $start.RedirectStandardOutput=$true
@@ -135,7 +135,10 @@ try {
       $out=$process.StandardOutput.ReadToEndAsync()
       $err=$process.StandardError.ReadToEndAsync()
       if (!$process.WaitForExit(30000)) { $process.Kill(); throw 'Fixture worker timeout' }
-      Check (!$err.Result -and !$process.ExitCode) 'silent worker'
+      Check (!$process.ExitCode) 'worker completed'
+      $signals="mail`nbrowsers`nmail`n"
+      if ($mode -eq 'deep') { $signals+="folders`n" }
+      Check (($err.Result.Replace("`r",'')) -ceq ($signals+"selections`n")) 'fixed activity signals'
       Check ($out.Result -match '^\{[^\r\n]+\}\r?\n\z' -and $out.Result -notmatch 'sentinel|ds-scan-|@|\\|shared|\.pst') 'private JSON line'
       $out.Result | ConvertFrom-Json
     } finally { $process.Dispose() }
@@ -197,6 +200,7 @@ function New-DataSafeApplicationContext {
     knownDestinations=@(@{driveLetter=$fixture.Substring(0,1);baseFolder=$fixture.Substring(3)+'\User\Nested'})} | ConvertTo-Json -Depth 6)
   $snapshot=Snapshot
   $wire=Run-FixtureWorker
+  Check ((Run-FixtureWorker standard).mode -eq 'standard') 'standard worker activity'
   Check ($wire.version -eq 1 -and $wire.mode -eq 'deep' -and !$wire.partial -and $wire.apps.Count -eq 9) 'wire contract'
   Check ((ScanGroup $wire outlookData pst).count -eq 2) 'saved destinations excluded, including historical'
   Check ((ScanGroup $wire outlookData pst).status -eq 'review') 'saved mixed archive'

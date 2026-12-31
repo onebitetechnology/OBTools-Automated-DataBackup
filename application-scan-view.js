@@ -25,7 +25,17 @@
     return Number(bytes.toFixed(1)) + ' ' + units[i];
   }
 
-  function mount({root, api, onHelp}) {
+  const phases = {
+    browsers:'Checking browser profiles', mail:'Checking email data',
+    folders:'Searching local folders', selections:'Checking saved selections'
+  };
+  const defaultClock = {
+    now:()=>performance.now(),
+    setInterval:(tick,ms)=>setInterval(tick,ms),
+    clearInterval:id=>clearInterval(id)
+  };
+
+  function mount({root, api, onHelp, clock = defaultClock}) {
     const get = id => root.getElementById('application-scan-' + id);
     const open = get('open');
     const supported = typeof api?.scanApplications === 'function' && typeof api?.cancelApplicationScan === 'function';
@@ -34,6 +44,8 @@
 
     const dialog = get('dialog'), results = get('results'), status = get('status');
     const standard = get('standard'), deep = get('deep'), stop = get('stop');
+    const activity = get('activity'), elapsed = get('elapsed');
+    let timer, unsubscribe;
     let generation = 0;
     let running = false;
 
@@ -79,6 +91,13 @@
       running = value;
       standard.disabled = deep.disabled = value;
       stop.hidden = !value;
+      activity.hidden = !value;
+      if (!value) {
+        clock.clearInterval(timer);
+        unsubscribe?.();
+        unsubscribe = undefined;
+        elapsed.textContent = '';
+      }
     }
 
     function invalidate(message = 'Settings may have changed. Scan again to check saved selections.') {
@@ -99,10 +118,24 @@
       results.replaceChildren();
       busy(true);
       stop.focus();
-      status.textContent = mode === 'deep' ? 'Deep Scan in progress…' : 'Scan in progress…';
+      const title = mode === 'deep' ? 'Deep Scan' : 'Scan';
+      status.textContent = title + ' in progress…';
+      const started = clock.now();
+      elapsed.textContent = '0s';
       let result;
       try {
-        result = await api.scanApplications(mode);
+        const runId = crypto.randomUUID();
+        timer = clock.setInterval(() => {
+          if (running && generation === current)
+            elapsed.textContent = Math.floor((clock.now()-started)/1000) + 's';
+        },1000);
+        unsubscribe = api.onApplicationProgress(event => {
+          if (!running || generation !== current || event?.runId !== runId ||
+              Object.keys(event).length !== 2 || typeof event.phase !== 'string' ||
+              !Object.hasOwn(phases,event.phase)) return;
+          status.textContent = title + ': ' + phases[event.phase] + '…';
+        });
+        result = await api.scanApplications(mode,runId);
       } catch {
         // Desktop errors can contain private details. Only show local copy.
       }
@@ -111,6 +144,8 @@
       busy(false);
       if (returnFocus) (mode === 'deep' ? deep : standard).focus();
       if (result?.ok) render(result.report);
+      else if (result?.code === 'timeout')
+        status.textContent = title + ' timed out. Try again or select Get help from One Bite.';
       else status.textContent = result?.code === 'busy'
         ? 'Another scan is still running. Please try again shortly.'
         : 'Unable to complete the scan. Please try again or contact One Bite.';

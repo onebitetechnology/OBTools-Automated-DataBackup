@@ -683,6 +683,10 @@
           <button id="application-scan-stop" class="secondary" type="button" hidden>Stop</button>
         </div>
         <p id="application-scan-status" role="status" aria-live="polite" aria-atomic="true"></p>
+        <div id="application-scan-activity" hidden>
+          <span class="scan-spinner" role="progressbar" aria-label="Scan in progress"></span>
+          Elapsed: <span id="application-scan-elapsed" role="timer"></span>
+        </div>
       </header>
       <div id="application-scan-results" role="region" aria-label="Scan results" tabindex="0"></div>
       <footer class="scan-actions">

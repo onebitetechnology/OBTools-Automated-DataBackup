@@ -568,17 +568,20 @@ function Get-DataSafeApplicationInventory {
     $local=$roots['LocalAppData']
     $roaming=$roots['RoamingAppData']
     $docs=$roots['Documents']
+    if ($Context['Activity']) { & $Context.Activity 'mail' }
     Scan-Known "$docs\Outlook Files" outlookData pst
     Scan-Known "$local\Microsoft\Outlook" outlookData ost
     Scan-Known "$roaming\Microsoft\Outlook" outlookData pst
     Scan-Known "$roaming\Microsoft\Signatures" outlookData signatures
     Scan-Known "$roaming\Microsoft\Templates" outlookData templates
+    if ($Context['Activity']) { & $Context.Activity 'browsers' }
     Scan-Known "$local\Google\Chrome\User Data" chrome
     Scan-Known "$local\Microsoft\Edge\User Data" edge
     Scan-Known "$local\BraveSoftware\Brave-Browser\User Data" brave
     Scan-Known "$roaming\Opera Software\Opera Stable" opera
     Scan-Known "$roaming\Opera Software\Opera GX Stable" opera
     foreach ($id in 'firefox','thunderbird') {
+      if ($id -eq 'thunderbird' -and $Context['Activity']) { & $Context.Activity 'mail' }
       $base=if ($id -eq 'firefox') { "$roaming\Mozilla\Firefox" } else { "$roaming\Thunderbird" }
       Scan-Known "$base\Profiles" $id
       try {
@@ -598,6 +601,7 @@ function Get-DataSafeApplicationInventory {
       }
     }
     if ($deep) {
+      if ($Context['Activity']) { & $Context.Activity 'folders' }
       foreach ($key in 'Documents','Profile') { Scan-Known $roots[$key] $null search }
     }
   } catch {
@@ -859,6 +863,7 @@ function Invoke-DataSafeApplicationScan($Mode,$ConfigPath,$Context) {
   }
   $inventory=Get-DataSafeApplicationInventory $Mode $ctx
   if ($ctx['RegistrationUnavailable']) { [void]$inventory.reasons.Add('cloudUnavailable') }
+  if ($ctx['Activity']) { & $ctx.Activity 'selections' }
   $report=ConvertTo-DataSafeApplicationReport $inventory $config.jobs $ctx
   if ($null -ne $config.jobs) {
     # Revalidate all ancestors before comparing the bounded saved settings.

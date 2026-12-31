@@ -73,6 +73,34 @@ test('partial reasons are optional, unique, bounded and never carry paths', asyn
   assert.equal((await submit({reasons:['limit'],path:'PRIVATE'})).ok,false);
 });
 
+test('split and combined worker signals are live, bounded and scoped to one worker', async () => {
+  const h = fixture(), phases = [];
+  const first = h.scan('standard',phase=>phases.push(phase));
+  const stream = h.children[0].stderr;
+  stream.emit('data',Buffer.from('brow'));
+  assert.deepEqual(phases,[]);
+  stream.emit('data',Buffer.from('sers\r\nmail\n'));
+  assert.deepEqual(phases,['browsers','mail']);
+  h.cancel();
+  assert.equal((await first).code,'cancelled');
+  const next = h.scan('standard',phase=>phases.push(phase));
+  stream.emit('data','selections\n');
+  h.children[1].reply(JSON.stringify(report()));
+  assert.equal((await next).ok,true);
+  assert.deepEqual(phases,['browsers','mail']);
+});
+
+test('malformed, incomplete and oversized phase signals fail closed', async () => {
+  for (const data of ['mail PRIVATE\n','mail','MAIL\n','\n','mail\n'.repeat(1000)]) {
+    const h = fixture(), phases = [];
+    const pending = h.scan('standard',phase=>phases.push(phase));
+    h.children[0].stderr.emit('data',data);
+    h.children[0].reply(JSON.stringify(report()));
+    assert.deepEqual(await pending,{ok:false,code:'unavailable'});
+    assert.deepEqual(phases,[]);
+  }
+});
+
 test('malformed, multiline, oversized and failed worker output stays private', async () => {
   const line = JSON.stringify(report());
   for (const fail of [

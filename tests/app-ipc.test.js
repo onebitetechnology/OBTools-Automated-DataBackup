@@ -688,6 +688,26 @@ test('active guided operation excludes manual, scheduled and legacy operations',
   await tasks;
   assert.deepEqual([...h.context.started],['manual','scheduled','legacy']);
 });
+const runId='ec23cf51-0a66-4f3d-84eb-365428c5b844';
+test('application preload delivers only fixed activity payloads and unsubscribes',()=>{
+  let api;
+  const ipcRenderer=new EventEmitter();
+  const contextBridge={exposeInMainWorld(_name,value){api=value;}};
+  vm.runInNewContext(fs.readFileSync(path.join(path.dirname(mainPath),'preload.js'),'utf8'),
+    {require:()=>({contextBridge,ipcRenderer})});
+  const received=[];
+  const unsubscribe=api.onApplicationProgress((...args)=>received.push(args));
+  const send=payload=>ipcRenderer.emit('application:progress',{private:true},payload);
+  const signal={runId,phase:'browsers'};
+  send({...signal,extra:'PRIVATE'});
+  send({...signal,phase:'PRIVATE'});
+  send({...signal,runId:'PRIVATE'});
+  send(signal);
+  unsubscribe();
+  send(signal);
+  assert.deepEqual(received,[[signal]]);
+});
+
 test('application IPC restricts scan and cancel to the live local main frame and fixed arguments',async t=>{
   const h=harness(t);
   const scan=h.handlers.get('application:scan'), cancel=h.handlers.get('application:cancel');
@@ -701,16 +721,23 @@ test('application IPC restricts scan and cancel to the live local main frame and
     writeLauncherLog=()=>{throw Error('unexpected launcher logging')};
   `,h.context);
   const event={sender,senderFrame:sender.mainFrame};
-  for(const args of [[],['standard','extra'],[{}],['fast']])
+  for(const args of [[],['standard','extra'],[{}],['fast',runId],['deep',runId,{}],['standard',[runId]],['standard']])
     assert.equal((await scan(event,...args)).code,'invalid');
   sender.dead=true;
-  assert.equal((await scan(event,'standard')).code,'invalid');
+  assert.equal((await scan(event,'standard',runId)).code,'invalid');
   sender.dead=false;
   sender.mainFrame.url='file:///wrong.html';
-  assert.equal((await scan(event,'standard')).code,'invalid');
+  assert.equal((await scan(event,'standard',runId)).code,'invalid');
   sender.mainFrame.url=url;
   assert.equal(h.calls.length,0);
-  const pending=scan(event,'deep');
+  const pending=scan(event,'deep',runId);
+  const sent=[];
+  event.senderFrame.send=(channel,data)=>sent.push([channel,{...data}]);
+  h.calls[0].child.stderr.emit('data','mail\n');
+  sender.mainFrame={url,send:()=>assert.fail('wrong frame')};
+  h.calls[0].child.stderr.emit('data','browsers\n');
+  sender.mainFrame=event.senderFrame;
+  assert.deepEqual(sent,[['application:progress',{runId,phase:'mail'}]]);
   const {exe,args,options,child}=h.calls[0];
   assert.equal(exe,path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe'));
   assert.deepEqual([...args],['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
@@ -718,7 +745,7 @@ test('application IPC restricts scan and cancel to the live local main frame and
   assert.equal(options.windowsHide,true);
   assert.equal(options.shell,false);
   for(const bad of [{sender,senderFrame:{}},{sender:{...sender},senderFrame:sender.mainFrame}]) {
-    assert.equal((await scan(bad,'deep')).code,'invalid');
+    assert.equal((await scan(bad,'deep',runId)).code,'invalid');
     assert.equal(await cancel(bad),false);
   }
   assert.equal(await cancel(event,{}),false);
@@ -726,16 +753,16 @@ test('application IPC restricts scan and cancel to the live local main frame and
   assert.equal(await cancel(event),true);
   assert.equal(child.killed,true);
   assert.equal((await pending).code,'cancelled');
-  const blocked=scan(event,'standard');
+  const blocked=scan(event,'standard',runId);
   assert.equal(h.calls.length,1);
   assert.equal((await blocked).code,'busy');
   child.emit('close',1);
-  const hidden=scan(event,'standard');
+  const hidden=scan(event,'standard',runId);
   vm.runInContext("mainWindow.emit('close')",h.context);
   assert.equal(h.calls.at(-1).child.killed,true);
   assert.equal((await hidden).code,'cancelled');
   for(const reason of ['did-start-navigation','render-process-gone','destroyed']) {
-    const run=scan(event,'standard');
+    const run=scan(event,'standard',runId);
     sender.emit(reason);
     assert.equal((await run).code,'cancelled');
     assert.equal(h.calls.at(-1).child.killed,true);
@@ -749,12 +776,12 @@ test('saving settings cancels pending application coverage',async t=>{
   const sender=vm.runInContext(`
     mainWindow={webContents:{isDestroyed:()=>false,mainFrame:{url:require('url').pathToFileURL(path.join(APP_ROOT,'index.html')).href}}};
     mainWindow.webContents`,h.context);
-  const run=h.handlers.get('application:scan')({sender,senderFrame:sender.mainFrame},'standard');
+  const run=h.handlers.get('application:scan')({sender,senderFrame:sender.mainFrame},'standard',runId);
   vm.runInContext('writeJson(dataPaths().configPath,{jobs:[]})',h.context);
   assert.equal((await run).code,'cancelled');
   assert.equal(h.calls[0].child.killed,true);
   const probe=t.mock.method(fs,'lstatSync',()=>{throw Error('unexpected main process probe')});
-  const again=h.handlers.get('application:scan')({sender,senderFrame:sender.mainFrame},'standard');
+  const again=h.handlers.get('application:scan')({sender,senderFrame:sender.mainFrame},'standard',runId);
   assert.equal(probe.mock.callCount(),0);
   const child=h.calls[1].child;
   child.emit('close',2); // Worker detected an external edit after discovery.

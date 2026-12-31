@@ -2000,9 +2000,17 @@ function applicationFrame({sender,senderFrame}) {
 }
 
 ipcMain.handle('application:scan', async (event,...args) => {
-  if (!applicationFrame(event) || args.length !== 1) return {ok:false,code:'invalid'};
+  const [mode,runId] = args;
+  if (!applicationFrame(event) || args.length !== 2 || typeof runId !== 'string' ||
+      !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(runId))
+    return {ok:false,code:'invalid'};
   if (isQuitting || !/^[a-z]:[\\/]/i.test(scanExe)) return {ok:false,code:'unavailable'};
-  return applicationScan.scan(args[0]);
+  const {sender,senderFrame} = event;
+  return applicationScan.scan(mode, phase => {
+    try {
+      if (applicationFrame({sender,senderFrame})) senderFrame.send('application:progress',{runId,phase});
+    } catch { /* Frame detached during navigation. */ }
+  });
 });
 ipcMain.handle('application:cancel', (event,...args) =>
   applicationFrame(event) && !args.length ? applicationScan.cancel() : false);

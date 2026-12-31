@@ -53,7 +53,7 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
     return true;
   }
 
-  async function scan(mode) {
+  async function scan(mode, onPhase = () => {}) {
     if (mode !== 'standard' && mode !== 'deep') return {ok:false,code:'invalid'};
     if (active || stopping) return {ok:false,code:'busy'};
     return new Promise(resolve => {
@@ -87,7 +87,23 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
         child.once('close', stopped);
         timer = setTimeout(() => finish('timeout'), mode === 'deep' ? 105000 : 25000);
         for (const source of [child,child.stdout,child.stderr]) source.on('error', unavailable);
-        child.stderr.on('data', chunk => { if (chunk.length) unavailable(); });
+        // Windows PowerShell and pwsh both write ASCII signals to redirected stderr.
+        const signals = ['mail','browsers','folders','selections'].flatMap(p=>[p+'\r\n',p+'\n']);
+        let signal = '', signalBytes = 0;
+        child.stderr.on('data', chunk => {
+          if (active !== finish) return;
+          signalBytes += Buffer.byteLength(chunk);
+          if (signalBytes > 64) return unavailable();
+          for (const char of Buffer.from(chunk).toString('latin1')) {
+            signal += char;
+            if (!signals.some(line=>line.startsWith(signal))) return unavailable();
+            if (char === '\n') {
+              onPhase(signal.trimEnd());
+              signal = '';
+              if (active !== finish) return;
+            }
+          }
+        });
         child.stdout.on('data', chunk => {
           if (active !== finish) return;
           size += Buffer.byteLength(chunk);
@@ -96,6 +112,7 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
         });
         child.once('close', exit => {
           if (active !== finish) return;
+          if (signal) return unavailable();
           if (exit === 2 && !size) return finish('cancelled'); // Settings changed during discovery.
           if (exit !== 0) return unavailable();
           try {

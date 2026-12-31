@@ -1411,6 +1411,24 @@ button:disabled {
 #application-scan-dialog .scan-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 #application-scan-dialog header .scan-actions { margin-top: 14px; }
 #application-scan-dialog #application-scan-status { color: var(--pro-teal); margin-bottom: 0; }
+#application-scan-activity:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.scan-spinner {
+  width: 1em;
+  height: 1em;
+  border: 2px solid var(--pro-teal);
+  border-right-color: transparent;
+  border-radius: 50%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .scan-spinner { animation: scan-turn 900ms linear infinite; }
+}
+@keyframes scan-turn { to { transform: rotate(1turn); } }
 #application-scan-results {
   overflow: auto;
   min-height: 9rem;

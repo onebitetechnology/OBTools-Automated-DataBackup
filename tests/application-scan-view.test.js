@@ -39,19 +39,63 @@ function fixture(preview = false) {
   }
   for (const [,id] of read('index.html').matchAll(/id="application-scan-([^"]+)"/g)) nodes[id] = element();
   const root = {getElementById:id=>nodes[id.slice('application-scan-'.length)],createElement:element};
-  const calls = [], pending = [];
+  const calls = [], pending = [], ids = [], listeners = new Set(), activeTimers = new Set();
+  let time = 0;
+  const clock = {
+    now:()=>time,
+    setInterval(fn) { activeTimers.add(fn); return fn; },
+    clearInterval(fn) { activeTimers.delete(fn); },
+    advance(ms) { time+=ms; activeTimers.forEach(fn=>fn()); }
+  };
   const api = {
-    scanApplications(mode) { calls.push(mode); return new Promise(resolve=>pending.push(resolve)); },
+    scanApplications(mode,id) { ids.push(id); calls.push(mode); return new Promise(resolve=>pending.push(resolve)); },
+    onApplicationProgress(fn) { listeners.add(fn); return ()=>listeners.delete(fn); },
     cancelApplicationScan() { calls.push('cancel'); },
     saveConfig() { calls.push('save'); }
   };
-  const view = mount({root,api:preview ? undefined : api,onHelp(...args) {
+  const view = mount({root,clock,api:preview ? undefined : api,onHelp(...args) {
     assert.equal(nodes.dialog.open,false);
     assert.deepEqual(args,[]);
     calls.push('help');
   }});
-  return {...nodes,root,view,calls,pending};
+  return {...nodes,root,view,calls,pending,ids,listeners,clock,activeTimers};
 }
+
+test('elapsed time and real phases are scoped to the open run and timeout offers help', async()=>{
+  const h = fixture(), {activeTimers,listeners,ids} = h;
+  h.open.click();
+  const first = h.deep.click();
+  assert.match(ids[0] || '',/^[\da-f-]{36}$/);
+  assert.equal(h.activity.hidden,false);
+  assert.equal(h.elapsed.textContent,'0s');
+  h.clock.advance(3000);
+  assert.equal(h.elapsed.textContent,'3s');
+  const [late] = listeners;
+  late({runId:ids[0],phase:'folders'});
+  assert.match(h.status.text,/folders/i);
+  h.close.click();
+  assert.equal(activeTimers.size,0);
+  assert.equal(listeners.size,0);
+  h.open.click();
+  const second = h.standard.click();
+  assert.notEqual(ids[0],ids[1]);
+  const [live] = listeners;
+  live({runId:ids[1],phase:'mail'});
+  assert.match(h.status.text,/mail/i);
+  late({runId:ids[0],phase:'folders'});
+  live({runId:ids[0],phase:'folders'});
+  live({runId:ids[1],phase:'browsers',path:'private'});
+  assert.match(h.status.text,/mail/i);
+  h.pending.shift()(sample());
+  await first;
+  assert.equal(activeTimers.size,1);
+  h.pending.shift()({ok:false,code:'timeout'});
+  await second;
+  assert.match(h.status.text,/timed out.*try again.*help/i);
+  assert.equal(activeTimers.size,0);
+  assert.equal(listeners.size,0);
+  assert.equal(h.activity.hidden,true);
+});
 
 function sample(partial = true) {
   const apps = ['chrome','edge','brave','opera','firefox','thunderbird','outlookClassic','outlookNew','outlookData']
@@ -93,6 +137,7 @@ test('stop, retry, Escape and reopening discard late results and errors', async(
   const first = h.deep.click();
   assert.match(h.status.text,/deep scan/i);
   h.stop.click();
+  assert.equal(h.activeTimers.size+h.listeners.size,0);
   assert.equal(h.root.activeElement,h.standard);
   const second = h.standard.click();
   h.dialog.cancel({preventDefault(){}});
@@ -128,6 +173,7 @@ test('configuration writes invalidate completed and pending reports', async()=>{
   assert.equal(h.results.text,'');
   const second = h.standard.click();
   h.view.invalidate();
+  assert.equal(h.activeTimers.size+h.listeners.size,0);
   h.pending.shift()(sample());
   await second;
   assert.equal(h.results.text,'');
