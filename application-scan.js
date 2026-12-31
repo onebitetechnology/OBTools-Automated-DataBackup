@@ -16,8 +16,17 @@ function amount(value) {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
+const reasonCodes = new Set(['cloudUnavailable','access','limit','settings','unsafe']);
 function validReport(report, mode) {
-  if (!exact(report,['version','mode','partial','apps']) || report.version !== 1 ||
+  const keys = ['version','mode','partial','apps'];
+  if (report && Object.hasOwn(report,'reasons')) {
+    keys.push('reasons');
+    const {reasons} = report;
+    if (!Array.isArray(reasons) || reasons.length > reasonCodes.size ||
+        (reasons.length && !report.partial) || new Set(reasons).size !== reasons.length ||
+        !reasons.every(reason => reasonCodes.has(reason))) return false;
+  }
+  if (!exact(report,keys) || report.version !== 1 ||
       report.mode !== mode || typeof report.partial !== 'boolean' ||
       !Array.isArray(report.apps) || report.apps.length !== kinds.size) return false;
   const remaining = new Set(kinds.keys());

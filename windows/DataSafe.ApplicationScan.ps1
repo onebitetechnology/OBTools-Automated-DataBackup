@@ -17,6 +17,134 @@ function Test-DataSafeScanWithin([string]$Path,[string]$Root) {
     $Path.StartsWith($Root.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)))
 }
 
+function Test-DataSafeOneDrivePath($Path,$Context) {
+  foreach ($raw in $Context['OneDriveRoots']) {
+    $root=ConvertTo-DataSafeScanPath $raw
+    if ($root -and $root.Length -gt 3 -and (Test-DataSafeScanWithin $Path $root)) { return $true }
+  }
+  return $false
+}
+
+# Never resolve a child by absolute path after checking its ancestors. Open
+# directories only, relative to a held parent, and query only on-disk records.
+# There is deliberately no compatibility fallback on unsupported Windows builds.
+function Initialize-DataSafeDiskDirectory {
+  if ('DataSafeDiskDirectory' -as [type]) { return }
+  Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public sealed class DataSafeDiskDirectory : IDisposable {
+    [StructLayout(LayoutKind.Sequential)]
+    struct ObjectAttributes {
+        public int Size;
+        public IntPtr Parent, Name;
+        public int Flags;
+        public IntPtr Security, Quality;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct IoStatus { public IntPtr Status, Bytes; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct AttributeTag { public uint Attributes, Tag; }
+    [DllImport("ntdll.dll")]
+    static extern int NtOpenFile(out SafeFileHandle handle, int access, ref ObjectAttributes obj,
+        out IoStatus status, int share, int options);
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryDirectoryFileEx(SafeFileHandle handle, IntPtr evt, IntPtr apc, IntPtr context,
+        out IoStatus status, [Out] byte[] data, int length, int infoClass, int flags, IntPtr filter);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass,
+        out AttributeTag info, int size);
+    [DllImport("cldapi.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern uint CfGetPlaceholderStateFromAttributeTag(uint attributes, uint tag);
+
+    // UNICODE_STRING, including native pointer alignment.
+    static IntPtr NameBuffer(string value) {
+        if (String.IsNullOrEmpty(value)) return IntPtr.Zero;
+        short size = checked((short)(value.Length * 2));
+        int header = IntPtr.Size * 2;
+        IntPtr ptr = Marshal.AllocHGlobal(header + size);
+        Marshal.WriteInt16(ptr, size);
+        Marshal.WriteInt16(ptr, 2, size);
+        Marshal.WriteIntPtr(ptr, IntPtr.Size, IntPtr.Add(ptr, header));
+        Marshal.Copy(value.ToCharArray(), 0, IntPtr.Add(ptr, header), value.Length);
+        return ptr;
+    }
+    readonly SafeFileHandle handle;
+    public readonly uint Attributes, Tag, State;
+    public DataSafeDiskDirectory(DataSafeDiskDirectory parent, string name) {
+        var obj = new ObjectAttributes {
+            Size = Marshal.SizeOf(typeof(ObjectAttributes)), Flags = 0x40, // OBJ_CASE_INSENSITIVE
+            Parent = parent == null ? IntPtr.Zero : parent.handle.DangerousGetHandle(),
+            Name = NameBuffer(parent == null ? @"\??\" + name : name)
+        };
+        try {
+            IoStatus status;
+            // LIST_DIRECTORY | READ_ATTRIBUTES | SYNCHRONIZE, no share-delete.
+            // DIRECTORY_FILE | SYNCHRONOUS_IO_NONALERT | OPEN_REPARSE_POINT.
+            // OPEN_NO_RECALL is incompatible with DIRECTORY_FILE. Reject recall
+            // metadata in the parent's on-disk result before attempting this open.
+            int code = NtOpenFile(out handle, 0x100081, ref obj, out status, 3, 0x200021);
+            if (code != 0) throw new IOException("Open " + code.ToString("x"));
+            AttributeTag info;
+            if (!GetFileInformationByHandleEx(handle, 9, out info, 8)) throw new IOException("Info " + Marshal.GetLastWin32Error());
+            Attributes = info.Attributes;
+            Tag = info.Tag;
+            State = CfGetPlaceholderStateFromAttributeTag(Attributes, Tag);
+        } catch { Dispose(); throw; }
+        finally { GC.KeepAlive(parent); Marshal.FreeHGlobal(obj.Name); }
+    }
+    public void Dispose() { if (handle != null) handle.Dispose(); }
+    public sealed class Entry {
+        public string Name;
+        public uint Attributes, Tag, State;
+        public long Length;
+    }
+    // PowerShell 5.1 cannot dispatch explicit iterator interface methods.
+    public sealed class Cursor : IDisposable {
+        readonly IEnumerator<Entry> iterator;
+        internal Cursor(IEnumerable<Entry> entries) { iterator = entries.GetEnumerator(); }
+        public Entry Current { get { return iterator.Current; } }
+        public bool MoveNext() { return iterator.MoveNext(); }
+        public void Dispose() { iterator.Dispose(); }
+    }
+    public Cursor Search(string name) { return new Cursor(Entries(name)); }
+    IEnumerable<Entry> Entries(string name) {
+        var buffer = new byte[4096];
+        IntPtr filter = NameBuffer(name);
+        try {
+            // FileIdExtdDirectoryInformation; SL_RETURN_SINGLE_ENTRY |
+            // SL_RETURN_ON_DISK_ENTRIES_ONLY. Restart on each new search.
+            int flags = 0x0b;
+            while (true) {
+                IoStatus status;
+                int result = NtQueryDirectoryFileEx(handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                    out status, buffer, buffer.Length, 60, flags, filter);
+                if (result == unchecked((int)0x80000006) ||
+                    (filter != IntPtr.Zero && result == unchecked((int)0xc000000f))) yield break;
+                if (result != 0 || status.Bytes.ToInt64() < 88) throw new IOException();
+                int size = BitConverter.ToInt32(buffer, 60);
+                if (size <= 0 || size % 2 != 0 || size > status.Bytes.ToInt64()-88) throw new IOException();
+                string child = new System.Text.UnicodeEncoding(false, false, true).GetString(buffer, 88, size);
+                flags = 0x0a;
+                if (child == "." || child == "..") continue;
+                if (filter != IntPtr.Zero && !String.Equals(name, child, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException();
+                uint attr = BitConverter.ToUInt32(buffer, 56);
+                uint tag = BitConverter.ToUInt32(buffer, 68);
+                yield return new Entry { Name = child, Length = BitConverter.ToInt64(buffer, 40),
+                    Attributes = attr, Tag = tag, State = CfGetPlaceholderStateFromAttributeTag(attr, tag) };
+                if (filter != IntPtr.Zero) yield break;
+            }
+        } finally { Marshal.FreeHGlobal(filter); }
+    }
+}
+'@
+}
+
 function Get-DataSafeApplicationInventory {
   param([ValidateSet('standard','deep')][string]$Mode,[hashtable]$Context)
   $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -31,7 +159,9 @@ function Get-DataSafeApplicationInventory {
     $apps[$id]=if ($Context.Installed -contains $id) { 'detected' } else { 'unknown' }
   }
   $items=[Collections.Generic.List[object]]::new()
-  $inventory=@{apps=$apps;items=$items;partial=$false;mode=$Mode.ToLowerInvariant()}
+  $inventory=@{apps=$apps;items=$items;partial=$false;mode=$Mode.ToLowerInvariant()
+    reasons=[Collections.Generic.HashSet[string]]::new()
+    verifiedFolders=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)}
   $known=@{}
   $claims=@{}
   $disputes=@{}
@@ -40,6 +170,81 @@ function Get-DataSafeApplicationInventory {
   $roots=@{}
   $excluded=@()
   $attrHook=$Context['GetAttributes']
+  function Note-Limit($Reason) {
+    $inventory.partial=$true
+    [void]$inventory.reasons.Add($Reason)
+  }
+  function Check-Metadata($Entry,$Registered) {
+    if ($null -eq $Entry.State -or $null -eq $Entry.Tag) {
+      Note-Limit cloudUnavailable
+      throw 'No metadata'
+    }
+    $attr=[long]$Entry.Attributes
+    $tag=[long]$Entry.Tag
+    $state=[long]$Entry.State
+    if ($attr -le 0 -or ($attr -band 0x441000) -or $state -lt 0 -or $state -gt 15) {
+      Note-Limit cloudUnavailable
+      throw 'Unavailable'
+    }
+    if ($attr -band 0x400) {
+      # IO_REPARSE_TAG_CLOUD and CLOUD_1 through CLOUD_F only.
+      if (!$Registered -or ($tag -band 4294905855L) -ne 2415919130L) {
+        Note-Limit unsafe
+        throw 'Unsafe tag'
+      }
+      if (!($state -band 1) -or (($state -band 2) -and !($attr -band 16))) {
+        Note-Limit cloudUnavailable
+        throw 'Unknown placeholder'
+      }
+    } elseif ($tag -or $state) { Note-Limit unsafe; throw 'Inconsistent metadata' }
+    return $attr
+  }
+  function Open-DirectoryHandle($ParentHandle,$Segment,$Registered) {
+    Use-Budget
+    if ($Context['OpenDirectory']) { $handle=& $Context.OpenDirectory $ParentHandle $Segment }
+    else {
+      Initialize-DataSafeDiskDirectory
+      $handle=[DataSafeDiskDirectory]::new($ParentHandle,$Segment)
+    }
+    try {
+      if (!((Check-Metadata $handle $Registered) -band 16)) { throw 'Not a directory' }
+      return $handle
+    } catch { $handle.Dispose(); throw }
+  }
+  function On-DiskIterator($Handle,$Filter) {
+    Assert-Budget
+    if ($Context['OnDiskEntries']) { return & $Context.OnDiskEntries $Handle $Filter }
+    return $Handle.Search($Filter)
+  }
+  function Visit-Registered($Path,$App,$Kind,$Depth,$Owner) {
+    $chain=[Collections.Generic.List[object]]::new()
+    try {
+      $cursor=$Path.Substring(0,3)
+      $handlePath=$cursor
+      $handle=Open-DirectoryHandle $null $cursor $false
+      $chain.Add($handle)
+      foreach ($part in $Path.Substring(3).Split('\')) {
+        $cursor=[IO.Path]::Combine($cursor,$part)
+        $registered=Test-DataSafeOneDrivePath $cursor $Context
+        # Exact, on-disk lookup only. Never attempt an open on a missing child.
+        $lookup=On-DiskIterator $handle $part
+        try {
+          Use-Budget
+          if (!$lookup.MoveNext()) {
+            if ($Path -eq $roots['Documents'] -or !(In-Scope $handlePath)) { Note-Limit cloudUnavailable }
+            return
+          }
+          if (!((Check-Metadata $lookup.Current $registered) -band 16)) { throw 'Not directory' }
+        } finally { $lookup.Dispose() }
+        $handle=Open-DirectoryHandle $handle $part $registered
+        $chain.Add($handle)
+        if ($registered -and (In-Scope $cursor)) { [void]$inventory.verifiedFolders.Add($cursor) }
+        $handlePath=$cursor
+      }
+      Visit-Directory $Path $App $Kind $Depth $Owner $handle
+    } catch { Note-Limit cloudUnavailable; throw }
+    finally { foreach ($pinned in $chain) { $pinned.Dispose() } }
+  }
 
   function Add-Item($App,$Kind,$Path,$Review=$false) {
     $key="$App|$Kind|$Path|$Review"
@@ -114,7 +319,7 @@ function Get-DataSafeApplicationInventory {
       else { $attr=[int][IO.File]::GetAttributes($Path) }
     } catch [IO.FileNotFoundException],[IO.DirectoryNotFoundException] { return }
     # Reparse, offline, recall-on-open, recall-on-data-access.
-    if ($attr -band 0x441400) { throw 'Unavailable' }
+    if ($attr -band 0x441400) { Note-Limit unsafe; throw 'Unavailable' }
     return $attr
   }
   function In-Scope($Path) {
@@ -155,6 +360,7 @@ function Get-DataSafeApplicationInventory {
   # Only directory mappings are consumed. Cap the read itself, not just the initial size check.
   function Read-Mappings($Base) {
     $ini=[IO.Path]::Combine($Base,'profiles.ini')
+    if (Test-DataSafeOneDrivePath $ini $Context) { Note-Limit unsafe; throw 'Private mapping' }
     if ($null -eq (Check-Path $ini)) { return }
     Assert-Budget
     $stream=[IO.File]::OpenRead($ini)
@@ -189,8 +395,12 @@ function Get-DataSafeApplicationInventory {
 
   # Stream one directory at a time. Defer descent until sibling marker names establish
   # ownership, so file ordering cannot change the totals. Never open data files.
-  function Visit-Directory($Dir,$App,$Kind,$Depth,$Owner=$null) {
-    if ($Depth -gt $limits.MaxDepth) { Set-LocationIncomplete $App $Kind $Owner; return }
+  function Visit-Directory($Dir,$App,$Kind,$Depth,$Owner=$null,$DiskHandle=$null) {
+    if ($Depth -gt $limits.MaxDepth) { Note-Limit limit; Set-LocationIncomplete $App $Kind $Owner; return }
+    if (!$DiskHandle -and (Test-DataSafeOneDrivePath $Dir $Context)) {
+      Visit-Registered $Dir $App $Kind $Depth $Owner
+      return
+    }
     # A shallow known-profile probe must not block later deep traversal.
     $visitKey=if ($Kind -eq 'profile' -and !$Owner) { "$App|$Dir" } else { $Dir }
     if (!$visited.Add($visitKey) -or ($visitKey -ne $Dir -and $visited.Contains($Dir))) { return }
@@ -202,21 +412,35 @@ function Get-DataSafeApplicationInventory {
     $iterator=$null
     try {
       Assert-Budget
-      $iterator=[IO.DirectoryInfo]::new($Dir).EnumerateFileSystemInfos().GetEnumerator()
+      if ($DiskHandle) { $iterator=On-DiskIterator $DiskHandle $null }
+      else { $iterator=[IO.DirectoryInfo]::new($Dir).EnumerateFileSystemInfos().GetEnumerator() }
       while ($true) {
         Assert-Budget
         if (!$iterator.MoveNext()) { break }
         $entry=$iterator.Current
-        $path=$entry.FullName
+        if ($DiskHandle) {
+          if ($entry.Name -match '[\\/:]' -or !$entry.Name) { Note-Limit unsafe; throw 'Invalid child' }
+          $path=[IO.Path]::Combine($Dir,$entry.Name)
+          $entry=[pscustomobject]@{Name=$entry.Name;FullName=$path;Length=$entry.Length
+            Extension=[IO.Path]::GetExtension($entry.Name)}
+        } else { $path=$entry.FullName }
         if (Is-Pruned $path) { Use-Budget; continue }
         if (!(ConvertTo-DataSafeScanPath $path)) { Use-Budget; $failed=$true; continue }
         try {
-          $attr=Read-Attributes $path
+          if ($DiskHandle) {
+            Use-Budget
+            $attr=Check-Metadata $iterator.Current $true
+          } elseif (Test-DataSafeOneDrivePath $path $Context) {
+            Use-Budget
+            $dirs.Add($path)
+            continue
+          } else { $attr=Read-Attributes $path }
           if ($null -eq $attr) { throw 'Changed' }
           if ($attr -band 16) { $folders[$entry.Name]=$true; $dirs.Add($path) }
           else { $names[$entry.Name]=$true; $files.Add($entry) }
         } catch {
           if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
+          if (!$DiskHandle) { Note-Limit access }
           $failed=$true
           if ($entry.Extension -in '.pst','.ost' -and ($App -eq 'outlookData' -or (In-DeepScope $path))) {
             Set-Incomplete outlookData ($entry.Extension.Substring(1).ToLowerInvariant())
@@ -226,6 +450,7 @@ function Get-DataSafeApplicationInventory {
         }
       }
     } catch {
+      if ($DiskHandle) { Note-Limit cloudUnavailable } else { Note-Limit access }
       Set-LocationIncomplete $App $Kind $Owner
       if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
       return
@@ -270,20 +495,36 @@ function Get-DataSafeApplicationInventory {
     }
     foreach ($child in $dirs) {
       Assert-Budget
-      if ($App -eq 'thunderbird' -and $child -match '\\Mail\\Local Folders$') {
-        Visit-Directory $child $App localMail ($Depth+1) (Add-Item $App localMail $child)
-      } elseif ($Owner -or $Kind -ne 'profile' -or $Depth -lt 1) {
-        Visit-Directory $child $App $Kind ($Depth+1) $Owner
-      }
+      $mail=$App -eq 'thunderbird' -and $child -match '\\Mail\\Local Folders$'
+      if (!$mail -and !$Owner -and $Kind -eq 'profile' -and $Depth -ge 1) { continue }
+      $next=$null
+      try {
+        if ($DiskHandle -and $Depth -lt $limits.MaxDepth) {
+          $next=Open-DirectoryHandle $DiskHandle ([IO.Path]::GetFileName($child)) $true
+        }
+        if ($mail) { Visit-Directory $child $App localMail ($Depth+1) (Add-Item $App localMail $child) $next }
+        else { Visit-Directory $child $App $Kind ($Depth+1) $Owner $next }
+      } catch {
+        Assert-Budget
+        Note-Limit cloudUnavailable
+        Set-LocationIncomplete $App $Kind $Owner
+      } finally { if ($next) { $next.Dispose() } }
     }
   }
   function Scan-Known($Path,$App,$Kind='profile') {
     try {
+      $Path=ConvertTo-DataSafeScanPath $Path
+      if (!(In-Scope $Path)) { Note-Limit unsafe; throw 'Outside scope' }
+      if (Test-DataSafeOneDrivePath $Path $Context) {
+        Visit-Registered $Path $App $Kind 0 $null
+        return
+      }
       $attr=Check-Path $Path
       if ($null -eq $attr) { return }
       if (!($attr -band 16)) { throw 'Directory expected' }
-      Visit-Directory (ConvertTo-DataSafeScanPath $Path) $App $Kind 0
+      Visit-Directory $Path $App $Kind 0
     } catch {
+      if ($_.Exception -is [UnauthorizedAccessException]) { Note-Limit access }
       Set-LocationIncomplete $App $Kind
       if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
     }
@@ -335,14 +576,32 @@ function Get-DataSafeApplicationInventory {
       foreach ($key in 'Documents','Profile') { Scan-Known $roots[$key] $null search }
     }
   } catch {
-    $inventory.partial=$true
+    Note-Limit limit
     foreach ($item in $items) { $item.incomplete=$true; $item.bytes=$null }
   }
   return $inventory
 }
 
 function New-DataSafeApplicationContext {
-  $context=@{Installed=@();ExcludedRoots=@();FixedDrives=@()}
+  $context=@{Installed=@();ExcludedRoots=@();FixedDrives=@();OneDriveRoots=@()}
+  try {
+    $accounts=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\OneDrive\Accounts',$false)
+    if ($accounts) {
+      try {
+        foreach ($name in $accounts.GetSubKeyNames()) {
+          if ($name -notmatch '^(Personal|Business[0-9]+)$') { continue }
+          $account=$accounts.OpenSubKey($name,$false)
+          try {
+            $raw=$account.GetValue('UserFolder',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if (!$raw) { continue }
+            $root=ConvertTo-DataSafeScanPath $raw
+            if (!$root -or $root.Length -le 3) { throw 'Untrusted root' }
+            $context.OneDriveRoots+=$root
+          } finally { if ($account) { $account.Dispose() } }
+        }
+      } finally { $accounts.Dispose() }
+    }
+  } catch { $context.RegistrationUnavailable=$true }
   foreach ($drive in [IO.DriveInfo]::GetDrives()) {
     if ($drive.DriveType -eq 'Fixed') { $context.FixedDrives+=$drive.Name }
   }
@@ -377,6 +636,7 @@ function New-DataSafeApplicationContext {
 function Get-DataSafeScanLocalAttributes($Path,$Context) {
   $path=ConvertTo-DataSafeScanPath $Path
   if (!$path -or $Context.FixedDrives -notcontains $path.Substring(0,3)) { throw 'Not local' }
+  if (Test-DataSafeOneDrivePath $path $Context) { throw 'Private path' }
   $cursor=$path.Substring(0,3)
   foreach ($part in @('')+$path.Substring(3).Split('\')) {
     $cursor=[IO.Path]::Combine($cursor,$part)
@@ -389,7 +649,7 @@ function Get-DataSafeScanLocalAttributes($Path,$Context) {
   return $attr
 }
 
-function Get-DataSafeScanSelections($Jobs,$Context) {
+function Get-DataSafeScanSelections($Jobs,$Context,$VerifiedFolders) {
   $selections=@{files=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     folders=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)}
   $known=@{MyDocuments='Documents';Desktop='Desktop';MyPictures='MyPictures'}
@@ -405,7 +665,8 @@ function Get-DataSafeScanSelections($Jobs,$Context) {
     if ($null -ne $name -and $name -isnot [string]) { throw 'Invalid known folder' }
     if ($name -and $known.ContainsKey($name)) {
       $redirect=$Context[$known[$name]]
-      if ($redirect -and ((Get-DataSafeScanLocalAttributes $redirect $Context) -band 16)) { $source=$redirect }
+      if ($redirect -and $VerifiedFolders -and $VerifiedFolders.Contains($redirect)) { $source=$redirect }
+      elseif ($redirect -and ((Get-DataSafeScanLocalAttributes $redirect $Context) -band 16)) { $source=$redirect }
     }
     $path=ConvertTo-DataSafeScanPath $source
     if (!$path) { throw 'Invalid selection' }
@@ -418,8 +679,11 @@ function ConvertTo-DataSafeApplicationReport {
   param($Inventory,$Jobs,[hashtable]$Context)
   $mode=if ($Inventory.mode -eq 'deep') { 'deep' } else { 'standard' }
   $report=[ordered]@{version=1;mode=$mode;partial=[bool]$Inventory.partial;apps=@()}
-  try { $selected=Get-DataSafeScanSelections $Jobs $Context }
-  catch { $selected=$null; $report.partial=$true }
+  try { $selected=Get-DataSafeScanSelections $Jobs $Context $Inventory['verifiedFolders'] }
+  catch { $selected=$null; $report.partial=$true; $report.reasons=@('settings') }
+  foreach ($code in 'cloudUnavailable','access','limit','unsafe') {
+    if ($Inventory['reasons'] -contains $code) { $report.partial=$true; $report['reasons']+=@($code) }
+  }
   $groups=@{}
   foreach ($item in $Inventory.items) {
     $key=$item.app+'|'+$item.kind
@@ -556,6 +820,7 @@ function Read-DataSafeScanSettings($ConfigPath,$ctx) {
 function Invoke-DataSafeApplicationScan($Mode,$ConfigPath,$Context) {
   $ctx=$Context.Clone()
   try {
+    if ($ctx['RegistrationUnavailable']) { throw 'Untrusted roots' }
     $json=Read-DataSafeScanSettings $ConfigPath $ctx
     if ($json -notmatch '^\s*\{') { throw 'Invalid settings' }
     $config=ConvertFrom-Json -InputObject $json -ErrorAction Stop
@@ -568,6 +833,7 @@ function Invoke-DataSafeApplicationScan($Mode,$ConfigPath,$Context) {
     $config=@{jobs=$null}
   }
   $inventory=Get-DataSafeApplicationInventory $Mode $ctx
+  if ($ctx['RegistrationUnavailable']) { [void]$inventory.reasons.Add('cloudUnavailable') }
   $report=ConvertTo-DataSafeApplicationReport $inventory $config.jobs $ctx
   if ($null -ne $config.jobs) {
     # Revalidate all ancestors before comparing the bounded saved settings.

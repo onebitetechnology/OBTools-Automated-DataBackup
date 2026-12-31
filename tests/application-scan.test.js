@@ -53,6 +53,26 @@ test('only a matching, bounded worker report reaches the caller', async () => {
   }
 });
 
+test('partial reasons are optional, unique, bounded and never carry paths', async () => {
+  const h = fixture();
+  async function submit(fields) {
+    const value = {...report(), ...fields};
+    const pending = h.scan('standard');
+    h.children.at(-1).reply(JSON.stringify(value));
+    return pending;
+  }
+  for (const reasons of [[], ['cloudUnavailable','access','limit','settings','unsafe']]) {
+    assert.deepEqual(await submit({reasons}), {ok:true, report:{...report(), reasons}});
+  }
+  for (const reasons of [null, {}, 'limit', ['limit','limit'], ['C:\\PRIVATE'], ['Access'], [1]]) {
+    assert.deepEqual(await submit({reasons}), {ok:false, code:'unavailable'});
+  }
+  const apps = report().apps.map(a => ({...a,groups:[]}));
+  assert.equal((await submit({apps,partial:false,reasons:[]})).ok,true);
+  assert.equal((await submit({apps,partial:false,reasons:['access']})).ok,false);
+  assert.equal((await submit({reasons:['limit'],path:'PRIVATE'})).ok,false);
+});
+
 test('malformed, multiline, oversized and failed worker output stays private', async () => {
   const line = JSON.stringify(report());
   for (const fail of [

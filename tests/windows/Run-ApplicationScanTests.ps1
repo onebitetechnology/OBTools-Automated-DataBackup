@@ -314,6 +314,111 @@ function New-DataSafeApplicationContext {
   $ctx.FixedDrives=@()
   $probes.Clear()
   Check ((Get-DataSafeApplicationInventory deep $ctx).partial -and !$probes.Count) 'no nonfixed probes'
+  # The redirected Documents root has a registered ancestor outside scope.
+  $forbiddenCalls=0
+  $sync='Q:\PrivateSync'
+  $redirect="$sync\Documents"
+  $outlook="$redirect\Outlook Files"
+  $cloudTag=2415919130L # IO_REPARSE_TAG_CLOUD
+  function Entry($name,$attributes=16,$tag=0,$state=0) {
+    [pscustomobject]@{Name=$name;Attributes=$attributes;Tag=$tag;State=$state;Length=42L}
+  }
+  $tree=@{
+    'Q:\'=@(Entry PrivateSync 0x410 $cloudTag 3)
+    $sync=@(Entry Documents 0x410 $cloudTag 9)
+    $redirect=@(
+      Entry 'Outlook Files' 0x410 $cloudTag 9
+      Entry Elsewhere
+      Entry Destination
+      Entry Junction 0x410 2684354563L 0
+      Entry Changed
+    )
+    "$redirect\Elsewhere"=@(Entry extra.pst 32)
+    $outlook=@(
+      Entry local.pst 0x420 $cloudTag 9
+      Entry offline.pst 0x1420 $cloudTag 9
+      Entry recall.pst 0x40420 $cloudTag 9
+      Entry recallData.pst 0x400420 $cloudTag 9
+      Entry partial.pst 0x420 $cloudTag 17
+      Entry partialDisk.pst 0x420 $cloudTag 33
+      Entry invalid.pst 0x420 $cloudTag 4294967295L
+      Entry unknown.pst 0x420 123 9
+      Entry noState.pst 32 0 $null
+    )
+  }
+  $cloud=@{FixedDrives=@('Q:\','R:\');Installed=@();Profile='R:\User';Documents=$redirect
+    LocalAppData='R:\Local';RoamingAppData='R:\Roam';ExcludedRoots=@("$redirect\Destination")
+    OneDriveRoots=@($sync,'Q:\Private','\\host\share','S:\Other')
+    GetAttributes={param($p)
+      if (!$p.StartsWith('R:\')) { $script:forbiddenCalls++ }
+      if ($p -eq 'R:\') { return 16 }
+      throw [IO.FileNotFoundException]::new()
+    }
+    OpenDirectory={param($parent,$name)
+      $p=if ($parent) { [IO.Path]::Combine($parent.Path,$name) } else { $name }
+      if ($name -eq 'Changed') { $d=Entry Changed 0x410 2684354563L 0 }
+      elseif ($tree.ContainsKey($p)) { $d=Entry $name 0x410 $cloudTag 9 }
+      else { $script:forbiddenCalls++; throw 'Forbidden open' }
+      if (!$parent) { $d=Entry $name }
+      $d | Add-Member NoteProperty Path $p
+      $d | Add-Member ScriptMethod Dispose {}
+      $d
+    }
+    OnDiskEntries={param($handle,$filter)
+      $p=$handle.Path
+      if (($p -eq 'Q:\' -and $filter -ne 'PrivateSync') -or ($p -eq $sync -and $filter -ne 'Documents') -or
+        !$tree.ContainsKey($p)) { $script:forbiddenCalls++; throw 'Forbidden enumeration' }
+      $rows=@($tree[$p] | Where-Object { !$filter -or $_.Name -eq $filter })
+      return ,([Collections.Generic.List[object]]::new([object[]]$rows).GetEnumerator())
+    }
+  }
+  $localScan=Get-DataSafeApplicationInventory standard $cloud
+  $archives=@(Found $localScan outlookData pst)
+  Check ($archives.Count -eq 1 -and $archives[0].bytes -eq 42 -and $archives[0].path -eq "$outlook\local.pst") 'only verified local PST'
+  $cloudDeep=Get-DataSafeApplicationInventory deep $cloud
+  Check (@(Found $cloudDeep outlookData pst).Count -eq 2) 'deep local archive counted once'
+  $summary=ConvertTo-DataSafeApplicationReport $cloudDeep @() $cloud
+  Check ($summary.partial -and $summary.reasons -contains 'cloudUnavailable' -and $summary.reasons -contains 'unsafe') 'fixed causes'
+  Check (($summary | ConvertTo-Json -Depth 6) -notmatch 'Private|Q:|local\.pst') 'no cloud paths'
+  $allEntries=$tree[$outlook]
+  $tree[$outlook]=@($allEntries[0])
+  $cleanCloud=Get-DataSafeApplicationInventory standard $cloud
+  $chosen=@(@{enabled=$true;type='folder';path='R:\User\Documents';windowsKnownFolder='MyDocuments'})
+  $saved=ConvertTo-DataSafeApplicationReport $cleanCloud $chosen $cloud
+  $archives=ScanGroup $saved outlookData pst
+  Check (!$saved.partial -and $archives.status -eq 'included' -and $archives.bytes -eq 42) 'verified redirected selection without provider probe'
+  $tree[$outlook]=$allEntries
+  $privateConfig=Invoke-DataSafeApplicationScan standard "$redirect\private.json" $cloud
+  Check ($privateConfig.reasons -contains 'settings') 'no cloud settings read'
+  Check ($mixed.reasons -contains 'access') 'access failure reason'
+  $cloud.MaxDepth=0
+  $bounded=Get-DataSafeApplicationInventory deep $cloud
+  Check ($bounded.reasons -contains 'limit' -and @(Found $bounded outlookData pst).Count -eq 1) 'bounded deep cloud traversal'
+  $cloud.Remove('MaxDepth')
+  $missing=$cloud.Clone()
+  $missing.OnDiskEntries={throw [EntryPointNotFoundException]::new()}
+  $unavailable=Get-DataSafeApplicationInventory standard $missing
+  Check ($unavailable.reasons -contains 'cloudUnavailable' -and !@(Found $unavailable outlookData pst).Count) 'no unsafe fallback'
+  $sibling=$cloud.Clone()
+  $sibling.OneDriveRoots=@('Q:\Private')
+  $sibling.GetAttributes={param($p)
+    if ($p -eq 'Q:\') { return 16 }
+    if ($p -eq 'Q:\PrivateSync') { return 0x410 }
+    if ($p.StartsWith('Q:\')) { $script:forbiddenCalls++ }
+    throw [IO.FileNotFoundException]::new()
+  }
+  Check (!@(Found (Get-DataSafeApplicationInventory standard $sibling) outlookData pst).Count) 'sibling prefix is not registered'
+  Check ($forbiddenCalls -eq 0) 'no hydration or traversal'
+  $native=$ctx.Clone()
+  $native.FixedDrives=@([IO.Path]::GetPathRoot($fixture))
+  $native.Remove('GetAttributes')
+  $native.OneDriveRoots=@("$fixture\Docs","$fixture\Roam")
+  $nativeScan=Get-DataSafeApplicationInventory standard $native
+  Check (@(Found $nativeScan outlookData pst).Count -eq 4) 'native on-disk iterator on disposable directories'
+  $native.OneDriveRoots+="$fixture\User\Nested"
+  $nativeDeep=Get-DataSafeApplicationInventory deep $native
+  Check (@(Found $nativeDeep outlookData pst | Where-Object path -eq "$fixture\User\Nested\Archive\deep.pst").Count -eq 1) 'registered root inside ordinary profile'
+  Check (!@(Found $nativeScan thunderbird profile | Where-Object path -eq "$fixture\User\Moved").Count) 'never read registered profiles.ini'
   Write-Host "$assertions application scan assertions passed"
 } finally {
   if ([IO.Directory]::Exists($fixture)) { [IO.Directory]::Delete($fixture,$true) }
