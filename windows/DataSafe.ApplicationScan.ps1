@@ -26,7 +26,8 @@ function Test-DataSafeOneDrivePath($Path,$Context) {
 }
 
 # Never resolve a child by absolute path after checking its ancestors. Open
-# directories only, relative to a held parent, and query only on-disk records.
+# relative to a held parent with no recall or reparse processing. Require a
+# matching on-disk directory ID before allowing any enumeration of the handle.
 # There is deliberately no compatibility fallback on unsupported Windows builds.
 function Initialize-DataSafeDiskDirectory {
   if ('DataSafeDiskDirectory' -as [type]) { return }
@@ -58,6 +59,9 @@ public sealed class DataSafeDiskDirectory : IDisposable {
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass,
         out AttributeTag info, int size);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass,
+        [Out] byte[] info, int size);
     [DllImport("cldapi.dll"), DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     static extern uint CfGetPlaceholderStateFromAttributeTag(uint attributes, uint tag);
 
@@ -75,6 +79,12 @@ public sealed class DataSafeDiskDirectory : IDisposable {
     }
     readonly SafeFileHandle handle;
     public readonly uint Attributes, Tag, State;
+    public readonly string FileId;
+    static string Identity(byte[] record, int offset) {
+        if (BitConverter.ToUInt64(record, offset) == 0 && BitConverter.ToUInt64(record, offset+8) == 0)
+            throw new IOException();
+        return Convert.ToBase64String(record, offset, 16);
+    }
     public DataSafeDiskDirectory(DataSafeDiskDirectory parent, string name) {
         var obj = new ObjectAttributes {
             Size = Marshal.SizeOf(typeof(ObjectAttributes)), Flags = 0x40, // OBJ_CASE_INSENSITIVE
@@ -84,13 +94,17 @@ public sealed class DataSafeDiskDirectory : IDisposable {
         try {
             IoStatus status;
             // LIST_DIRECTORY | READ_ATTRIBUTES | SYNCHRONIZE, no share-delete.
-            // DIRECTORY_FILE | SYNCHRONOUS_IO_NONALERT | OPEN_REPARSE_POINT.
-            // OPEN_NO_RECALL is incompatible with DIRECTORY_FILE. Reject recall
-            // metadata in the parent's on-disk result before attempting this open.
-            int code = NtOpenFile(out handle, 0x100081, ref obj, out status, 3, 0x200021);
+            // SYNCHRONOUS_IO_NONALERT | OPEN_REPARSE_POINT | OPEN_NO_RECALL.
+            // DIRECTORY_FILE conflicts with OPEN_NO_RECALL. Verify type and
+            // identity on the pinned handle instead; never read file streams.
+            int code = NtOpenFile(out handle, 0x100081, ref obj, out status, 3, 0x600020);
             if (code != 0) throw new IOException("Open " + code.ToString("x"));
             AttributeTag info;
             if (!GetFileInformationByHandleEx(handle, 9, out info, 8)) throw new IOException("Info " + Marshal.GetLastWin32Error());
+            if ((info.Attributes & 16) == 0) throw new IOException();
+            var id = new byte[24]; // FileIdInfo: volume serial, then FILE_ID_128
+            if (!GetFileInformationByHandleEx(handle, 18, id, id.Length)) throw new IOException();
+            FileId = Identity(id, 8);
             Attributes = info.Attributes;
             Tag = info.Tag;
             State = CfGetPlaceholderStateFromAttributeTag(Attributes, Tag);
@@ -100,6 +114,7 @@ public sealed class DataSafeDiskDirectory : IDisposable {
     public void Dispose() { if (handle != null) handle.Dispose(); }
     public sealed class Entry {
         public string Name;
+        public string FileId;
         public uint Attributes, Tag, State;
         public long Length;
     }
@@ -136,6 +151,7 @@ public sealed class DataSafeDiskDirectory : IDisposable {
                 uint attr = BitConverter.ToUInt32(buffer, 56);
                 uint tag = BitConverter.ToUInt32(buffer, 68);
                 yield return new Entry { Name = child, Length = BitConverter.ToInt64(buffer, 40),
+                    FileId = (attr & 16) != 0 ? Identity(buffer, 72) : null,
                     Attributes = attr, Tag = tag, State = CfGetPlaceholderStateFromAttributeTag(attr, tag) };
                 if (filter != IntPtr.Zero) yield break;
             }
@@ -199,14 +215,16 @@ function Get-DataSafeApplicationInventory {
     } elseif ($tag -or $state) { Note-Limit unsafe; throw 'Inconsistent metadata' }
     return $attr
   }
-  function Open-DirectoryHandle($ParentHandle,$Segment,$Registered) {
+  function Open-DirectoryHandle($ParentHandle,$Segment,$Registered,$ExpectedId=$null) {
     Use-Budget
+    if ($ParentHandle -and !$ExpectedId) { Note-Limit unsafe; throw 'No directory identity' }
     if ($Context['OpenDirectory']) { $handle=& $Context.OpenDirectory $ParentHandle $Segment }
     else {
       Initialize-DataSafeDiskDirectory
       $handle=[DataSafeDiskDirectory]::new($ParentHandle,$Segment)
     }
     try {
+      if ($ParentHandle -and $handle.FileId -cne $ExpectedId) { Note-Limit unsafe; throw 'Directory changed' }
       if (!((Check-Metadata $handle $Registered) -band 16)) { throw 'Not a directory' }
       return $handle
     } catch { $handle.Dispose(); throw }
@@ -235,8 +253,9 @@ function Get-DataSafeApplicationInventory {
             return
           }
           if (!((Check-Metadata $lookup.Current $registered) -band 16)) { throw 'Not directory' }
+          $expected=$lookup.Current.FileId
         } finally { $lookup.Dispose() }
-        $handle=Open-DirectoryHandle $handle $part $registered
+        $handle=Open-DirectoryHandle $handle $part $registered $expected
         $chain.Add($handle)
         if ($registered -and (In-Scope $cursor)) { [void]$inventory.verifiedFolders.Add($cursor) }
         $handlePath=$cursor
@@ -406,6 +425,7 @@ function Get-DataSafeApplicationInventory {
     if (!$visited.Add($visitKey) -or ($visitKey -ne $Dir -and $visited.Contains($Dir))) { return }
     $files=[Collections.Generic.List[object]]::new()
     $dirs=[Collections.Generic.List[string]]::new()
+    $directoryIds=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $names=@{}
     $folders=@{}
     $failed=$false
@@ -436,7 +456,11 @@ function Get-DataSafeApplicationInventory {
             continue
           } else { $attr=Read-Attributes $path }
           if ($null -eq $attr) { throw 'Changed' }
-          if ($attr -band 16) { $folders[$entry.Name]=$true; $dirs.Add($path) }
+          if ($attr -band 16) {
+            if ($DiskHandle) { $directoryIds.Add($path,$iterator.Current.FileId) }
+            $folders[$entry.Name]=$true
+            $dirs.Add($path)
+          }
           else { $names[$entry.Name]=$true; $files.Add($entry) }
         } catch {
           if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
@@ -500,7 +524,8 @@ function Get-DataSafeApplicationInventory {
       $next=$null
       try {
         if ($DiskHandle -and $Depth -lt $limits.MaxDepth) {
-          $next=Open-DirectoryHandle $DiskHandle ([IO.Path]::GetFileName($child)) $true
+          $next=Open-DirectoryHandle $DiskHandle ([IO.Path]::GetFileName($child)) $true $directoryIds[$child]
+          [void]$inventory.verifiedFolders.Add($child)
         }
         if ($mail) { Visit-Directory $child $App localMail ($Depth+1) (Add-Item $App localMail $child) $next }
         else { Visit-Directory $child $App $Kind ($Depth+1) $Owner $next }

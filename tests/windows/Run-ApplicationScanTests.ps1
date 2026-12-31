@@ -321,7 +321,7 @@ function New-DataSafeApplicationContext {
   $outlook="$redirect\Outlook Files"
   $cloudTag=2415919130L # IO_REPARSE_TAG_CLOUD
   function Entry($name,$attributes=16,$tag=0,$state=0) {
-    [pscustomobject]@{Name=$name;Attributes=$attributes;Tag=$tag;State=$state;Length=42L}
+    [pscustomobject]@{Name=$name;Attributes=$attributes;Tag=$tag;State=$state;Length=42L;FileId="ID-$name"}
   }
   $tree=@{
     'Q:\'=@(Entry PrivateSync 0x410 $cloudTag 3)
@@ -332,6 +332,8 @@ function New-DataSafeApplicationContext {
       Entry Destination
       Entry Junction 0x410 2684354563L 0
       Entry Changed
+      Entry Replaced
+      Entry Unidentified
     )
     "$redirect\Elsewhere"=@(Entry extra.pst 32)
     $outlook=@(
@@ -346,6 +348,7 @@ function New-DataSafeApplicationContext {
       Entry noState.pst 32 0 $null
     )
   }
+  $tree[$redirect][-1].FileId=$null
   $cloud=@{FixedDrives=@('Q:\','R:\');Installed=@();Profile='R:\User';Documents=$redirect
     LocalAppData='R:\Local';RoamingAppData='R:\Roam';ExcludedRoots=@("$redirect\Destination")
     OneDriveRoots=@($sync,'Q:\Private','\\host\share','S:\Other')
@@ -357,6 +360,7 @@ function New-DataSafeApplicationContext {
     OpenDirectory={param($parent,$name)
       $p=if ($parent) { [IO.Path]::Combine($parent.Path,$name) } else { $name }
       if ($name -eq 'Changed') { $d=Entry Changed 0x410 2684354563L 0 }
+      elseif ($name -eq 'Replaced') { $d=Entry 'new-directory' }
       elseif ($tree.ContainsKey($p)) { $d=Entry $name 0x410 $cloudTag 9 }
       else { $script:forbiddenCalls++; throw 'Forbidden open' }
       if (!$parent) { $d=Entry $name }
@@ -375,6 +379,10 @@ function New-DataSafeApplicationContext {
   $localScan=Get-DataSafeApplicationInventory standard $cloud
   $archives=@(Found $localScan outlookData pst)
   Check ($archives.Count -eq 1 -and $archives[0].bytes -eq 42 -and $archives[0].path -eq "$outlook\local.pst") 'only verified local PST'
+  $tree[$sync][0].FileId='old-Documents'
+  $changedScan=Get-DataSafeApplicationInventory standard $cloud
+  Check ($changedScan.reasons -contains 'unsafe' -and !@(Found $changedScan outlookData pst).Count) 'changed redirected ancestor identity blocks descent'
+  $tree[$sync][0].FileId='ID-Documents'
   $cloudDeep=Get-DataSafeApplicationInventory deep $cloud
   Check (@(Found $cloudDeep outlookData pst).Count -eq 2) 'deep local archive counted once'
   $summary=ConvertTo-DataSafeApplicationReport $cloudDeep @() $cloud
@@ -409,6 +417,21 @@ function New-DataSafeApplicationContext {
   }
   Check (!@(Found (Get-DataSafeApplicationInventory standard $sibling) outlookData pst).Count) 'sibling prefix is not registered'
   Check ($forbiddenCalls -eq 0) 'no hydration or traversal'
+  $mixedJobs=$cloud.Clone()
+  $mixedJobs.Desktop="$redirect\Desktop"
+  $mixedJobs.MyPictures="$redirect\Pictures"
+  $tree[$redirect]=@(Entry Desktop; Entry Pictures)
+  $tree[$mixedJobs.Desktop]=@(Entry desktop.pst 32)
+  $tree[$mixedJobs.MyPictures]=@(Entry pictures.pst 32)
+  $redirectJobs=@(
+    @{enabled=$true;type='folder';path='R:\User\Desktop';windowsKnownFolder='Desktop'}
+    @{enabled=$true;type='folder';path='R:\User\Pictures';windowsKnownFolder='MyPictures'}
+    @{enabled=$true;type='folder';path='R:\Other'}
+  )
+  $mixedScan=Get-DataSafeApplicationInventory deep $mixedJobs
+  $mixedSaved=ConvertTo-DataSafeApplicationReport $mixedScan $redirectJobs $mixedJobs
+  $mixedGroup=ScanGroup $mixedSaved outlookData pst
+  Check (!$mixedSaved.partial -and $mixedGroup.count -eq 2 -and $mixedGroup.status -eq 'included') 'deep redirects keep mixed saved selections'
   $native=$ctx.Clone()
   $native.FixedDrives=@([IO.Path]::GetPathRoot($fixture))
   $native.Remove('GetAttributes')
