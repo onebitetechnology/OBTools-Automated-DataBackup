@@ -127,6 +127,36 @@ try {
   Check ($wideScan.reasons -contains 'limit' -and $archive.bytes -eq 3 -and $archive.status -eq 'included') 'completed deep archive before unrelated cutoff'
   $unfinished=ScanGroup $wideReport chrome profile
   Check ($unfinished.count -eq 3 -and $null -eq $unfinished.bytes -and $unfinished.status -eq 'unknown') 'deep child cutoff invalidates enclosing profile'
+  # Each local metadata probe costs one entry in this unpruned fixture.
+  # Calibrate to the actual enumeration order, including the temp path depth.
+  $probe=$ctx.Clone()
+  $probe.LocalAppData="$fixture\ProbeLocal"
+  $probe.RoamingAppData="$fixture\ProbeRoam"
+  $probe.Documents="$fixture\Wide"
+  $probe.Profile="$fixture\ProbeUser"
+  Put 'ProbeUser\Client\prefs.js'
+  Put 'ProbeUser\Client\Mail\Local Folders\Inbox'
+  Put 'ProbeUser\Nested\second.pst'
+  Put 'ProbeUser\Nested\filler'
+  $at=@{n=0;mail=0;pst=0}
+  $probe.GetAttributes={
+    param($p)
+    $at.n++
+    if ($p.EndsWith('\Local Folders\Inbox')) { $at.mail=$at.n }
+    if ($p.EndsWith('\Nested\second.pst')) { $at.pst=$at.n }
+    [IO.File]::GetAttributes($p)
+  }
+  $null=Get-DataSafeApplicationInventory deep $probe
+  $probe.Remove('GetAttributes')
+  $probe.MaxEntries=$at.pst
+  $interrupted=ConvertTo-DataSafeApplicationReport (Get-DataSafeApplicationInventory deep $probe) $jobs $probe
+  $pair=ScanGroup $interrupted outlookData pst
+  Check ($interrupted.reasons -contains 'limit' -and $pair.count -eq 2 -and $pair.bytes -eq 6 -and $pair.status -eq 'review') 'deep cutoff retains both verified archives and mixed selection'
+  $probe.MaxEntries=$at.mail
+  $interrupted=ConvertTo-DataSafeApplicationReport (Get-DataSafeApplicationInventory deep $probe) $jobs $probe
+  $localMail=ScanGroup $interrupted thunderbird localMail
+  Check ($interrupted.reasons -contains 'limit' -and $localMail.count -eq 1 -and $null -eq $localMail.bytes -and
+    $localMail.status -eq 'unknown') 'cutoff enumerating Local Folders does not report zero bytes'
   $changed=$ctx.Clone()
   $changedPath="$fixture\Local\Google\Chrome\User Data\Default"
   $seen=@{n=0}
@@ -195,7 +225,7 @@ try {
   $lone.items+=[pscustomobject]@{app='outlookData';kind='pst';path=$null;bytes=$null;incomplete=$true;review=$false}
   Check ((ScanGroup (ConvertTo-DataSafeApplicationReport $lone @() $ctx) outlookData ost).status -eq 'review') 'unreadable archive is not PST evidence'
   $worker=Join-Path $PSScriptRoot '../../windows/scan-applications.ps1'
-  function Run-FixtureWorker($mode='deep') {
+  function Run-FixtureWorker($mode='deep',$expectSizing=$true) {
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=(Get-Process -Id $PID).Path
     $start.Arguments="-NoProfile -ExecutionPolicy Bypass -File ""$fixture\scan-applications.ps1"" -Mode $mode -ConfigPath ""$fixture\private-sentinel.json"""
@@ -210,6 +240,8 @@ try {
       if (!$process.WaitForExit(30000)) { $process.Kill(); throw 'Fixture worker timeout' }
       Check (!$process.ExitCode) 'worker completed'
       $signals="mail`nbrowsers`nmail`n"
+      if ($expectSizing) { $signals+="browsers`n" }
+      Check ([Text.Encoding]::UTF8.GetByteCount($err.Result) -le 64) 'bounded worker activity'
       if ($mode -eq 'deep') { $signals+="folders`n" }
       Check (($err.Result.Replace("`r",'')) -ceq ($signals+"selections`n")) 'fixed activity signals'
       Check ($out.Result -match '^\{[^\r\n]+\}\r?\n\z' -and $out.Result -notmatch 'sentinel|ds-scan-|@|\\|shared|\.pst') 'private JSON line'
@@ -279,9 +311,13 @@ function New-DataSafeApplicationContext {
   Check ((ScanGroup $wire outlookData pst).status -eq 'review') 'saved mixed archive'
   Check ((Snapshot) -eq $snapshot) 'worker read only'
   [IO.File]::Delete("$fixture\User\sentinel.pst")
-  foreach ($badConfig in '{sentinel','{"jobs":"sentinel"}','{"jobs":[{"enabled":"false","type":"folder","path":"sentinel"}]}') {
-    Put 'private-sentinel.json' $badConfig
-    $badReport=Run-FixtureWorker
+  foreach ($badConfig in @(
+    @{json='{sentinel';sizing=$false}
+    @{json='{"jobs":"sentinel"}';sizing=$false}
+    @{json='{"jobs":[{"enabled":"false","type":"folder","path":"sentinel"}]}';sizing=$true}
+  )) {
+    Put 'private-sentinel.json' $badConfig.json
+    $badReport=Run-FixtureWorker -expectSizing $badConfig.sizing
     Check ($badReport.partial -and !@($badReport.apps.groups | Where-Object status -ne unknown).Count) 'malformed settings fail closed'
   }
   Put 'Docs\places.sqlite\not-a-marker'

@@ -501,20 +501,25 @@ function Get-DataSafeApplicationInventory {
             if ($DiskHandle) { $directoryIds.Add($path,$iterator.Current.FileId) }
             if (!$Owner) { $folders[$entry.Name]=$true }
             $dirs.Add($path)
-          }
-          else {
+          } elseif ($entry.Extension -eq '.pst' -and ($App -eq 'outlookData' -or (In-DeepScope $path))) {
+            # Archives do not depend on sibling profile markers. Commit each
+            # verified file before the next budget check can stop enumeration.
+            Add-File $entry (Add-Item outlookData pst $path)
+          } elseif ($entry.Extension -eq '.ost' -and $App -eq 'outlookData') {
+            Add-File $entry (Add-Item outlookData ost $path)
+          } else {
             if (!$Owner) { $names[$entry.Name]=$true }
             $files.Add($entry)
           }
         } catch {
-          if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
-          if (!$DiskHandle) { Note-Limit access }
-          $failed=$true
           if ($entry.Extension -in '.pst','.ost' -and ($App -eq 'outlookData' -or (In-DeepScope $path))) {
             Set-Incomplete outlookData ($entry.Extension.Substring(1).ToLowerInvariant())
           } elseif ($App -in 'chrome','brave','edge','opera','firefox' -and $entry.Name -in 'Bookmarks','places.sqlite') {
             Set-Incomplete $App bookmarks
           }
+          if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
+          if (!$DiskHandle) { Note-Limit access }
+          $failed=$true
         }
       }
     } catch {
@@ -552,11 +557,7 @@ function Get-DataSafeApplicationInventory {
     if ($Owner -and $Owner.path -eq $Dir) { $openOwners[$Dir]=$Owner }
     foreach ($file in $files) {
       if ($clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw [TimeoutException]::new('Scan limit') }
-      if ($file.Extension -eq '.pst' -and ($App -eq 'outlookData' -or (In-DeepScope $file.FullName))) {
-        Add-File $file (Add-Item outlookData pst $file.FullName)
-      } elseif ($file.Extension -eq '.ost' -and $App -eq 'outlookData') {
-        Add-File $file (Add-Item outlookData ost $file.FullName)
-      } elseif ($Owner -and $Owner.path -eq $Dir -and (($App -eq 'firefox' -and $file.Name -eq 'places.sqlite') -or
+      if ($Owner -and $Owner.path -eq $Dir -and (($App -eq 'firefox' -and $file.Name -eq 'places.sqlite') -or
         ($App -in 'chrome','brave','edge','opera' -and $file.Name -eq 'Bookmarks'))) {
         Add-File $file (Add-Item $App bookmarks $file.FullName)
       } elseif ($Owner) { Add-File $file $Owner }
@@ -572,8 +573,13 @@ function Get-DataSafeApplicationInventory {
           $next=Open-DirectoryHandle $DiskHandle ([IO.Path]::GetFileName($child)) $true $directoryIds[$child]
           [void]$inventory.verifiedFolders.Add($child)
         }
-        if ($mail) { Visit-Directory $child $App localMail ($Depth+1) (Add-Item $App localMail $child) $next }
-        else { Visit-Directory $child $App $Kind ($Depth+1) $Owner $next }
+        if ($mail) {
+          # Local Folders owns its files before even the first child is read.
+          $mailOwner=Add-Item $App localMail $child
+          $openOwners[$child]=$mailOwner
+          Visit-Directory $child $App localMail ($Depth+1) $mailOwner $next
+          $openOwners.Remove($child)
+        } else { Visit-Directory $child $App $Kind ($Depth+1) $Owner $next }
       } catch {
         Assert-Budget
         Note-Limit cloudUnavailable
@@ -646,6 +652,7 @@ function Get-DataSafeApplicationInventory {
         if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
       }
     }
+    if ($pending.Count -and $Context['Activity']) { & $Context.Activity 'browsers' }
     while ($pending.Count) {
       $task=$pending.Peek()
       $owner=$task.owner
