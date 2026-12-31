@@ -7,12 +7,31 @@
     outlookData:'Shared Outlook data'
   };
   const kinds = {
-    bookmarks:'Bookmarks', profile:'Profile data', localMail:'Local mail',
-    pst:'PST archives', ost:'OST caches', signatures:'Signatures', templates:'Templates'
+    bookmarks:'Bookmark collections', profile:'Profile data', localMail:'Local mail',
+    pst:'Local mail archives (PST)', ost:'Offline mail caches (OST)', signatures:'Signatures', templates:'Templates'
   };
   const labels = {
     included:'Included', excluded:'Not included', review:'Needs review', unknown:'Unable to check'
   };
+  const advice = {
+    cloudUnavailable:'Some OneDrive data could not be checked. Check what is available locally in File Explorer.',
+    access:'DataSafe could not access some locations. Check your permissions and try again.',
+    limit:'The scan reached a limit. Review any missing folders in Protected items.',
+    settings:'Some settings could not be checked. Review your saved selections in Protected items.',
+    unsafe:'Some locations were skipped for safety. Ask One Bite for help checking them.'
+  };
+  const priority = {unknown:0, excluded:1, review:2, included:3};
+
+  function rank(app) {
+    return Math.min(4, ...app.groups.map(group => priority[group.status]));
+  }
+
+  function describe(group) {
+    if (!group.count) return kinds[group.kind] + ' · Count unavailable';
+    if (group.kind === 'bookmarks')
+      return group.count === 1 ? '1 bookmark collection' : group.count + ' bookmark collections';
+    return kinds[group.kind] + ' · Count: ' + group.count;
+  }
 
   function size(bytes) {
     if (bytes === null) return 'Size unavailable';
@@ -53,16 +72,33 @@
       const node = root.createElement(tag);
       node.textContent = text;
       parent.append(node);
+      return node;
     }
 
     function render(report) {
       const anyData = report.apps.some(app => app.groups.some(group => group.count));
       status.textContent = report.partial
-        ? 'Scan incomplete. Some locations or selections could not be checked. Counts and sizes may be incomplete.'
+        ? 'Scan incomplete. Counts and sizes may be lower than expected.'
         : anyData ? 'Scan complete. Sizes are local estimates.' : 'No supported local data found in the locations checked.';
-      line(results,'p','Check missing, mixed or uncertain selections in Protected items. Cloud mail may not be stored locally.');
-      line(results,'p','Check browser sync separately. A profile copy does not guarantee access to passwords.');
+      if (report.partial) {
+        const warnings = root.createElement('div');
+        warnings.className = 'scan-warnings';
+        for (const reason of report.reasons || []) {
+          if (Object.hasOwn(advice,reason)) line(warnings,'p',advice[reason]);
+        }
+        if (!warnings.children.length)
+          line(warnings,'p','Some locations or selections could not be checked. Try again or get help from One Bite.');
+        results.append(warnings);
+      }
+      const findings = [], other = [];
       for (const app of report.apps) {
+        if (app.installation === 'detected' || app.groups.length) findings.push(app);
+        else other.push(app);
+      }
+      if (findings.some(app => app.groups.length)) {
+        line(results,'p','Included means selected in your saved backup settings. It does not confirm a backup or guarantee recovery. Review selections in Protected items.');
+      }
+      for (const app of findings.sort((a,b) => rank(a) - rank(b))) {
         const section = root.createElement('section');
         line(section,'h3',apps[app.id]);
         if (app.id !== 'outlookData') {
@@ -73,18 +109,25 @@
         } else if (!app.groups.length) {
           line(section,'p',report.partial ? 'No data confirmed in this incomplete scan.' : 'No local data found.');
         }
-        for (const group of app.groups) {
-          const count = group.count ? 'Count: ' + group.count : 'Count unavailable';
-          line(section,'p',kinds[group.kind] + ' · ' + count + ' · ' + size(group.bytes) + ' — ' + labels[group.status]);
+        for (const group of [...app.groups].sort((a,b) => priority[a.status] - priority[b.status])) {
+          const row = line(section,'p',describe(group) + ' · ' + size(group.bytes) + ' ');
+          line(row,'span',labels[group.status]).className = 'scan-badge scan-' + group.status;
         }
         if (app.id === 'thunderbird') {
           line(section,'p','You may need to reconnect Thunderbird accounts after restoring local mail and settings.');
         }
         if (app.id === 'outlookData') {
-          line(section,'p','Open PST archives with a compatible app. OST caches are not portable archives. Check mail sync before changing PCs.');
+          line(section,'p','Open PST archives with a compatible mail app. OST files are offline copies, not portable archives. Check mail sync before changing PCs.');
         }
         results.append(section);
       }
+      if (other.length) {
+        const details = root.createElement('details');
+        line(details,'summary','Other checks: no evidence found (' + other.length + ')');
+        line(details,'p',other.map(app => apps[app.id]).join(', '));
+        results.append(details);
+      }
+      line(results,'p','This local check cannot verify cloud sync. Cloud mail may not be stored on this PC. A browser profile copy does not guarantee access to passwords.');
     }
 
     function busy(value) {

@@ -1437,6 +1437,20 @@ button:disabled {
 }
 #application-scan-results:focus-visible { outline: 2px solid var(--pro-teal); outline-offset: -3px; }
 #application-scan-results section { border-top: 1px solid var(--pro-line); padding: 10px 0; }
+#application-scan-results summary { cursor: pointer; padding: 8px 0; font-weight: 600; }
+#application-scan-results summary:focus-visible { outline: 2px solid var(--pro-teal); }
+.scan-warnings { border-left: 3px solid var(--pro-amber); padding-left: 12px; }
+.scan-badge {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 6px;
+  font-size: .9em;
+  font-weight: 600;
+  color: var(--pro-amber);
+  background: var(--pro-amber-soft);
+}
+.scan-badge.scan-included { color: var(--pro-teal); background: var(--pro-teal-soft); }
+.scan-badge.scan-unknown { color: var(--pro-red); background: rgb(225 120 120 / 12%); }
 #application-scan-dialog footer { justify-content: space-between; }
 @media (max-height: 590px), (max-width: 490px) {
   #application-scan-dialog[open] { display: block; overflow: auto; }

@@ -24,9 +24,9 @@ test('preview serves only the static view, not the scan service',async()=>{
 
 function fixture(preview = false) {
   const nodes = {};
-  function element() {
+  function element(tag) {
     return {
-      children: [], textContent: '',
+      tag, children: [], textContent: '',
       set innerHTML(_) { assert.fail('no HTML interpolation'); },
       addEventListener(event, handler) { this[event] = handler; },
       append(...children) { this.children.push(...children); },
@@ -121,14 +121,63 @@ test('preview hidden; manual check uses saved settings and labels separate evide
   await scan;
   assert.match(h.status.text,/incomplete/i);
   const section=name=>h.results.children.find(node=>node.children[0]?.textContent===name).text;
-  assert.match(section('Google Chrome'),/Installation unknown.*Bookmarks.*2 MB.*Included.*Profile data.*1 GB.*Not included/);
-  assert.match(section('Microsoft Edge'),/Installation detected.*Bookmarks.*Needs review/);
+  const text = h.results.text;
+  assert.match(text,/bookmark collections/i);
+  assert.doesNotMatch(text,/\d+ bookmarks\b|Bookmarks.*Count:/i);
+  assert.match(section('Google Chrome'),/Installation unknown.*Profile data.*1 GB.*Not included.*2 bookmark collections.*2 MB.*Included/);
+  assert.match(section('Microsoft Edge'),/Installation detected.*3 bookmark collections.*Needs review/);
   assert.match(section('Thunderbird'),/Local mail.*Unable to check.*reconnect/);
-  assert.match(section('Shared Outlook data'),/OST caches.*Needs review.*PST.*not portable/);
+  assert.match(section('Shared Outlook data'),/offline mail cache.*OST.*Needs review.*PST.*not portable/i);
+  assert.match(text,/saved.*not.*backup.*recover/i);
+  assert.match(text,/local.*cannot verify cloud sync/i);
+  assert.match(text,/could not be checked.*help/i);
   assert.match(h.results.text,/sync.*passwords/);
   h.help.click();
   assert.deepEqual(h.calls,['standard','help']);
   assert.equal(h.results.text,'');
+});
+
+test('only apps without evidence collapse; data needing attention comes first', async()=>{
+  const h = fixture(), result = sample();
+  result.report.apps[0].groups.pop();
+  result.report.apps[2].installation = 'detected';
+  result.report.apps[8].groups.push({kind:'pst',status:'excluded',count:1,bytes:450});
+  h.open.click();
+  const scan = h.standard.click();
+  h.pending.shift()(result);
+  await scan;
+  const visible = h.results.children.filter(n=>n.tag==='section').map(n=>n.text);
+  assert.match(visible.join(' '),/Thunderbird.*Unable to check.*local mail archive.*PST.*Google Chrome.*Brave/i);
+  const details = h.results.children.find(n=>n.tag==='details');
+  assert.ok(details && !details.open);
+  assert.equal(details.children[0].tag,'summary');
+  assert.match(details.text,/Firefox/);
+  assert.doesNotMatch(details.text,/Brave|Thunderbird|Google Chrome/);
+  const retry = h.standard.click();
+  assert.equal(h.results.text,'');
+  const empty = sample(false);
+  empty.report.apps[1].installation = 'unknown';
+  h.pending.shift()(empty);
+  await retry;
+  assert.match(h.status.text,/no .*data/i);
+  assert.equal(h.results.children.filter(n=>n.tag==='section').length,0);
+  assert.doesNotMatch(h.results.text,/Unable to check|bookmark collections/i);
+});
+
+test('partial reasons offer visible next steps even without any findings', async()=>{
+  const h = fixture(), result = sample(false);
+  result.report.partial = true;
+  result.report.reasons = ['cloudUnavailable','access','limit','settings','unsafe'];
+  h.open.click();
+  const scan = h.standard.click();
+  h.pending.shift()(result);
+  await scan;
+  const visible = h.results.children.filter(n=>n.tag!=='details').map(n=>n.text).join(' ');
+  assert.match(visible,/OneDrive.*available locally/i);
+  assert.match(visible,/access.*permission/i);
+  assert.match(visible,/limit.*review/i);
+  assert.match(visible,/settings.*Protected items/i);
+  assert.match(visible,/skipped.*safety.*help/i);
 });
 
 test('stop, retry, Escape and reopening discard late results and errors', async()=>{
