@@ -804,6 +804,13 @@ for (const issue of ['offline','wrong-drive']) test(issue+' groups dates and dri
   assert.match(copy(),/Sample USB/);
   assert.doesNotMatch(copy(),/SECRET-PC|automatically|beta-destination/);
   assert.equal(node('run-backup').disabled,true);
+  run("state.activeOperation={operationId:'run',destinationId:state.catalog.destinationId,backupFormatVersion:2,phase:'checking',startedAt:new Date().toISOString()}; state.health.action='Keep your backup drive connected.'; renderStatus()");
+  assert.match(copy(),/Keep your backup drive connected/);
+  assert.match(copy(),/permission/i);
+  assert.match(copy(),/space/i);
+  assert.equal(copy().match(/overdue/gi).length,1);
+  for (const id of ['replacement-reconnect','replacement-setup','run-backup']) assert.equal(node(id).disabled,true);
+  run("state.activeOperation=null");
   run("state.health.issues=['access','offline','late']; state.health.action='Review folder permission.'; renderStatus()");
   assert.match(copy(),/Review folder permission/);
   assert.equal(copy().match(/permission/gi).length,1);

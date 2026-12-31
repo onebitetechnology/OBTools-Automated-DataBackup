@@ -98,13 +98,14 @@
       if (findings.some(app => app.groups.length)) {
         line(results,'p','Included means selected in your saved backup settings. It does not confirm a backup or guarantee recovery. Review selections in Protected items.');
       }
+      const sharedOutlook = findings.some(app => app.id === 'outlookData' && app.groups.length);
       for (const app of findings.sort((a,b) => rank(a) - rank(b))) {
         const section = root.createElement('section');
         line(section,'h3',apps[app.id]);
         if (app.id !== 'outlookData') {
           line(section,'p',app.installation === 'detected' ? 'Installation detected' : 'Installation unknown');
         }
-        if (app.id === 'outlookClassic' || app.id === 'outlookNew') {
+        if (sharedOutlook && (app.id === 'outlookClassic' || app.id === 'outlookNew')) {
           line(section,'p','See Shared Outlook data for local files.');
         } else if (!app.groups.length) {
           line(section,'p',report.partial ? 'No data confirmed in this incomplete scan.' : 'No local data found.');

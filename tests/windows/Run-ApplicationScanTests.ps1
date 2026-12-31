@@ -53,6 +53,11 @@ try {
   $before=Snapshot
   $scan=Get-DataSafeApplicationInventory -Mode standard -Context $ctx
   Check (!$scan.partial) 'clean scan'
+  $localBudget=$ctx.Clone()
+  # One probe per path component including the drive, then one file.
+  $localBudget.MaxEntries="$fixture\Docs\Outlook Files".Split('\').Count+1
+  $cut=Get-DataSafeApplicationInventory standard $localBudget
+  Check ($cut.partial -and ($cut.reasons -join ',') -eq 'limit') "local enumeration only limit: $($cut.reasons)"
   Check ($scan.apps.outlookClassic -eq 'detected' -and $scan.apps.outlookNew -eq 'detected' -and $scan.apps.chrome -eq 'unknown') 'independent installation'
   Check (@(Found $scan chrome profile).Count -eq 2) 'two Chrome profiles'
   Check (@(Found $scan chrome bookmarks).Count -eq 2) 'two bookmark sets'
@@ -399,6 +404,39 @@ function New-DataSafeApplicationContext {
   $saved=ConvertTo-DataSafeApplicationReport $cleanCloud $chosen $cloud
   $archives=ScanGroup $saved outlookData pst
   Check (!$saved.partial -and $archives.status -eq 'included' -and $archives.bytes -eq 42) 'verified redirected selection without provider probe'
+  $cloudBudget=$cloud.Clone()
+  $cloudBudget.MaxEntries=8 # Drive, three exact lookups and opens, one file.
+  $cut=Get-DataSafeApplicationInventory standard $cloudBudget
+  Check ($cut.partial -and ($cut.reasons -join ',') -eq 'limit') "registered enumeration only limit: $($cut.reasons)"
+  $siblings=$cloud.Clone()
+  $siblings.Desktop="$sync\Desktop"
+  $siblings.MyPictures="$sync\Pictures"
+  $otherJobs=@(
+    @{enabled=$true;type='folder';path='R:\User\Desktop';windowsKnownFolder='Desktop'}
+    @{enabled=$true;type='folder';path='R:\User\Pictures';windowsKnownFolder='MyPictures'}
+  )
+  $standard=Get-DataSafeApplicationInventory standard $siblings
+  $withSiblings=ConvertTo-DataSafeApplicationReport $standard ($chosen+$otherJobs) $siblings
+  Check (!$withSiblings.partial -and (ScanGroup $withSiblings outlookData pst).status -eq 'included') 'unvisited siblings preserve verified Documents'
+  $otherJobs[0].path=$redirect
+  $ambiguous=ConvertTo-DataSafeApplicationReport $standard $otherJobs $siblings
+  Check (($ambiguous.reasons -join ',') -eq 'settings' -and (ScanGroup $ambiguous outlookData pst).status -eq 'unknown') 'uncertain fallback cannot prove coverage'
+  $certain=ConvertTo-DataSafeApplicationReport $standard ($chosen+$otherJobs) $siblings
+  Check (!$certain.partial -and (ScanGroup $certain outlookData pst).status -eq 'included') 'independent coverage overrides uncertain fallback'
+  $combined=$standard.Clone()
+  $combined.items=@($standard.items)+@(Found $scan outlookData templates)+@(Found $scan outlookData signatures)
+  $otherJobs[0].path="$fixture\Roam\Microsoft\Templates"
+  $scoped=ConvertTo-DataSafeApplicationReport $combined ($chosen+$otherJobs) $siblings
+  Check ((ScanGroup $scoped outlookData templates).status -eq 'unknown' -and
+    (ScanGroup $scoped outlookData signatures).status -eq 'excluded' -and
+    (ScanGroup $scoped outlookData pst).status -eq 'included') 'only overlapping assigned files are uncertain'
+  $ancestor=$siblings.Clone()
+  $ancestor.Desktop=$sync
+  $possibleRedirect=ConvertTo-DataSafeApplicationReport $standard $otherJobs $ancestor
+  Check ((ScanGroup $possibleRedirect outlookData pst).status -eq 'unknown') 'unverified redirected ancestor may cover archive'
+  $otherJobs[0].path='..\invalid'
+  $invalidJob=ConvertTo-DataSafeApplicationReport $standard ($chosen+$otherJobs) $siblings
+  Check ($invalidJob.partial -and (ScanGroup $invalidJob outlookData pst).status -eq 'unknown') 'malformed fallback fails closed'
   $tree[$outlook]=$allEntries
   $privateConfig=Invoke-DataSafeApplicationScan standard "$redirect\private.json" $cloud
   Check ($privateConfig.reasons -contains 'settings') 'no cloud settings read'

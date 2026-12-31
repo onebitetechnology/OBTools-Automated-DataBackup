@@ -261,7 +261,7 @@ function Get-DataSafeApplicationInventory {
         $handlePath=$cursor
       }
       Visit-Directory $Path $App $Kind $Depth $Owner $handle
-    } catch { Note-Limit cloudUnavailable; throw }
+    } catch { Assert-Budget; Note-Limit cloudUnavailable; throw }
     finally { foreach ($pinned in $chain) { $pinned.Dispose() } }
   }
 
@@ -474,9 +474,9 @@ function Get-DataSafeApplicationInventory {
         }
       }
     } catch {
+      Assert-Budget
       if ($DiskHandle) { Note-Limit cloudUnavailable } else { Note-Limit access }
       Set-LocationIncomplete $App $Kind $Owner
-      if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
       return
     } finally {
       if ($null -ne $iterator) { $iterator.Dispose() }
@@ -680,26 +680,35 @@ function Get-DataSafeScanLocalAttributes($Path,$Context) {
 
 function Get-DataSafeScanSelections($Jobs,$Context,$VerifiedFolders) {
   $selections=@{files=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    folders=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)}
+    folders=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    possibleFiles=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    possibleFolders=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)}
   $known=@{MyDocuments='Documents';Desktop='Desktop';MyPictures='MyPictures'}
   if ($Jobs -isnot [array]) { throw 'Invalid jobs' }
   foreach ($job in $Jobs) {
     if ($job.enabled -isnot [bool] -or $job.type -isnot [string] -or $job.type -notin 'file','folder' -or
         $job.path -isnot [string] -or [string]::IsNullOrWhiteSpace($job.path)) { throw 'Invalid job' }
     if (!$job.enabled) { continue }
-    $source=[Environment]::ExpandEnvironmentVariables($job.path)
+    $source=ConvertTo-DataSafeScanPath ([Environment]::ExpandEnvironmentVariables($job.path))
+    if (!$source) { throw 'Invalid selection' }
     $name=$null
     if ($job -is [hashtable]) { $name=$job['windowsKnownFolder'] }
     elseif ($job.PSObject.Properties['windowsKnownFolder']) { $name=$job.windowsKnownFolder }
     if ($null -ne $name -and $name -isnot [string]) { throw 'Invalid known folder' }
     if ($name -and $known.ContainsKey($name)) {
-      $redirect=$Context[$known[$name]]
+      $redirect=ConvertTo-DataSafeScanPath $Context[$known[$name]]
+      if ($Context[$known[$name]] -and !$redirect) { throw 'Invalid redirect' }
       if ($redirect -and $VerifiedFolders -and $VerifiedFolders.Contains($redirect)) { $source=$redirect }
+      elseif ($redirect -and (Test-DataSafeOneDrivePath $redirect $Context)) {
+        # Never probe an unvisited sibling. Either it or the saved fallback may apply.
+        $possible=$selections['possible'+$job.type+'s']
+        [void]$possible.Add($redirect)
+        [void]$possible.Add($source)
+        continue
+      }
       elseif ($redirect -and ((Get-DataSafeScanLocalAttributes $redirect $Context) -band 16)) { $source=$redirect }
     }
-    $path=ConvertTo-DataSafeScanPath $source
-    if (!$path) { throw 'Invalid selection' }
-    [void]$selections[$job.type+'s'].Add($path)
+    [void]$selections[$job.type+'s'].Add($source)
   }
   return $selections
 }
@@ -717,7 +726,7 @@ function ConvertTo-DataSafeApplicationReport {
   foreach ($item in $Inventory.items) {
     $key=$item.app+'|'+$item.kind
     if (!$groups.ContainsKey($key)) {
-      $groups[$key]=@{count=0;bytes=[long]0;covered=0;review=$false;unknown=$false}
+      $groups[$key]=@{count=0;bytes=[long]0;covered=0;review=$false;unknown=$false;uncertain=$false}
     }
     $group=$groups[$key]
     if ($item.review) { $group.review=$true }
@@ -739,26 +748,35 @@ function ConvertTo-DataSafeApplicationReport {
         $dir=[IO.Path]::GetDirectoryName($file)
         if ($dir -ne $lastDir) {
           $lastDir=$dir
-          while ($dir -and !$selected.folders.Contains($dir)) { $dir=[IO.Path]::GetDirectoryName($dir) }
+          $possibleFolder=$false
+          while ($dir -and !$selected.folders.Contains($dir)) {
+            if ($selected.possibleFolders.Contains($dir)) { $possibleFolder=$true }
+            $dir=[IO.Path]::GetDirectoryName($dir)
+          }
           $folderSelected=[bool]$dir
         }
         if ($folderSelected -or $selected.files.Contains($file)) { $any=$true }
+        elseif ($possibleFolder -or $selected.possibleFiles.Contains($file)) { $group.uncertain=$true; break }
         else { $miss=$true }
-        if ($any -and $miss) { $group.review=$true; break }
+        if ($any -and $miss) { $group.review=$true }
       }
       if ($any) { $group.covered++ }
       continue
     }
     # Walk ancestors lexically, never stat an arbitrary saved selection.
     $cursor=$item.path
+    $possible=$false
     if ($item.kind -in 'bookmarks','pst','ost') {
       if ($selected.files.Contains($cursor)) { $group.covered++; continue }
+      $possible=$selected.possibleFiles.Contains($cursor)
       $cursor=[IO.Path]::GetDirectoryName($cursor)
     }
     while ($cursor) {
       if ($selected.folders.Contains($cursor)) { $group.covered++; break }
+      if ($selected.possibleFolders.Contains($cursor)) { $possible=$true }
       $cursor=[IO.Path]::GetDirectoryName($cursor)
     }
+    if (!$cursor -and $possible) { $group.uncertain=$true }
   }
   foreach ($id in 'chrome','edge','brave','firefox','opera','thunderbird','outlookClassic','outlookNew','outlookData') {
     $installation=if ($Inventory.apps[$id] -eq 'detected') { 'detected' } else { 'unknown' }
@@ -766,6 +784,11 @@ function ConvertTo-DataSafeApplicationReport {
     foreach ($kind in 'bookmarks','profile','localMail','pst','ost','signatures','templates') {
       $group=$groups["$id|$kind"]
       if (!$group) { continue }
+      if ($group.uncertain) {
+        $report.partial=$true
+        if ($report['reasons'] -notcontains 'settings') { $report['reasons']+=@('settings') }
+        $group.unknown=$true
+      }
       $status=if (!$selected -or $group.unknown) { 'unknown' }
         elseif ($group.review -or ($kind -eq 'ost' -and (!$groups['outlookData|pst'] -or !$groups['outlookData|pst'].count)) -or
           ($group.covered -and $group.covered -lt $group.count)) { 'review' }

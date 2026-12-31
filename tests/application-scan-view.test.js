@@ -137,6 +137,18 @@ test('preview hidden; manual check uses saved settings and labels separate evide
   assert.equal(h.results.text,'');
 });
 
+for (const shared of [false,true]) test('Outlook points only to present shared data: '+shared, async()=>{
+  const h=fixture(), result=sample(shared);
+  for (const app of result.report.apps) {
+    if (['outlookClassic','outlookNew'].includes(app.id)) app.installation='detected';
+  }
+  h.open.click();
+  const scan=h.standard.click();
+  h.pending.shift()(result);
+  await scan;
+  assert.equal((h.results.text.match(/See Shared Outlook data/g)||[]).length,shared?2:0);
+});
+
 test('only apps without evidence collapse; data needing attention comes first', async()=>{
   const h = fixture(), result = sample();
   result.report.apps[0].groups.pop();

@@ -734,9 +734,11 @@ test('application IPC restricts scan and cancel to the live local main frame and
   const sent=[];
   event.senderFrame.send=(channel,data)=>sent.push([channel,{...data}]);
   h.calls[0].child.stderr.emit('data','mail\n');
-  sender.mainFrame={url,send:()=>assert.fail('wrong frame')};
+  const wrongFrame=[];
+  sender.mainFrame={url,send:(...args)=>wrongFrame.push(args)};
   h.calls[0].child.stderr.emit('data','browsers\n');
   sender.mainFrame=event.senderFrame;
+  assert.deepEqual(wrongFrame,[]);
   assert.deepEqual(sent,[['application:progress',{runId,phase:'mail'}]]);
   const {exe,args,options,child}=h.calls[0];
   assert.equal(exe,path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe'));
