@@ -609,7 +609,9 @@ function Get-DataSafeApplicationInventory {
           } elseif ($App -in 'chrome','brave','edge','opera','firefox' -and $entry.Name -in 'Bookmarks','places.sqlite') {
             Set-Incomplete $App bookmarks
           }
-          if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
+          # An ordinary rejection can use the last slot. Keep this iterator
+          # alive until the next budget check; only a failed pause must unwind.
+          if ($slice.stopped) { throw }
           Note-Failure $_.Exception $DiskHandle
           $failed=$true
         }
@@ -747,7 +749,7 @@ function Get-DataSafeApplicationInventory {
     } catch {
       Note-Failure $_.Exception $false
       Set-LocationIncomplete $App $Kind
-      if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
+      Assert-Budget
     }
   }
   foreach ($raw in $Context.ExcludedRoots) {
@@ -794,7 +796,7 @@ function Get-DataSafeApplicationInventory {
       } catch {
         Note-Failure $_.Exception $false
         Set-LocationIncomplete $id profile
-        if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
+        Assert-Budget
       }
     }
     if ($pending.Count -and $Context['Activity']) { & $Context.Activity 'browsers' }

@@ -50,6 +50,8 @@ try {
   Put 'User\Other\Firefox\Profiles\extra\places.sqlite'
   Put 'User\Destination\old.pst'
   Put 'Docs\DataSafe Backups\old.pst'
+  Put 'LastSlot\Outlook Files\one.pst'
+  Put 'LastSlot\Outlook Files\two.pst'
   $before=Snapshot
   $scan=Get-DataSafeApplicationInventory -Mode standard -Context $ctx
   Check (!$scan.partial) 'clean scan'
@@ -58,6 +60,30 @@ try {
   $localBudget.MaxEntries="$fixture\Docs\Outlook Files".Split('\').Count+1
   $cut=Get-DataSafeApplicationInventory standard $localBudget
   Check ($cut.partial -and ($cut.reasons -join ',') -eq 'limit') "local enumeration only limit: $($cut.reasons)"
+  # Reject the first entry in actual enumeration order on the last slot.
+  # A resumed iterator must still visit the valid sibling.
+  $lastSlot=$localBudget.Clone()
+  $lastSlot.Documents="$fixture\LastSlot"
+  $slotDir="$fixture\LastSlot\Outlook Files"
+  $slotFiles=[IO.Directory]::GetFiles($slotDir)
+  $slotState=@{paused=$false;later=$false}
+  $lastSlot.GetAttributes={
+    param($p)
+    if ($p -eq $slotFiles[0]) { return 0x400 }
+    if ($p -eq $slotFiles[1]) { $slotState.later=$slotState.paused }
+    [IO.File]::GetAttributes($p)
+  }
+  $afterError=Get-DataSafeApplicationInventory deep $lastSlot { $slotState.paused=$true; return $true }
+  Check ($slotState.later -and $afterError.reasons -contains 'unsafe' -and
+    @((Found $afterError outlookData pst) | Where-Object path -eq $slotFiles[1]).Count -eq 1) 'unsafe last slot preserves later sibling'
+  $lastSlot.MaxEntries=$slotDir.Split('\').Count
+  $lastSlot.GetAttributes={
+    param($p)
+    if ($p -eq $slotDir) { return 0x410 }
+    [IO.File]::GetAttributes($p)
+  }
+  $afterRootError=Get-DataSafeApplicationInventory deep $lastSlot { return $true }
+  Check ($afterRootError.reasons -contains 'unsafe' -and @(Found $afterRootError outlookData ost).Count -eq 1) 'unsafe last slot preserves later roots'
   Check ($scan.apps.outlookClassic -eq 'detected' -and $scan.apps.outlookNew -eq 'detected' -and $scan.apps.chrome -eq 'unknown') 'independent installation'
   Check (@(Found $scan chrome profile).Count -eq 2) 'two Chrome profiles'
   Check (@(Found $scan chrome bookmarks).Count -eq 2) 'two bookmark sets'
