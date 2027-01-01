@@ -111,6 +111,14 @@ button.danger,
   color: var(--pro-red);
 }
 
+#save-config:disabled {
+  background: #48505a;
+  border-color: #48505a;
+  color: #e0e4e9;
+  opacity: 1;
+  box-shadow: none;
+}
+
 button:disabled {
   opacity: 0.42;
   cursor: not-allowed;
@@ -321,6 +329,38 @@ button:disabled {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+#replacement-guide {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--pro-line);
+  padding-top: 16px;
+}
+
+#overdue-warning {
+  margin-top: 16px;
+  padding: 20px;
+}
+
+.status-band, #overdue-warning {
+  overflow-wrap: anywhere;
+}
+
+#replacement-guide :is(h2, p), #overdue-warning p, #latest-attempt {
+  margin: 0 0 8px;
+  line-height: 1.5;
+}
+
+.status-band button, #overdue-warning button {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+}
+
+#health-help[hidden] { display: none; }
+
+@media (max-width: 1120px) {
+  .status-band { grid-template-columns: minmax(0, 1fr); gap: 16px; }
 }
 
 .operational-metrics {
@@ -1346,4 +1386,143 @@ button:disabled {
   .storage-analysis-grid {
     grid-template-columns: 1fr;
   }
+}
+
+#application-scan-open[hidden], #application-scan-stop[hidden], #application-scan-continue[hidden],
+#application-scan-results:empty { display: none; }
+#application-scan-dialog {
+  width: min(690px, 94vw);
+  max-height: 90vh;
+  padding: 0;
+  color: var(--pro-text);
+  background: var(--pro-surface);
+  border: 1px solid var(--pro-line-strong);
+  border-radius: 14px;
+  box-shadow: var(--pro-shadow);
+  overflow-wrap: anywhere;
+  font-size: .94rem;
+  line-height: 1.5;
+}
+#application-scan-dialog[open] { display: flex; flex-direction: column; }
+#application-scan-dialog::backdrop { background: rgb(3 7 11 / 80%); }
+#application-scan-dialog :is(header, footer) { padding: 16px 22px; flex: none; }
+#application-scan-dialog :is(h2, h3) { margin: 0; }
+#application-scan-dialog p { color: var(--pro-text-soft); margin: 6px 0; }
+#application-scan-dialog .scan-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+#application-scan-dialog header .scan-actions { margin-top: 14px; }
+#application-scan-dialog #application-scan-status { color: var(--pro-teal); margin-bottom: 0; }
+#application-scan-dialog #application-scan-status.scan-incomplete { color: var(--pro-amber); }
+#application-scan-folders:not(:empty) { display: inline-block; margin-top: 8px; font-variant-numeric: tabular-nums; }
+#application-scan-activity:not([hidden]) {
+  display: inline-flex;
+  margin-right: 6px;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.scan-spinner {
+  width: 1em;
+  height: 1em;
+  border: 2px solid var(--pro-teal);
+  border-right-color: transparent;
+  border-radius: 50%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .scan-spinner { animation: scan-turn 900ms linear infinite; }
+}
+@keyframes scan-turn { to { transform: rotate(1turn); } }
+#application-scan-results {
+  overflow: auto;
+  min-height: 9rem;
+  padding: 8px 22px;
+  border-block: 1px solid var(--pro-line);
+}
+#application-scan-results:focus-visible { outline: 2px solid var(--pro-teal); outline-offset: -3px; }
+#application-scan-results section { border-top: 1px solid var(--pro-line); padding: 10px 0; }
+#application-scan-results summary { cursor: pointer; padding: 8px 0; font-weight: 600; }
+#application-scan-results summary:focus-visible { outline: 2px solid var(--pro-teal); }
+.scan-warnings { border-left: 3px solid var(--pro-amber); padding-left: 12px; }
+.scan-badge {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 6px;
+  font-size: .9em;
+  font-weight: 600;
+  color: var(--pro-amber);
+  background: var(--pro-amber-soft);
+}
+.scan-badge.scan-included { color: var(--pro-teal); background: var(--pro-teal-soft); }
+.scan-badge.scan-unknown { color: var(--pro-red); background: rgb(225 120 120 / 12%); }
+#application-scan-dialog footer { justify-content: space-between; }
+@media (max-height: 590px), (max-width: 490px) {
+  #application-scan-dialog[open] { display: block; overflow: auto; }
+  #application-scan-results { overflow: visible; }
+}
+
+#recovery-dialog {
+  width: min(720px, 94vw);
+  max-height: 90vh;
+  padding: 0;
+  color: var(--pro-text);
+  background: var(--pro-surface);
+  border: 1px solid var(--pro-line-strong);
+  border-radius: 14px;
+  box-shadow: var(--pro-shadow);
+  overflow-wrap: anywhere;
+}
+
+#recovery-dialog[open] { display: flex; flex-direction: column; }
+#recovery-dialog::backdrop { background: rgb(3 7 11 / 80%); }
+#recovery-dialog header { padding: 20px 24px 12px; }
+#recovery-dialog h2 { margin: 6px 0 0; font-size: 1.35rem; }
+#recovery-dialog .recover-kicker { color: var(--pro-teal); font-weight: 650; }
+#recovery-dialog section {
+  overflow: auto;
+  padding: 4px 24px 18px;
+  line-height: 1.5;
+  font-size: .94rem;
+}
+
+#recovery-dialog p { margin: 8px 0 14px; color: var(--pro-text-soft); }
+#recovery-dialog .recover-warning { color: var(--pro-amber); }
+#recovery-dialog .recover-route {
+  width: 100%;
+  text-align: left;
+  margin-bottom: 10px;
+  padding: 15px;
+  font-size: 1rem;
+}
+#recovery-dialog .recover-route:hover { border-color: var(--pro-teal); }
+#recovery-dialog button { white-space: normal; }
+#recovery-dialog :is(input, summary):focus-visible {
+  outline: 2px solid var(--pro-teal);
+  outline-offset: 2px;
+}
+
+#recovery-dialog footer,
+#recovery-dialog .recover-row,
+#recovery-dialog .recover-check {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+#recovery-dialog footer {
+  flex-wrap: wrap;
+  padding: 14px 20px;
+  background: var(--pro-surface-raised);
+  border-top: 1px solid var(--pro-line);
+}
+
+#recovery-dialog footer span { margin-left: auto; font-size: .88rem; }
+#recovery-dialog .recover-row { padding: 10px 0; border-top: 1px solid var(--pro-line); }
+#recovery-dialog .recover-row:first-of-type { margin-top: 12px; }
+#recovery-dialog .recover-row > :first-child { flex: 1; min-width: 0; }
+#recovery-dialog .recover-check { cursor: pointer; padding: 6px 0; }
+#recovery-dialog input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  accent-color: var(--pro-teal);
 }

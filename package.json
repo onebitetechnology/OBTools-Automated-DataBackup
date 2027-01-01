@@ -1,6 +1,6 @@
 {
   "name": "onebite-backup-companion",
-  "version": "1.0.10-beta.69",
+  "version": "1.0.10-beta.70",
   "description": "Windows backup and sync desktop app for One Bite Technology customers.",
   "main": "main.js",
   "author": "One Bite Technology",
@@ -15,16 +15,13 @@
     "test": "node --test",
     "dist:win": "electron-builder --config electron-builder.config.js --win nsis --publish never",
     "pack": "electron-builder --config electron-builder.config.js --dir",
-    "release:win": "electron-builder --config electron-builder.config.js --win nsis --publish always"
+    "release:win": "node -e \"console.error('Direct publishing is disabled. Use the approved publish-qualified workflow with a verified run ID and source SHA.'); process.exit(1)\""
   },
   "dependencies": {
-    "electron-updater": "^6.8.9"
+    "electron-updater": "^6.8.10"
   },
   "devDependencies": {
-    "electron": "^43.2.0",
-    "electron-builder": "^26.15.3"
-  },
-  "overrides": {
-    "js-yaml": "^5.2.2"
+    "electron": "^43.8.1",
+    "electron-builder": "^26.17.0"
   }
 }

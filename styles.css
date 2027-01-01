@@ -308,6 +308,17 @@ select {
   border-color: rgba(111, 191, 255, 0.22);
 }
 
+#automatic-settings[hidden], #legacy-settings[hidden], .beta-enrollment .checkbox[hidden] { display: none; }
+#latest-attempt, #health-details { margin: 6px 0 0 19px; font-size: .9rem; }
+#result-modal-list { overflow-wrap: anywhere; }
+#automatic-settings, #health-detail-copy { overflow-wrap: anywhere; }
+#automatic-settings { line-height: 1.5; }
+#health-details summary { cursor: pointer; }
+#backup-status-card[data-level="yellow"] { border-left: 7px solid #e4bd22; }
+#backup-status-card[data-level="orange"] { border-left: 7px solid #cf6500; }
+#backup-status-card[data-level="red"] { border-left: 7px solid #c62b31; }
+#backup-status-card[data-level="critical"] { border: 3px solid #a01122; }
+
 .status-warning {
   border-color: rgba(255, 205, 92, 0.42);
   box-shadow: 0 30px 80px rgba(1, 7, 24, 0.45), 0 0 0 1px rgba(255, 205, 92, 0.12);
@@ -317,6 +328,11 @@ select {
   border-color: rgba(255, 102, 122, 0.5);
   box-shadow: 0 30px 80px rgba(1, 7, 24, 0.45), 0 0 0 1px rgba(255, 102, 122, 0.15);
 }
+
+#overdue-warning[hidden] { display: none; }
+#overdue-warning { border-left: 4px solid #b45309; }
+#overdue-message { margin: 0; font-weight: 600; }
+#overdue-detail { margin: 8px 0 12px; }
 
 .status-good #protection-state {
   color: #f2f8ff;
@@ -803,6 +819,16 @@ button:disabled {
   margin: 6px 0;
   font-size: 1.5rem;
   font-family: var(--font-display);
+}
+
+.cloud-content .side-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#cloud-checked {
+  font-size: 0.8rem;
 }
 
 .cloud-health-head {
@@ -1682,6 +1708,39 @@ select:focus {
   margin: 0;
 }
 
+#replacement-guide[hidden], #replacement-dialog [hidden], #replacement-guide [hidden] { display: none; }
+.replacement-actions { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 1rem; }
+.replacement-actions button { white-space: normal; }
+#replacement-picker { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
+#replacement-details { white-space: pre-line; line-height: 1.55; }
+#replacement-guide { overflow-wrap: anywhere; }
+#replacement-dialog::backdrop { background: rgba(0, 6, 22, .75); }
+#replacement-dialog :focus-visible { outline: 3px solid var(--brand); outline-offset: 3px; }
+#replacement-dialog,
+#support-dialog {
+  width: min(36rem, 90vw);
+  background: var(--panel-strong);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 1.5rem;
+  overflow-wrap: anywhere;
+}
+#support-dialog::backdrop { background: rgba(0, 6, 22, .75); }
+#support-contact { white-space: normal; max-width: 100%; }
+#support-preview {
+  width: 100%;
+  margin-top: .5rem;
+  padding: .75rem;
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  font: inherit;
+  user-select: text;
+}
+#support-dialog :focus-visible { outline: 3px solid var(--brand); outline-offset: 3px; }
+
 .terms-actions {
   display: flex;
   justify-content: flex-end;
@@ -1788,6 +1847,15 @@ select:focus {
   line-height: 1.5;
   word-break: break-word;
 }
+
+#result-modal-details {
+  max-height: 12rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+}
+#result-modal-details summary { cursor: pointer; }
+#result-modal-diagnostic { white-space: pre-wrap; }
 
 .result-list {
   margin: 0;
@@ -2125,4 +2193,19 @@ select:focus {
   .result-progress-time:last-child {
     text-align: left;
   }
+}
+.beta-enrollment {
+  margin-top: 12px;
+}
+
+.beta-enrollment .checkbox {
+  margin: 12px 0;
+}
+
+.backup-location {
+  margin: 12px 0;
+}
+
+#beta-summary {
+  overflow-wrap: anywhere;
 }

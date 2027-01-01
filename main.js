@@ -1,10 +1,18 @@
-const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, shell } = require("electron");
+const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, shell, powerMonitor } = require("electron");
+const { createBackupController } = require("./backup-controller");
+const { assessHealth, legacyStatusMatches } = require("./backup-health");
+const { automationStore, healthTasks, serializeReader, startHealthRuntime, createAlerts } = require("./health-runtime");
 const crypto = require("crypto");
+const { AsyncLocalStorage } = require("node:async_hooks");
 const fs = require("fs");
 const os = require("os");
+const {createCustomerCare, contactsFor} = require('./customer-care');
 const path = require("path");
 const { spawn } = require("child_process");
 const { inspectSnapshotsAtBaseRoot } = require("./backup-safety");
+const { getBackupFormat, normalizeBackupDestination } = require("./backup-format");
+const { createBackupCatalogReader } = require("./backup-catalog");
+const { createBackupService } = require("./backup-service");
 
 function mimeTypeForExtension(extension) {
   switch (String(extension || "").toLowerCase()) {
@@ -32,6 +40,7 @@ let mainWindow = null;
 let tray = null;
 let isQuitting = false;
 let lastTrayNotificationSignature = null;
+let pendingTrayNotification = null;
 let lastExternalStatusSignature = null;
 let statusWatchTimer = null;
 let currentUpdateChannel = null;
@@ -53,6 +62,10 @@ let autoUpdaterConfigured = false;
 
 if (process.platform === "win32") {
   app.setAppUserModelId("ca.onebitetechnology.backupcompanion");
+  if (app.isPackaged) {
+    // Keep Action Center's activator identity stable across process exits.
+    app.setToastActivatorCLSID?.("{1B15A55D-C65E-4D4A-8F1B-DB4D2122285C}");
+  }
 }
 
 function publishUpdateStatus() {
@@ -64,7 +77,9 @@ function publishUpdateStatus() {
 }
 
 function publishBackupProgress(progress) {
-  writeRuntimeLog(`Backup progress: phase=${progress?.phase || "unknown"} percent=${progress?.percent ?? "?"} job=${progress?.jobName || ""} detail=${progress?.detail || ""}`);
+  if (!progress?.timing) {
+    writeRuntimeLog(`Backup progress: phase=${progress?.phase || "unknown"} percent=${progress?.percent ?? "?"} job=${progress?.jobName || ""} detail=${progress?.detail || ""}`);
+  }
   for (const window of BrowserWindow.getAllWindows()) {
     if (!window.isDestroyed()) {
       window.webContents.send("backup:progress", progress);
@@ -120,19 +135,6 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
-function readLogTail(filePath, maxLines = 80) {
-  if (!fs.existsSync(filePath)) {
-    return "File not found.";
-  }
-
-  try {
-    const lines = fs.readFileSync(filePath, "utf8").replace(/\r/g, "").split("\n").filter(Boolean);
-    return lines.slice(-maxLines).join("\n") || "File is empty.";
-  } catch (error) {
-    return `Could not read log: ${error.message}`;
-  }
-}
-
 app.disableHardwareAcceleration();
 writeLauncherLog("Process starting. Hardware acceleration disabled.");
 
@@ -145,6 +147,7 @@ function readJson(filePath) {
 
 function writeJson(filePath, value) {
   fs.writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  if (filePath === dataPaths().configPath) applicationScan.cancel();
 }
 
 function defaultUpdateChannelForVersion(version = app.getVersion()) {
@@ -168,7 +171,7 @@ function normalizeDestinationRecord(record = {}, fallbackBaseFolder = "DataSafe 
     ? fallbackBaseFolder
     : record.baseFolder;
 
-  return {
+  return normalizeBackupDestination({
     id: String(record.id || crypto.randomUUID()),
     installId: String(record.installId || installId || ""),
     mode: String(record.mode || "driveLetter"),
@@ -179,8 +182,10 @@ function normalizeDestinationRecord(record = {}, fallbackBaseFolder = "DataSafe 
     label: String(record.label || "").trim(),
     lastSeenAt: record.lastSeenAt || null,
     lastSnapshotAt: record.lastSnapshotAt || null,
-    lastSnapshotName: record.lastSnapshotName || null
-  };
+    lastSnapshotName: record.lastSnapshotName || null,
+    ...Object.fromEntries(['backupFormatVersion', 'volumeUniqueId', 'manualBetaConfirmedAt']
+      .filter(key => Object.hasOwn(record, key)).map(key => [key, record[key]]))
+  });
 }
 
 function normalizeKnownDestinations(entries = [], currentDestination = null, installId = "") {
@@ -329,12 +334,7 @@ function normalizeConfigForMain(config) {
     normalizedRetention.days = 1;
   }
 
-  const normalizedSupport = {
-    name: String(config?.support?.name || config?.businessName || "One Bite Technology").trim(),
-    phone: String(config?.support?.phone || "").trim(),
-    email: String(config?.support?.email || "jeff@onebitetechnology.ca").trim(),
-    contactUrl: String(config?.support?.contactUrl || "").trim()
-  };
+  const normalizedSupport = contactsFor(config?.support);
 
   const normalizedLicensing = {
     enabled: false,
@@ -381,7 +381,7 @@ function normalizeConfigForMain(config) {
     updates: {
       channel: sanitizeUpdateChannel(config?.updates?.channel)
     },
-    jobs: normalizeBackupJobs(config?.jobs || []),
+    jobs: getBackupFormat(config) === 2 ? (config?.jobs || []) : normalizeBackupJobs(config?.jobs || []),
     knownDestinations: normalizeKnownDestinations(config?.knownDestinations || [], {
       ...existingDestination,
       id: existingDestination.id || crypto.randomUUID(),
@@ -515,9 +515,19 @@ function statusSignature(status) {
   }
 }
 
+function publicStatus({appBackups, baseline, legacyCleanAt, legacyDestinationId, ...status}) {
+  const rememberedBackups = Object.entries(appBackups || {}).flatMap(([id, entry]) => {
+    const clean = entry?.lastClean;
+    if (clean?.destinationId !== id) return [];
+    const { folderName, computerId, verifiedAt } = clean;
+    return [{id, folderName, computerId, verifiedAt}];
+  });
+  return {...status, rememberedBackups};
+}
+
 function publishStatusChanged(status) {
   const payload = {
-    status,
+    status: publicStatus(status),
     meta: appMeta()
   };
 
@@ -532,7 +542,8 @@ function readReconciledState({ writeChanges = false } = {}) {
   const { configPath, statusPath } = dataPaths();
   const rawConfig = readJson(configPath);
   let config = normalizeConfigForMain(rawConfig);
-  const syncedDestinations = syncKnownDestinationsInConfig(config);
+  const syncedDestinations = getBackupFormat(config) === 2
+    ? { config, inspected: [] } : syncKnownDestinationsInConfig(config);
   config = syncedDestinations.config;
 
   if (writeChanges && JSON.stringify(rawConfig) !== JSON.stringify(config)) {
@@ -592,19 +603,10 @@ function startStatusWatcher() {
 
 function appMeta() {
   return {
+    computerName: process.env.COMPUTERNAME || os.hostname(),
     version: app.getVersion(),
     isPackaged: app.isPackaged,
     updateStatus
-  };
-}
-
-function supportContact(config = null) {
-  const normalized = normalizeConfigForMain(config || {});
-  return normalized.support || {
-    name: normalized.businessName || "One Bite Technology",
-    phone: "",
-    email: "jeff@onebitetechnology.ca",
-    contactUrl: ""
   };
 }
 
@@ -619,115 +621,39 @@ function automationSettingsChanged(previousConfig, nextConfig) {
   );
 }
 
+let trayHealth;
+function traySelection(config) {
+  return JSON.stringify([config.destination.id, config.destination.volumeUniqueId, config.jobs]);
+}
 function summarizeProtectionForTray(config, status) {
+  if (getBackupFormat(config) === 2) {
+    const attempt = status.appBackups?.[config.destination.id]?.lastAttempt;
+    if (trayHealth?.selection === traySelection(config)) {
+      const { summary, checked } = trayHealth;
+      if (!checked) return summary;
+      if (attempt?.operationId && attempt.operationId === checked.lastAttempt.operationId && attempt.outcome === 'verified-unchanged') {
+        const view = require('./backup-view').projectBackupView({...checked, config, health:summary});
+        if (view.unchanged) return {...summary, message:view.message + ' ' + view.backupTimeLabel};
+        return summary;
+      }
+    }
+    if (attempt && !['committed','verified-unchanged'].includes(attempt.outcome)) {
+      return { level: 'warning', title: 'Backup needs attention', message: 'Cleanup or backup may be incomplete. Check incremental history in DataSafe.' };
+    }
+    return { level: 'info', title: 'Checking backup health', message: 'Refresh the incremental catalog in DataSafe.' };
+  }
+  const {title,action,issues,lastSuccessAt,level} = assessHealth({config, status, now:Date.now()});
   const staleDays = Math.max(Number(config?.reminders?.staleDays || 7) || 7, 1);
-  const message = String(status?.lastBackupMessage || "").trim();
-
-  if (status?.destinationStatus === "Drive Not Connected") {
-    return {
-      level: "warning",
-      title: "Backup Drive Missing",
-      message: "Reconnect the backup drive so DataSafe can protect this PC."
-    };
+  if (level === 'info' && lastSuccessAt && Date.now() - Date.parse(lastSuccessAt) > staleDays * 86400000) {
+    const advice = 'Check the backup drive and run a backup.';
+    return {title:'Last backup is over ' + staleDays + ' days old', action:advice, message:advice,
+      level:'warning', issues, lastSuccessAt};
   }
-
-  if (status?.destinationStatus === "Destination Not Recognized") {
-    return {
-      level: "warning",
-      title: "Check Backup Drive",
-      message: "The connected drive does not look like the expected DataSafe backup drive."
-    };
-  }
-
-  if (status?.integrity?.level === "error") {
-    return {
-      level: "error",
-      title: "Backup Verification Failed",
-      message: status.integrity.summary || "A saved snapshot failed its checksum verification."
-    };
-  }
-
-  if (status?.integrity?.level === "warning") {
-    return {
-      level: "warning",
-      title: "Backup Verification Needs Attention",
-      message: status.integrity.summary || "The latest backup integrity check needs review."
-    };
-  }
-
-  if (!status?.lastBackupAt) {
-    return {
-      level: "warning",
-      title: "First Backup Needed",
-      message: "Run the first DataSafe backup to finish protecting this PC."
-    };
-  }
-
-  if (status?.lastBackupResult === "warning") {
-    return {
-      level: "warning",
-      title: "Backup Completed With Warnings",
-      message: message || "Some files may need attention."
-    };
-  }
-
-  if (status?.lastBackupResult && status.lastBackupResult !== "success") {
-    return {
-      level: "error",
-      title: "Backup Failed",
-      message: message || "DataSafe could not complete the latest backup."
-    };
-  }
-
-  const lastBackupTime = new Date(status.lastBackupAt).getTime();
-  const backupAgeDays = Number.isFinite(lastBackupTime)
-    ? (Date.now() - lastBackupTime) / (1000 * 60 * 60 * 24)
-    : staleDays + 1;
-
-  if (backupAgeDays > staleDays) {
-    return {
-      level: "warning",
-      title: "Backup Overdue",
-      message: `The last backup is older than ${staleDays} day${staleDays === 1 ? "" : "s"}.`
-    };
-  }
-
-  return {
-    level: "good",
-    title: "Protected",
-    message: "DataSafe backups look healthy."
-  };
+  return {title, action, message:action, issues, lastSuccessAt, level: level === 'info' ? 'good' : level};
 }
 
 function contactSupportFromTray() {
-  try {
-    const { configPath } = dataPaths();
-    const config = normalizeConfigForMain(readJson(configPath));
-    const support = supportContact(config);
-
-    if (support.contactUrl && /^https:\/\//i.test(support.contactUrl)) {
-      shell.openExternal(support.contactUrl);
-      return;
-    }
-
-    if (support.email) {
-      const subject = encodeURIComponent(`DataSafe Support Request (${app.getVersion()})`);
-      const body = encodeURIComponent([
-        `Hi ${support.name || "Support Team"},`,
-        "",
-        "I need help with DataSafe on this PC.",
-        "",
-        `App version: ${app.getVersion()}`,
-        ""
-      ].join("\n"));
-      shell.openExternal(`mailto:${support.email}?subject=${subject}&body=${body}`);
-      return;
-    }
-  } catch (error) {
-    writeLauncherLog(`Tray support action failed: ${error.message}`);
-  }
-
-  showMainWindow();
+  openGuidance('support:show');
 }
 
 function updateTrayStatus({ notify = false } = {}) {
@@ -792,21 +718,22 @@ function updateTrayStatus({ notify = false } = {}) {
     }
   ]));
 
-  const signature = `${summary.level}:${summary.title}:${summary.message}`;
-  if (
-    notify &&
-    process.platform === "win32" &&
-    summary.level !== "good" &&
-    signature !== lastTrayNotificationSignature &&
-    Notification.isSupported()
-  ) {
-    lastTrayNotificationSignature = signature;
-    new Notification({
-      title: summary.title,
-      body: `${summary.message} Contact One Bite if you need help.`,
-      icon: appIconPath()
-    }).show();
+  if (!config || getBackupFormat(config) !== 1 || process.platform !== "win32") return;
+  if (summary.level === "good") {
+    pendingTrayNotification = null;
+    lastTrayNotificationSignature = null;
+    return;
   }
+  const signature = JSON.stringify([config.destination.id, summary.level, summary.title, summary.message]);
+  if (!notify || signature === lastTrayNotificationSignature || signature === pendingTrayNotification?.signature) return;
+  const pending = {signature};
+  pendingTrayNotification = pending;
+  alerts.notify({title:summary.title, message:summary.message + ' Get help in DataSafe.'}).then(accepted => {
+    // Recovery or a newer alert supersedes even a late acceptance.
+    if (pendingTrayNotification !== pending) return;
+    pendingTrayNotification = null;
+    if (accepted) lastTrayNotificationSignature = signature;
+  });
 }
 
 function ensureTray() {
@@ -824,81 +751,6 @@ function ensureTray() {
   } catch (error) {
     writeLauncherLog(`Tray initialization failed: ${error.message}`);
   }
-}
-
-function buildSupportBundle(config, status) {
-  const { userDataDir } = dataPaths();
-  const bundlePath = path.join(userDataDir, "obtools-support-request.txt");
-  const runtimePath = runtimeLogPath();
-  const launcherPath = launcherLogPath();
-  const osLabel = `${os.type()} ${os.release()} (${os.arch()})`;
-  const channel = sanitizeUpdateChannel(config?.updates?.channel, app.getVersion());
-  const destinationRoot = resolveDestinationBasePath(config?.destination) || "Not configured";
-  const enabledJobs = (config?.jobs || []).filter((job) => job.enabled).map((job) => `${job.name || "Unnamed"} :: ${job.path || "(empty path)"}`);
-  const recentSnapshots = (status?.recentSnapshots || []).slice(0, 5);
-  const support = supportContact(config);
-
-  const bundle = [
-    "DataSafe Support Request",
-    "=======================================",
-    "",
-    `Generated: ${new Date().toISOString()}`,
-    `App version: ${app.getVersion()}`,
-    `Update channel: ${channel}`,
-    `Platform: ${process.platform}`,
-    `OS: ${osLabel}`,
-    `Support name: ${support.name || "Not configured"}`,
-    `Support phone: ${support.phone || "Not configured"}`,
-    `Support email: ${support.email || "Not configured"}`,
-    `Support link: ${support.contactUrl || "Not configured"}`,
-    `Licensing enabled: ${config?.licensing?.enabled ? "Yes" : "No (testing mode)"}`,
-    `Licensing service URL: ${config?.licensing?.serviceUrl || "Not configured"}`,
-    `Licensing customer reference: ${config?.licensing?.customerReference || "Not configured"}`,
-    `Licensing status: ${status?.licensing?.state || "disabled"}`,
-    "",
-    "Current backup status",
-    "---------------------",
-    `Last backup at: ${status?.lastBackupAt || "Never"}`,
-    `Last backup result: ${status?.lastBackupResult || "unknown"}`,
-    `Last backup message: ${status?.lastBackupMessage || "None"}`,
-    `Destination status: ${status?.destinationStatus || "Unknown"}`,
-    `Cloud summary: ${status?.cloud?.summary || "Not checked"}`,
-    "",
-    "Configured backup destination",
-    "-----------------------------",
-    `Resolved destination: ${destinationRoot}`,
-    `Folder mode: ${config?.destination?.folderMode || "managed"}`,
-    `Retention plan: ${retentionSummary(config?.retention)}`,
-    "",
-    "Enabled backup items",
-    "--------------------",
-    ...(enabledJobs.length ? enabledJobs : ["None"]),
-    "",
-    "Recent snapshots",
-    "----------------",
-    ...(recentSnapshots.length ? recentSnapshots : ["None"]),
-    "",
-    `Logs folder: ${userDataDir}`,
-    `Runtime log: ${runtimePath}`,
-    `Launcher log: ${launcherPath}`,
-    "",
-    "Recent runtime log lines",
-    "------------------------",
-    readLogTail(runtimePath, 80),
-    "",
-    "Recent launcher log lines",
-    "-------------------------",
-    readLogTail(launcherPath, 80),
-    ""
-  ].join("\n");
-
-  fs.writeFileSync(bundlePath, bundle, "utf8");
-  return {
-    bundlePath,
-    userDataDir,
-    runtimePath,
-    launcherPath
-  };
 }
 
 function deriveDestinationStatus(message, ok) {
@@ -1002,7 +854,7 @@ function readDestinationMarker(config) {
 }
 
 function hasPreviousBackupHistory(status = {}) {
-  return Boolean(status?.lastBackupAt || (status?.recentSnapshots || []).length);
+  return Boolean(status?.priorBackupHistory || status?.lastBackupAt || (status?.recentSnapshots || []).length);
 }
 
 function checkDestinationContinuity(config, status, forceNewDestination = false) {
@@ -1066,6 +918,9 @@ function checkDestinationContinuity(config, status, forceNewDestination = false)
 function inspectKnownDestinations(config) {
   const known = normalizeKnownDestinations(config?.knownDestinations || [], config?.destination, config?.installId);
   return known.map((destination) => {
+    if (getBackupFormat({ destination }) === 2) {
+      return { ...destination, connected: false, snapshotCount: 0, displayLabel: destinationDisplayLabel(destination) };
+    }
     const rootPath = resolveDestinationRoot(destination);
     const baseRoot = resolveDestinationBasePath(destination);
     const connected = Boolean(rootPath && fs.existsSync(rootPath));
@@ -1101,7 +956,9 @@ function syncKnownDestinationsInConfig(config) {
     selectedPath: entry.selectedPath || "",
     lastSeenAt: entry.connected ? new Date().toISOString() : entry.lastSeenAt || null,
     lastSnapshotAt: entry.lastSnapshotAt || null,
-    lastSnapshotName: entry.lastSnapshotName || null
+    lastSnapshotName: entry.lastSnapshotName || null,
+    ...Object.fromEntries(['backupFormatVersion', 'volumeUniqueId', 'manualBetaConfirmedAt']
+      .filter(key => Object.hasOwn(entry, key)).map(key => [key, entry[key]]))
   }));
 
   return {
@@ -1189,12 +1046,35 @@ function snapshotCatalogEntry(snapshot) {
 }
 
 function reconcileStatusWithDisk(config, status) {
+  // Clearing another drive's dates must not waive new-drive confirmation.
+  if (hasPreviousBackupHistory(status)) status = {...status, priorBackupHistory:true};
+  if (getBackupFormat(config) === 2) {
+    // Legacy snapshot paths/status can never stand in for v2 commit evidence.
+    const saved = status.appBackups?.[config.destination.id];
+    return { ...defaultStatus(), ...status, recentSnapshots: [], snapshotCatalog: [],
+      legacyDestinationId: null,
+      lastBackupAt: saved?.lastClean?.verifiedAt ?? null,
+      lastBackupResult: ['committed','verified-unchanged'].includes(saved?.lastAttempt?.outcome)
+        ? (saved.lastClean?.operationId && saved.lastClean.operationId === saved.lastAttempt.operationId ? 'success' : 'warning')
+        : saved?.lastAttempt?.outcome === 'committed-with-warning' ? 'warning'
+        : saved?.lastAttempt ? 'error' : null,
+      lastBackupMessage: saved?.lastAttempt?.message || 'Incremental beta: refresh the catalog to inspect this destination.' };
+  }
   const baseStatus = defaultStatus();
+  const id = config.destination.id;
+  if (!legacyStatusMatches(status, id)) {
+    status = {...status, lastBackupAt:null, lastBackupAttemptAt:null, lastBackupResult:null,
+      lastBackupMessage:baseStatus.lastBackupMessage, recentSnapshots:[],
+      destinationStatus:baseStatus.destinationStatus, integrity:baseStatus.integrity};
+  }
+  const legacyCleanAt = {...status.legacyCleanAt};
+  if (status.lastBackupResult === 'success' && status.lastBackupAt) legacyCleanAt[id] = status.lastBackupAt;
   const snapshotInfo = inspectSnapshots(config);
   const snapshotNames = snapshotInfo.snapshots.map((entry) => entry.name);
   const nextStatus = {
     ...baseStatus,
     ...status,
+    legacyDestinationId:id, legacyCleanAt,
     cloud: {
       ...baseStatus.cloud,
       ...(status?.cloud || {})
@@ -1215,17 +1095,6 @@ function reconcileStatusWithDisk(config, status) {
 
   if (snapshotNames.length) {
     nextStatus.recentSnapshots = snapshotNames;
-
-    if (!nextStatus.lastBackupAt) {
-      const newestSnapshot = snapshotInfo.snapshots[0];
-      if (newestSnapshot?.createdAt) {
-        nextStatus.lastBackupAt = new Date(newestSnapshot.createdAt).toISOString();
-      }
-    }
-
-    if (!nextStatus.lastBackupResult) {
-      nextStatus.lastBackupResult = "success";
-    }
 
     if (
       !nextStatus.lastBackupMessage ||
@@ -1701,7 +1570,29 @@ function simulateAction(scriptName, extraScriptArgs = []) {
   return { ok: true, message: `Preview mode: simulated ${scriptName}.` };
 }
 
-function runPowerShell(scriptName, extraScriptArgs = []) {
+// Keep parallel dashboard reads out of the backup's ordered inspections.
+// Each record is a single operation, without any customer or device IDs.
+const backupMetrics = new AsyncLocalStorage();
+async function measureOperation(action) {
+  const record = { inspections: [] };
+  try { return await backupMetrics.run(record, action); }
+  finally { writeLauncherLog('Backup metrics: ' + JSON.stringify(record)); }
+}
+
+function recordBackupMetrics(values, target = backupMetrics.getStore()) {
+  if (!target) return;
+  const fields = ['launchMs','inspectionMs','catalogMs','sourceScanMs','planningMs','verificationMs',
+    'verificationBytes','verificationReads','verificationReadMs','verificationHashMs','verificationOtherMs',
+    'applyMs','journalValidationMs','journalValidationCount','journalWriteMs','journalWriteCount',
+    'hashMs','hashCount','commitCheckMs','commitCheckCount',
+    'filesChecked','bytesScanned','confirmationMs','operationMs','uiCompletionMs'];
+  const metrics = Object.fromEntries(fields.filter(k => Number.isSafeInteger(values?.[k]) && values[k] >= 0)
+    .map(k => [k,values[k]]));
+  Object.assign(target, metrics);
+}
+
+function runPowerShell(scriptName, extraScriptArgs = [], options = {}) {
+  if (['restore-snapshot.ps1', 'verify-backup-integrity.ps1', 'install-scheduled-backup.ps1'].includes(scriptName)) assertLegacyAction();
   return new Promise((resolve) => {
     if (process.platform !== "win32") {
       resolve({
@@ -1711,11 +1602,13 @@ function runPowerShell(scriptName, extraScriptArgs = []) {
       return;
     }
 
-    const { configPath, statusPath } = dataPaths();
+    const { configPath: persistedConfigPath, statusPath } = dataPaths();
+    const configPath = options.configPath || persistedConfigPath;
     const scriptPath = path.join(WINDOWS_DIR, scriptName);
     writeLauncherLog(`Running ${scriptName} with script path ${scriptPath}`);
     const args = [
       "-NoProfile",
+      "-NonInteractive",
       "-ExecutionPolicy",
       "Bypass",
       "-File",
@@ -1752,6 +1645,9 @@ function runPowerShell(scriptName, extraScriptArgs = []) {
 
     const progressPrefix = "__OB_PROGRESS__:";
     const resultPrefix = "__OB_RESULT__:";
+    const metricsPrefix = "__OB_METRICS__:";
+    const measurement = options.measurement || backupMetrics.getStore();
+    let launched;
 
     const handleOutputChunk = (chunk, state, scriptForLog) => {
       state.buffer += chunk.toString();
@@ -1764,12 +1660,19 @@ function runPowerShell(scriptName, extraScriptArgs = []) {
           continue;
         }
 
+        if (line.startsWith(metricsPrefix)) {
+          try {
+            const metrics = JSON.parse(line.slice(metricsPrefix.length));
+            recordBackupMetrics(metrics.ready === true ? { launchMs: Date.now() - launched } : metrics, measurement);
+          } catch { /* Optional diagnostics never enter worker messages. */ }
+          continue;
+        }
         if (line.startsWith(progressPrefix)) {
           const rawPayload = line.slice(progressPrefix.length);
           try {
             const progress = JSON.parse(rawPayload);
-            publishBackupProgress(progress);
-            writeLauncherLog(`Backup progress from ${scriptForLog}: ${rawPayload}`);
+            (options.onProgress || publishBackupProgress)(progress);
+            if (!progress.work) writeLauncherLog(`Backup progress from ${scriptForLog}: ${rawPayload}`);
           } catch (error) {
             writeLauncherLog(`Failed to parse backup progress from ${scriptForLog}: ${error.message}`);
           }
@@ -1792,6 +1695,7 @@ function runPowerShell(scriptName, extraScriptArgs = []) {
 
     const flushOutputBuffer = (state) => {
       const line = state.buffer.trim();
+      if (line.startsWith(metricsPrefix)) return;
       if (!line) {
         return;
       }
@@ -1799,7 +1703,7 @@ function runPowerShell(scriptName, extraScriptArgs = []) {
       if (line.startsWith(progressPrefix)) {
         const rawPayload = line.slice(progressPrefix.length);
         try {
-          publishBackupProgress(JSON.parse(rawPayload));
+          (options.onProgress || publishBackupProgress)(JSON.parse(rawPayload));
         } catch (_error) {
           // Ignore malformed trailing progress lines.
         }
@@ -1820,6 +1724,10 @@ function runPowerShell(scriptName, extraScriptArgs = []) {
 
     const tryShell = (index) => {
       if (index >= resolvedShellCandidates.length) {
+        if (scriptName === 'manage-health-task.ps1' || extraScriptArgs.includes('-ScheduledAppRun')) {
+          resolve({ ok: false, code: -1, message: 'Windows PowerShell unavailable.' });
+          return;
+        }
         const cmdCandidates = [
           process.env.ComSpec,
           path.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe")
@@ -1827,6 +1735,7 @@ function runPowerShell(scriptName, extraScriptArgs = []) {
         const cmdPath = cmdCandidates.find((candidate) => fs.existsSync(candidate)) || "cmd.exe";
         writeLauncherLog(`No direct PowerShell candidate succeeded for ${scriptName}. Falling back to ${cmdPath}.`);
         const commandLine = `"powershell.exe" ${args.map((value) => `"${value}"`).join(" ")}`;
+        launched = Date.now();
         const child = spawn(cmdPath, ["/d", "/s", "/c", commandLine], {
           cwd: SHELL_WORK_DIR,
           windowsHide: true
@@ -1882,8 +1791,10 @@ function runPowerShell(scriptName, extraScriptArgs = []) {
 
       const shellPath = resolvedShellCandidates[index];
       writeLauncherLog(`Trying shell ${shellPath} for ${scriptName}`);
+      launched = Date.now();
       const child = spawn(shellPath, args, {
         cwd: SHELL_WORK_DIR,
+        timeout: options.timeout,
         windowsHide: true
       });
 
@@ -1944,6 +1855,319 @@ function runPowerShell(scriptName, extraScriptArgs = []) {
   });
 }
 
+// The inspector and worker resolve local identity beside ConfigPath. Adjacent,
+// exclusively-created shadows freeze proposed inputs without relocating that
+// identity or rewriting the persisted settings. Task ownership uses the real
+// ConfigPath instead (its exact command line is part of the fingerprint).
+async function withConfigSnapshot(config, action) {
+  const shadow = path.join(dataPaths().userDataDir, `.app-config-${crypto.randomUUID()}.json`);
+  fs.writeFileSync(shadow, JSON.stringify(config), { encoding: 'utf8', flag: 'wx' });
+  try { return await action(shadow); }
+  finally { fs.unlinkSync(shadow); }
+}
+
+async function inspectAppCatalog(action, config, identifiers = {}) {
+  return withConfigSnapshot(config, async configPath => {
+    const args = ['-Action', action, '-MeasureBackup'];
+    if (identifiers.computerId) args.push('-ComputerId', identifiers.computerId);
+    if (identifiers.locationId) args.push('-LocationId', identifiers.locationId);
+    const start = Date.now();
+    const measurement = {};
+    const record = backupMetrics.getStore();
+    record?.inspections.push(measurement);
+    const result = await runPowerShell('inspect-backup-catalog.ps1', args, { configPath, measurement, onProgress: () => {} });
+    recordBackupMetrics({ inspectionMs: Date.now() - start }, measurement);
+    if (!record) writeLauncherLog('Backup metrics: ' + JSON.stringify({ inspections:[measurement] }));
+    if (!result.ok || !result.data || result.data.error) throw new Error('Read-only catalog request could not be validated.');
+    return result.data;
+  });
+}
+
+const backupCatalogReader = createBackupCatalogReader({
+  runReadOnly: inspectAppCatalog,
+  inspectLegacy: async config => {
+    const info = inspectSnapshots(config);
+    const root = resolveDestinationRoot(config);
+    const connected = Boolean(root && fs.existsSync(root));
+    return { schema: 'datasafe.app-catalog', formatVersion: 1, destinationId: config.destination.id,
+      backupFormatVersion: 1, connection: connected ? 'connected' : 'disconnected', volumeMatch: null,
+      state: !connected ? 'disconnected' : info.snapshots.length ? 'committed' : 'empty',
+      checkedAtUtc: new Date().toISOString(), lastKnown: false, currentComputerId: null,
+      latestCommittedAt: info.snapshots[0]?.completedAt || null, repositories: [],
+      legacySnapshots: info.snapshots.map(snapshotCatalogEntry), warnings: [] };
+  }
+});
+
+const backupService = createBackupService({
+  verifyUnchanged: true,
+  recordMetrics: recordBackupMetrics,
+  readConfig: async () => readJson(dataPaths().configPath),
+  writeConfig: async config => writeJson(dataPaths().configPath, config),
+  readStatus: async () => readJson(dataPaths().statusPath),
+  writeStatus: async status => writeJson(dataPaths().statusPath, status),
+  catalogReader: serializeReader(backupCatalogReader),
+  authorizeScheduled: (...args) => backupController.authorizeScheduled(...args),
+  inspectReplacement: config => inspectAppCatalog('InspectReplacement', config),
+  normalizeReplacement: (record, config) => normalizeDestinationRecord(record, record.baseFolder, config.installId),
+  getVolumeIdentity: config => inspectAppCatalog('InspectVolume', config),
+  taskControl: async (action, _config, confirmed) => {
+    const args = ['-Action', action, '-ScriptRoot', WINDOWS_DIR];
+    if (confirmed) args.push('-Confirmed');
+    const result = await runPowerShell('manage-beta-test-tasks.ps1', args, { onProgress: () => {} });
+    if (!result.ok || !result.data) throw new Error('Automation state could not be confirmed.');
+    return result.data;
+  },
+  runWorker: ({ config, operationId, manualBetaRun, allowNewDestination, scheduledAppRun, scheduledIntentHash, verifyBaseline, onProgress }) => withConfigSnapshot(config, configPath => {
+    const args = ['-MeasureBackup', '-AppOperationId', operationId];
+    if (verifyBaseline) args.push('-VerifyBaseline', Buffer.from(JSON.stringify(verifyBaseline), 'utf8').toString('base64'));
+    if (scheduledAppRun) {
+      args.push('-ScheduledAppRun', '-ScheduledIntentHash', scheduledIntentHash);
+    } else {
+      if (manualBetaRun) args.push('-ManualBetaRun');
+      if (allowNewDestination) args.push('-AllowNewDestination');
+    }
+    return runPowerShell('backup-engine.ps1', args, { configPath, onProgress });
+  }),
+  openPath: target => shell.openPath(target), publish: publishBackupProgress,
+  now: () => new Date(), newId: () => crypto.randomUUID()
+});
+
+function openGuidance(channel) {
+  healthRuntime.open();
+  const contents = mainWindow?.webContents;
+  if (!contents) return;
+  const guide = () => { if (!contents.isDestroyed()) contents.send(channel); };
+  // A cold activation can arrive before loadFile starts navigating.
+  const url = contents.getURL?.();
+  if (contents.isLoadingMainFrame() || url === '' || url === 'about:blank') contents.once('did-finish-load', guide);
+  else guide();
+}
+const alerts = createAlerts(Notification, openGuidance);
+const backupController = createBackupController({
+  service: {
+    ...backupService,
+    runScheduled: (...args) => measureOperation(() => backupService.runScheduled(...args))
+  },
+  now: () => new Date(),
+  readConfig: () => readJson(dataPaths().configPath),
+  readStatus: () => readJson(dataPaths().statusPath),
+  store: automationStore(() => dataPaths().userDataDir),
+  tasks: healthTasks(app.isPackaged && process.platform === 'win32', process.execPath, runPowerShell),
+  notify: alerts.notify
+});
+
+function assertLegacyAction() {
+  if (getBackupFormat(readJson(dataPaths().configPath)) !== 1) {
+    throw new Error('This action is unsupported for the incremental beta.');
+  }
+}
+
+// Include legacy worker/settings side effects in the same main-process lane as
+// beta enrollment; otherwise an in-flight legacy installer could recreate
+// tasks after the beta pause had positively confirmed their absence.
+let mainBackupQueue = Promise.resolve();
+let mainBackupBusy = false;
+function withMainBackupOperation(action) {
+  const operation = mainBackupQueue.then(async () => {
+    mainBackupBusy = true;
+    try { return await action(); }
+    finally { mainBackupBusy = false; }
+  });
+  mainBackupQueue = operation.catch(() => {});
+  return operation;
+}
+
+const scanExe = path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
+const applicationScan = require('./application-scan').createApplicationScanService({
+  spawn,
+  exe: scanExe,
+  worker: path.join(WINDOWS_DIR,'scan-applications.ps1'),
+  configPath: dataPaths().configPath
+});
+
+function watchApplicationOwner(window) {
+  const owner = window.webContents;
+  window.on('close', applicationScan.cancel);
+  owner.on('did-start-navigation', applicationScan.cancel);
+  owner.on('render-process-gone', applicationScan.cancel);
+  owner.once('destroyed', applicationScan.cancel);
+}
+
+function applicationFrame({sender,senderFrame}) {
+  return process.platform === 'win32' && sender && sender === mainWindow?.webContents &&
+    !sender.isDestroyed() && senderFrame && senderFrame === sender.mainFrame &&
+    senderFrame.url === require('url').pathToFileURL(path.join(APP_ROOT,'index.html')).href;
+}
+
+ipcMain.handle('application:scan', async (event,...args) => {
+  const [mode,runId] = args;
+  if (!applicationFrame(event) || args.length !== 2 || typeof runId !== 'string' ||
+      !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(runId))
+    return {ok:false,code:'invalid'};
+  if (isQuitting || !/^[a-z]:[\\/]/i.test(scanExe)) return {ok:false,code:'unavailable'};
+  const {sender,senderFrame} = event;
+  return applicationScan.scan(mode, (phase,foldersChecked) => {
+    try {
+      const progress = {runId,phase};
+      if (foldersChecked !== undefined) progress.foldersChecked = foldersChecked;
+      if (applicationFrame({sender,senderFrame})) senderFrame.send('application:progress',progress);
+    } catch { /* Frame detached during navigation. */ }
+  });
+});
+ipcMain.handle('application:cancel', (event,...args) =>
+  applicationFrame(event) && !args.length ? applicationScan.cancel() : false);
+
+// Only original-location recovery needs the local config and computer identity.
+async function recoveryWorker(request, progress) {
+  const dir = await fs.promises.mkdtemp(path.join(app.getPath('userData'), '.recovery-'));
+  const file = path.join(dir, 'request.json');
+  try {
+    await fs.promises.writeFile(file, JSON.stringify(request), {flag:'wx',mode:0o600});
+    return await new Promise((resolve,reject)=>{
+      const exe = path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
+      const child = spawn(exe,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+        path.join(WINDOWS_DIR,'guided-restore.ps1'),'-RequestPath',file],
+        {windowsHide:true,stdio:['ignore','pipe','ignore']});
+      const decoder = new (require('string_decoder').StringDecoder)('utf8');
+      let pending = '', result, broken = false;
+      function line(value) {
+        if (value.startsWith('__OB_PROGRESS__:')) progress?.(JSON.parse(value.slice('__OB_PROGRESS__:'.length)));
+        if (value.startsWith('__OB_RESULT__:')) {
+          if (result) broken = true;
+          result = JSON.parse(value.slice('__OB_RESULT__:'.length));
+        }
+      }
+      child.stdout.on('data',chunk=>{
+        if (broken) return;
+        try {
+          pending += decoder.write(chunk);
+          if (pending.length > 8*1024*1024) { broken = true; return; }
+          const lines = pending.split('\n');
+          pending = lines.pop();
+          lines.forEach(line);
+        } catch { broken = true; }
+      });
+      child.stdout.on('error',()=>{ broken = true; });
+      child.on('error',()=>{ broken = true; });
+      // Wait for close even on protocol failure: the worker may still be writing.
+      child.on('close',code=>{
+        try { if (!broken) line(pending + decoder.end()); } catch { broken = true; }
+        if (code !== 0 || broken || !result) reject(new Error('Recovery worker unavailable'));
+        else resolve(result);
+      });
+    });
+  } finally {
+    await fs.promises.unlink(file).catch(()=>{});
+    await fs.promises.rmdir(dir).catch(()=>{});
+  }
+}
+
+async function identifyRecoveryDirectory(folder) {
+  // Reopen each component without following links, using the same native
+  // identity representation as the handles held during recovery.
+  const result = await recoveryWorker({action:'identify',folder});
+  return result.error ? null : result.identity;
+}
+
+// This is a picker hint only. Never resolve a saved path or require setup to recover.
+async function recoveryDriveHint() {
+  try {
+    const config = readJson(dataPaths().configPath);
+    if (getBackupFormat(config) !== 2) return;
+    const {driveLetter,volumeUniqueId,selectedPath} = normalizeBackupDestination(config.destination);
+    if (!volumeUniqueId || typeof driveLetter !== 'string' || !/^[a-z]:?$/i.test(driveLetter)) return;
+    const driveRoot = driveLetter[0].toUpperCase() + ':\\';
+    if (selectedPath && path.win32.parse(selectedPath).root.toUpperCase() !== driveRoot) return;
+    const volume = await recoveryWorker({action:'volume',driveRoot});
+    if (!volume.error && volume.volumeId?.toLowerCase() === volumeUniqueId.toLowerCase()) return driveRoot;
+  } catch { /* No readable matching volume; let the customer choose without a hint. */ }
+}
+
+const recovery = require('./recovery-service').createRecoveryService({
+  originalContext: () => {
+    const {configPath,userDataDir} = dataPaths();
+    return {configPath,identityPath:path.join(userDataDir,'incremental-computer-id.json')};
+  },
+  worker: recoveryWorker,
+  queue: action => withMainBackupOperation(()=>isQuitting ? {ok:false,code:'busy'} : action()),
+  identify: identifyRecoveryDirectory,
+  open: async folder => {
+    if (await shell.openPath(folder)) throw new Error('Cannot open folder');
+  },
+  pick: async drive => {
+    const options = {properties:['openDirectory'],title:drive ?
+      'Select the backup drive itself (for example E:\\)' : 'Choose a local folder for Recovered files'};
+    const hint = drive && await recoveryDriveHint();
+    if (hint) options.defaultPath = hint;
+    const selection = await dialog.showOpenDialog(mainWindow,options);
+    return selection.canceled ? null : selection.filePaths[0];
+  },
+  progress: (sender,payload)=>{
+    if (!sender.isDestroyed()) sender.send('recovery:progress',payload);
+  }
+});
+
+for (const method of ['choose','list','review','run','cancel','open']) {
+  ipcMain.handle('recovery:'+method, (event,...args)=>{
+    const sender = event.sender;
+    if (process.platform !== 'win32' || !sender || sender !== mainWindow?.webContents ||
+        sender.isDestroyed() || !event.senderFrame || event.senderFrame !== sender.mainFrame ||
+        event.senderFrame.url !== require('url').pathToFileURL(path.join(APP_ROOT,'index.html')).href ||
+        args.length !== (method === 'choose' ? 0 : 1)) return {ok:false,code:'invalid'};
+    return recovery.invoke(sender,method,args[0]);
+  });
+}
+
+let healthRevision = 0;
+function displayHealth(config, summary, projection) {
+  healthRevision++;
+  const checked = projection?.lastAttempt?.outcome === 'verified-unchanged' ? publicProjection(projection) : null;
+  trayHealth = {selection:traySelection(config), summary, checked};
+  updateTrayStatus();
+  return summary;
+}
+
+async function dashboardHealth(config, status, projection) {
+  if (getBackupFormat(config) !== 2) return summarizeProtectionForTray(config, status);
+  const revision = ++healthRevision;
+  const summary = await backupController.getHealth(projection);
+  if (revision === healthRevision) displayHealth(config, summary, projection);
+  return summary;
+}
+
+function publicProjection({lastClean, lastAttempt, timingHistory, verificationHistory, ...projection}) {
+  if (!lastAttempt) return { ...projection, lastAttempt };
+  const { baseline, scheduledBinding, ...attempt } = lastAttempt;
+  if (attempt.outcome === 'verified-unchanged') {
+    attempt.currentManifestId = baseline?.currentManifestId;
+    attempt.computerId = baseline?.computerId;
+  }
+  return { ...projection, lastAttempt:attempt };
+}
+
+async function appStateWithBackup(projection) {
+  const { config, status, inspectedDestinations } = readReconciledState();
+  if (projection?.catalog && projection.catalog.destinationId !== config.destination.id) {
+    return appStateWithBackup(await backupService.getState());
+  }
+  const health = await dashboardHealth(config, status, projection);
+  return { config, status:publicStatus(status), health, meta: appMeta(), driveInsights: buildDriveInsights(config, inspectedDestinations), ...publicProjection(projection) };
+}
+
+function watchDriveChanges(window) {
+  if (process.platform !== "win32") return;
+  let pending;
+  // WM_DEVICECHANGE: arrival, completed removal, or device tree change.
+  // Coalesce bursts and wait for any active backup to release its catalog.
+  window.hookWindowMessage(0x0219, param => {
+    if (![0x8000, 0x8004, 0x0007].includes(param.readUInt32LE(0))) return;
+    clearTimeout(pending);
+    pending = setTimeout(() => mainBackupQueue.then(() => {
+      if (!window.isDestroyed()) window.webContents.send("status:changed", { driveChanged: true });
+    }), 800);
+  });
+}
+
 function createWindow() {
   writeLauncherLog("Creating main window.");
   const window = new BrowserWindow({
@@ -1960,6 +2184,12 @@ function createWindow() {
     }
   });
   mainWindow = window;
+  const owner = window.webContents;
+  watchApplicationOwner(window);
+  owner.on('did-start-navigation',()=>recovery.invalidate(owner));
+  owner.on('render-process-gone',()=>recovery.invalidate(owner));
+  owner.once('destroyed',()=>recovery.invalidate(owner));
+  watchDriveChanges(window);
 
   const indexPath = path.join(APP_ROOT, "index.html");
   writeLauncherLog(`Window preload path: ${path.join(APP_ROOT, "preload.js")}`);
@@ -2100,6 +2330,8 @@ function configureAutoUpdates(configOverride = null) {
   const channelChanged = currentUpdateChannel !== desiredChannel;
   currentUpdateChannel = desiredChannel;
   autoUpdater.channel = desiredChannel;
+  // electron-updater re-enables downgrades whenever channel is assigned.
+  autoUpdater.allowDowngrade = false;
   autoUpdater.allowPrerelease = desiredChannel === "beta";
 
   if (channelChanged || !updateStatus.supported) {
@@ -2232,24 +2464,42 @@ app.on("child-process-gone", (_event, details) => {
   writeLauncherLog(`Child process gone. type=${details.type} reason=${details.reason} exitCode=${details.exitCode}`);
 });
 
-app.on("before-quit", () => {
+app.on("before-quit", event => {
+  applicationScan.cancel();
+  if (recovery.isCopying()) {
+    event.preventDefault();
+    isQuitting = false;
+    return;
+  }
   isQuitting = true;
 });
 
-app.whenReady().then(() => {
-  writeLauncherLog("App whenReady resolved. Initializing data and window.");
-  ensureDataFiles();
-  createWindow();
-  startStatusWatcher();
-
-  app.on("activate", () => {
-    writeLauncherLog("App activate event fired.");
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+const healthRuntime = startHealthRuntime({
+  app, powerMonitor, argv: process.argv,
+  deferExit: alerts.deferExit,
+  registerActivation: alerts.registerActivation,
+  open() {
+    if (!mainWindow) ensureDataFiles();
+    showMainWindow();
+    startStatusWatcher();
+  },
+  tick(reason) {
+    if (app.isPackaged && process.platform === 'win32') {
+      return withMainBackupOperation(async () => {
+        if (isQuitting) return;
+        const summary = await backupController.tick(reason);
+        if (summary.enabled || summary.checkFailed) {
+          writeLauncherLog(`Backup check (${reason}): ${summary.checkFailed ? 'unavailable' : summary.missed ? 'missed' : 'checked'}; due=${summary.dueAt}; last verified=${summary.lastSuccessAt}; issues=${summary.issues.join(',')}`);
+        }
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          displayHealth(readJson(dataPaths().configPath), summary);
+          mainWindow.webContents.send('status:changed', {healthChanged:true});
+        }
+        return summary;
+      });
     }
-  });
-}).catch((error) => {
-  writeLauncherLog(`App whenReady rejected: ${error.stack || error.message}`);
+  },
+  onError: error => writeLauncherLog(`Health check unavailable: ${error.message}`)
 });
 
 setTimeout(() => {
@@ -2260,7 +2510,7 @@ setTimeout(() => {
 
 process.on("uncaughtException", (error) => {
   writeLauncherLog(`Uncaught exception: ${error.stack || error.message}`);
-  if (app.isReady()) {
+  if (app.isReady() && healthRuntime.interactive) {
     dialog.showErrorBox("DataSafe", error.message);
   }
 });
@@ -2276,35 +2526,107 @@ app.on("window-all-closed", () => {
   }
 });
 
-ipcMain.handle("state:get", () => {
-  const { config, status, inspectedDestinations } = readReconciledState({ writeChanges: true });
+function replacementHandler(channel, action, failure) {
+  ipcMain.handle("replacement:" + channel, (_event, request) => withMainBackupOperation(async () => {
+    try {
+      const config = readJson(dataPaths().configPath);
+      if (getBackupFormat(config) !== 2) throw Error();
+      return await action(request, config);
+    } catch {
+      throw Error(failure);
+    }
+  }));
+}
+
+replacementHandler("preview", letter => {
+  if (typeof letter !== "string" || !/^[a-z]$/i.test(letter)) throw Error();
+  return backupService.previewReplacement(letter);
+}, "Check the drive and try again.");
+replacementHandler("confirm", async ({reviewId, confirmedDestination, confirmedLimitations}) => {
+  if (typeof reviewId !== "string" || !reviewId || confirmedDestination !== true || confirmedLimitations !== true) throw Error();
+  return appStateWithBackup(await backupController.confirmReplacement(reviewId));
+}, "Check the drive and review your choices again.");
+replacementHandler("known", async ({knownId, letter}) => {
+  if (typeof knownId !== "string" || !knownId || typeof letter !== "string" || !/^[a-z]$/i.test(letter)) throw Error();
+  return appStateWithBackup(await backupService.selectKnownReplacement(knownId, letter));
+}, "Check the drive and review the remembered backup again.");
+replacementHandler("schedule", () => backupController.reviewReplacementSchedule(),
+  "Review your drive and complete a verified manual backup.");
+replacementHandler("resolve", async ({reviewId, choice, schedule}, config) => {
+  if (typeof reviewId !== "string" || !reviewId || !["reuse","edit","off"].includes(choice) ||
+      (choice === "edit" ? typeof schedule?.reminders !== "boolean" : schedule !== undefined)) throw Error();
+  return displayHealth(config, await backupController.resolveReplacement(reviewId, choice, schedule));
+}, "Review your schedule again. If the Windows task cannot be verified, get help.");
+
+function healthHandler(channel, action, failure) {
+  ipcMain.handle(channel, (_event, request) => withMainBackupOperation(async () => {
+    try {
+      const config = readJson(dataPaths().configPath);
+      if (getBackupFormat(config) !== 2) throw Error();
+      const result = await action(request);
+      return channel === 'health:review' ? result : displayHealth(config, result);
+    } catch {
+      throw Error(failure);
+    }
+  }));
+}
+
+healthHandler('health:get', () => backupController.getHealth(), 'Could not check backup health.');
+healthHandler('health:review', async () => {
+  const {reviewId, jobs, destination} = await backupController.review();
+  return {reviewId, drive: `${destination.driveLetter || '?'}: ${destination.label || ''}`.trim(),
+    sources:jobs.map(job => String(job.path || job.name || 'Unnamed item'))};
+}, 'Connect your selected drive and complete a verified manual backup before setup.');
+healthHandler('health:enable', ({reviewId, schedule}) => {
+  if (typeof reviewId !== 'string' || typeof schedule?.reminders !== 'boolean') throw Error();
+  return backupController.enable(reviewId, schedule);
+}, 'Could not confirm setup. Review your choices and check the Windows task.');
+healthHandler('health:disable', () => backupController.disable(),
+  'Could not verify removal of the Windows task. Check Settings and get help.');
+
+ipcMain.handle("display:offsets", async (_event, times) => {
+  if (process.platform !== "win32" || !Array.isArray(times) || !times.length || times.length > 128) return {};
+  const batch = [...new Set(times)];
+  if (!batch.every(ms => Number.isSafeInteger(ms) && ms >= -62135596800000 && ms <= 253402300799999)) return {};
+  const result = await runPowerShell("manage-health-task.ps1",
+    ["-Action", "DisplayOffsets", "-EpochMs", batch.join(",")], { timeout: 5000, onProgress: () => {} });
+  if (!result.ok || !result.data || typeof result.data !== "object" || Array.isArray(result.data)) return {};
+  const offsets = {};
+  for (const ms of batch) {
+    const minutes = result.data[ms];
+    if (Number.isInteger(minutes) && Math.abs(minutes) <= 840) offsets[ms] = minutes;
+  }
+  return offsets;
+});
+
+ipcMain.handle("state:get", async () => {
+  // Reopening mid-backup must neither wait for the worker nor rewrite its inputs.
+  const { config, status } = readReconciledState({ writeChanges: !mainBackupBusy });
   configureAutoUpdates(config);
   lastExternalStatusSignature = statusSignature(status);
   updateTrayStatus({ notify: true });
-  return {
-    config,
-    status,
-    meta: appMeta(),
-    driveInsights: buildDriveInsights(config, inspectedDestinations)
-  };
+  return appStateWithBackup(await backupService.getState());
 });
 
-ipcMain.handle("config:save", async (_event, config) => {
+ipcMain.handle("config:save", (_event, config) => withMainBackupOperation(async () => {
   const { configPath, statusPath } = dataPaths();
   const previousConfig = normalizeConfigForMain(readJson(configPath));
   const previousStatus = readJson(statusPath);
-  let normalizedConfig = normalizeConfigForMain(config);
+  if (!Object.hasOwn(previousStatus,'legacyDestinationId')) {
+    writeJson(statusPath, reconcileStatusWithDisk(previousConfig, previousStatus));
+  }
+  const projection = await backupService.saveConfig(config);
+  let normalizedConfig = normalizeConfigForMain(readJson(configPath));
   const syncedDestinations = syncKnownDestinationsInConfig(normalizedConfig);
   normalizedConfig = syncedDestinations.config;
   writeJson(configPath, normalizedConfig);
   configureAutoUpdates(normalizedConfig);
-  let status = previousStatus;
   let automation = null;
 
-  if (automationSettingsChanged(previousConfig, normalizedConfig)) {
+  if (getBackupFormat(previousConfig) === 1 && getBackupFormat(normalizedConfig) === 1 && automationSettingsChanged(previousConfig, normalizedConfig)) {
     const automationEnabled = Boolean(normalizedConfig?.schedule?.enabled || normalizedConfig?.reminders?.enabled);
     const result = await runPowerShell("install-scheduled-backup.ps1");
-    status = mergeStatus({
+    mergeStatus({
       automation: {
         installedAt: result.ok
           ? (automationEnabled ? new Date().toISOString() : null)
@@ -2318,15 +2640,24 @@ ipcMain.handle("config:save", async (_event, config) => {
     };
   }
 
+  const savedStatus = readJson(statusPath);
+  const status = reconcileStatusWithDisk(normalizedConfig, savedStatus);
+  if (statusSignature(savedStatus) !== statusSignature(status)) writeJson(statusPath, status);
   updateTrayStatus({ notify: true });
   return {
     config: normalizedConfig,
-    status,
+    status: publicStatus(status),
     meta: appMeta(),
     automation,
-    driveInsights: buildDriveInsights(normalizedConfig, syncedDestinations.inspected)
+    driveInsights: buildDriveInsights(normalizedConfig, syncedDestinations.inspected),
+    health: await dashboardHealth(normalizedConfig, status, projection),
+    ...publicProjection(projection)
   };
-});
+}));
+
+ipcMain.handle('beta:enroll-incremental', (_event, request) => withMainBackupOperation(async () => appStateWithBackup(await backupService.enrollIncrementalTest(request))));
+ipcMain.handle('backups:refresh', async () => appStateWithBackup(await backupService.getState({ refresh: true })));
+ipcMain.handle('backups:open-location', (_event, request) => backupService.openLocation(request));
 
 ipcMain.handle("job:pick-path", async (_event, type) => {
   const properties = type === "file" ? ["openFile"] : ["openDirectory"];
@@ -2443,6 +2774,12 @@ ipcMain.handle("storage:analyze", async () => {
 });
 
 function restoreArguments(payload = {}, action = "restore") {
+  assertLegacyAction();
+  const config = readJson(dataPaths().configPath);
+  if ((payload.destinationId && payload.destinationId !== config.destination.id) ||
+      (Object.hasOwn(payload, 'backupFormatVersion') && payload.backupFormatVersion !== 1) || payload.locationId || payload.computerId) {
+    throw new Error('Restore destination must be the selected legacy catalog.');
+  }
   const snapshotName = String(payload.snapshotName || "").trim();
   const jobId = String(payload.jobId || "").trim();
   const mode = payload.mode === "alternate" ? "alternate" : "original";
@@ -2450,6 +2787,10 @@ function restoreArguments(payload = {}, action = "restore") {
 
   if (!snapshotName || !jobId) {
     throw new Error("Choose both a snapshot and a backup item before restoring.");
+  }
+  const snapshot = inspectSnapshots(config).snapshots.find(entry => entry.name === snapshotName);
+  if (!snapshot || !(snapshot.manifest?.jobs || []).some(job => job.id === jobId)) {
+    throw new Error('Choose a backup item from the current validated legacy snapshot catalog.');
   }
 
   if (mode === "alternate" && !targetPath) {
@@ -2479,7 +2820,8 @@ function restoreArguments(payload = {}, action = "restore") {
   };
 }
 
-ipcMain.handle("restore:plan", async (_event, payload = {}) => {
+ipcMain.handle("restore:plan", (_event, payload = {}) => withMainBackupOperation(async () => {
+  assertLegacyAction();
   const request = restoreArguments(payload, "plan");
   writeLauncherLog(`IPC restore:plan received. snapshot=${request.snapshotName} job=${request.jobId} mode=${request.mode}`);
   writeRuntimeLog(`Restore plan requested. snapshot=${request.snapshotName} job=${request.jobId} mode=${request.mode}`);
@@ -2494,9 +2836,10 @@ ipcMain.handle("restore:plan", async (_event, payload = {}) => {
     plan: result.data || null,
     meta: appMeta()
   };
-});
+}));
 
-ipcMain.handle("restore:run", async (_event, payload = {}) => {
+ipcMain.handle("restore:run", (_event, payload = {}) => withMainBackupOperation(async () => {
+  assertLegacyAction();
   const request = restoreArguments(payload, "restore");
 
   writeLauncherLog(`IPC restore:run received. snapshot=${request.snapshotName} job=${request.jobId} mode=${request.mode}`);
@@ -2536,9 +2879,18 @@ ipcMain.handle("restore:run", async (_event, payload = {}) => {
     restore: result.data || null,
     meta: appMeta()
   };
-});
+}));
 
-ipcMain.handle("backup:run", async (_event, options = {}) => {
+ipcMain.handle("backup:run", (_event, options = {}) => withMainBackupOperation(async () => {
+  if (getBackupFormat(readJson(dataPaths().configPath)) === 2) {
+    return measureOperation(async () => {
+      const projection = await backupService.runBackup({ allowNewDestination: options?.allowNewDestination === true || options?.forceNewDestination === true });
+      const start = Date.now();
+      const response = await appStateWithBackup(projection);
+      recordBackupMetrics({ uiCompletionMs:Date.now() - start });
+      return response;
+    });
+  }
   writeLauncherLog("IPC backup:run received.");
   writeRuntimeLog("Backup run requested.");
   const { configPath, statusPath } = dataPaths();
@@ -2629,37 +2981,95 @@ ipcMain.handle("backup:run", async (_event, options = {}) => {
   const status = mergeStatus(statusPatch);
   updateTrayStatus({ notify: true });
   return {
-    status,
+    status: publicStatus(status),
+    health: summarizeProtectionForTray(updatedConfig, status),
     meta: appMeta(),
     driveInsights: buildDriveInsights(updatedConfig, inspectKnownDestinations(updatedConfig))
   };
-});
+}));
 
-ipcMain.handle("cloud:check", async () => {
-  writeLauncherLog("IPC cloud:check received.");
-  writeRuntimeLog("Cloud sync check requested.");
-  const result = await runPowerShell("check-cloud-health.ps1");
-  writeLauncherLog(`IPC cloud:check completed. ok=${result.ok} message=${result.message}`);
-  writeRuntimeLog(`Cloud sync check completed. ok=${result.ok} message=${result.message}`);
-  const { statusPath } = dataPaths();
-  const previousCloud = readJson(statusPath).cloud || {};
-  const status = mergeStatus({
-    cloud: {
-      ...previousCloud,
-      checkedAt: new Date().toISOString(),
-      level: result.ok ? (previousCloud.level || "info") : "error",
-      summary: result.message || (result.ok ? "Cloud configuration check completed." : "Cloud configuration check could not run."),
-      verificationScope: result.ok ? (previousCloud.verificationScope || "local-configuration") : "local-configuration"
-    }
-  });
-  updateTrayStatus({ notify: true });
+function checkedOneDrive(data, requestId, startedAt = 0) {
+  if (typeof data?.checkedAt !== "string" || typeof requestId !== "string") return null;
+  const time = Date.parse(data?.checkedAt);
+  const locations = ["inside", "outside", "unknown"];
+  if (data?.outcome !== "checked" || data.requestId !== requestId ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(requestId) ||
+      data.provider !== "OneDrive" || data.verificationScope !== "local-configuration" ||
+      !Number.isFinite(time) || new Date(time).toISOString() !== data.checkedAt ||
+      time < startedAt || time > Date.now() ||
+      !["machine", "user", "absent"].includes(data.installation) ||
+      typeof data.accountConfigured !== "boolean" || typeof data.running !== "boolean" ||
+      !locations.includes(data.desktop) || !locations.includes(data.documents)) return null;
+
+  const { outcome, provider, verificationScope, checkedAt, installation,
+    accountConfigured, running, desktop, documents } = data;
+  const ready = installation !== "absent" && accountConfigured && running &&
+    desktop === "inside" && documents === "inside";
   return {
-    status,
-    meta: appMeta()
+    outcome, requestId, provider, verificationScope, checkedAt, installation,
+    accountConfigured, running, desktop, documents,
+    level: ready ? "info" : "warning",
+    summary: ready ? "OneDrive is running. Desktop and Documents are in OneDrive." : "Check OneDrive setup on this PC.",
+    recommendations: ["Select the OneDrive cloud icon near the Windows clock to check upload progress."]
   };
-});
+}
 
-ipcMain.handle("automation:install", async () => {
+// Keep this read-only protocol out of the generic launcher's diagnostic logs,
+// progress channel, preview simulation and last-result-wins parsing.
+function probeOneDrive() {
+  if (process.platform !== "win32") return null;
+  const requestId = crypto.randomUUID();
+  const startedAt = Date.now();
+  const { configPath, statusPath } = dataPaths();
+  const exe = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return new Promise(resolve => {
+    const child = spawn(exe, [
+      "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+      "-File", path.join(WINDOWS_DIR, "check-cloud-health.ps1"),
+      "-ConfigPath", configPath, "-StatusPath", statusPath, "-InteractiveCheck", "-RequestId", requestId
+    ], { cwd: SHELL_WORK_DIR, windowsHide: true, timeout: 30000 });
+    let stdout = "";
+    let invalid = false;
+    child.on("error", () => resolve(null));
+    child.stderr.on("data", chunk => { if (chunk.length) invalid = true; });
+    child.stdout.on("data", chunk => {
+      if (stdout.length + chunk.length > 4096) invalid = true;
+      if (!invalid) stdout += chunk.toString();
+    });
+    child.on("close", code => {
+      const match = /^__OB_RESULT__:(.+)$/.exec(stdout.trim());
+      if (invalid || code !== 0 || !match) return resolve(null);
+      try {
+        const data = JSON.parse(match[1]);
+        resolve(Object.keys(data).length === 10 ? checkedOneDrive(data, requestId, startedAt) : null);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+
+ipcMain.handle("cloud:check", () => withMainBackupOperation(async () => {
+  let cloud;
+  try { cloud = await probeOneDrive(); } catch { cloud = null; }
+  if (!cloud) {
+    const prior = readJson(dataPaths().statusPath).cloud;
+    const previous = prior?.outcome === "failed" ? prior.previous : prior;
+    cloud = {
+      outcome: "failed",
+      previous: checkedOneDrive(previous, previous?.requestId),
+      level: "error",
+      summary: "OneDrive setup could not be checked.",
+      recommendations: ["Try again or get help."]
+    };
+  }
+  const status = mergeStatus({ cloud });
+  updateTrayStatus({ notify: true });
+  return { status: publicStatus(status), meta: appMeta() };
+}));
+
+ipcMain.handle("automation:install", () => withMainBackupOperation(async () => {
+  assertLegacyAction();
   writeLauncherLog("IPC automation:install received.");
   writeRuntimeLog("Automation install requested.");
   const result = await runPowerShell("install-scheduled-backup.ps1");
@@ -2675,10 +3085,10 @@ ipcMain.handle("automation:install", async () => {
   return {
     ok: result.ok,
     message: result.message,
-    status,
+    status: publicStatus(status),
     meta: appMeta()
   };
-});
+}));
 
 ipcMain.handle("updates:check", async (_event, configOverride = null) => {
   configureAutoUpdates(configOverride);
@@ -2752,6 +3162,7 @@ ipcMain.handle("updates:download", async () => {
 });
 
 ipcMain.handle("updates:install", async () => {
+  if (recovery.isCopying()) return {ok:false,message:'Wait for recovery to finish.'};
   configureAutoUpdates();
 
   if (!updateStatus.supported || !autoUpdater || !updateStatus.downloaded) {
@@ -2770,7 +3181,7 @@ ipcMain.handle("updates:install", async () => {
   publishUpdateStatus();
 
   setTimeout(() => {
-    autoUpdater.quitAndInstall(false, true);
+    if (!recovery.isCopying()) autoUpdater.quitAndInstall(false, true);
   }, 200);
 
   return {
@@ -2795,84 +3206,52 @@ ipcMain.handle("updates:open-releases", async () => {
   }
 });
 
-ipcMain.handle("support:open-email", async () => {
+const customerCare = createCustomerCare({
+  readSupport: () => readJson(dataPaths().configPath).support,
+  hasMail: () => Boolean(app.getApplicationNameForProtocol('mailto:')),
+  openExternal: url => shell.openExternal(url)
+});
+
+async function supportState() {
+  const config = readJson(dataPaths().configPath);
+  const status = readJson(dataPaths().statusPath);
+  const incremental = getBackupFormat(config) === 2;
+  const projection = incremental ? await backupService.getState() : {};
+  const catalog = projection.catalog;
+  if (catalog && catalog.destinationId !== config.destination.id) return {};
+  const health = incremental ? await backupController.getHealth(projection) : {
+    ...summarizeProtectionForTray(config, status), enabled:config.schedule?.enabled === true, schedule:config.schedule
+  };
+  const attempt = incremental ? projection.lastAttempt : {outcome:status.lastBackupResult};
+  const connected = incremental
+    ? catalog?.connection === 'connected' && catalog.volumeMatch === true && !catalog.lastKnown
+    : status.destinationStatus === 'Connected';
+  const drive = health.issues.find(issue => ['offline','wrong-drive'].includes(issue)) || (connected ? 'connected' : 'unknown');
+  let freeBytes;
+  const root = resolveDestinationRoot(config.destination);
+  if (drive === 'connected' && /^[a-z]:\\$/i.test(root)) {
+    try {
+      const stats = await fs.promises.statfs(root);
+      freeBytes = stats.bavail * stats.bsize;
+    } catch { /* Show unknown rather than guessing. */ }
+  }
+  return {health, attempt, drive, freeBytes};
+}
+
+let supportRevision = 0;
+ipcMain.handle('support:prepare', async () => {
+  const revision = ++supportRevision;
   try {
-    const { configPath, statusPath, userDataDir } = dataPaths();
-    const config = normalizeConfigForMain(readJson(configPath));
-    const status = reconcileStatusWithDisk(config, readJson(statusPath));
-    const supportBundle = buildSupportBundle(config, status);
-    const support = supportContact(config);
-    const channel = sanitizeUpdateChannel(config?.updates?.channel, app.getVersion());
-
-    const subject = encodeURIComponent(`DataSafe Feature Request / Bug Report (${app.getVersion()})`);
-    const body = encodeURIComponent([
-      `Hi ${support.name || "Support Team"},`,
-      "",
-      "Please describe the feature request or bug below:",
-      "",
-      "What happened:",
-      "",
-      "What you expected:",
-      "",
-      "Steps to reproduce (if applicable):",
-      "",
-      "Please attach these files from the logs folder if possible:",
-      `- ${path.basename(supportBundle.bundlePath)}`,
-      `- ${path.basename(supportBundle.runtimePath)}`,
-      `- ${path.basename(supportBundle.launcherPath)}`,
-      "",
-      `App version: ${app.getVersion()}`,
-      `Update channel: ${channel}`,
-      `Logs folder: ${userDataDir}`,
-      `Support phone: ${support.phone || "Not configured"}`,
-      "",
-      "The app has already created a support summary file in that folder to make this easier.",
-      ""
-    ].join("\n"));
-
-    await shell.openPath(userDataDir);
-    const mailClient = support.email && process.platform === "win32"
-      ? app.getApplicationNameForProtocol("mailto:") || ""
-      : support.email
-        ? "default-mail-client"
-        : "";
-
-    if (support.email && mailClient) {
-      await shell.openExternal(`mailto:${support.email}?subject=${subject}&body=${body}`);
-      return {
-        ok: true,
-        message: `Prepared a support email for ${support.name || "your support team"} and opened the logs folder. Please attach ${path.basename(supportBundle.bundlePath)} plus any relevant log files from ${userDataDir}.`
-      };
-    }
-
-    if (support.contactUrl) {
-      await shell.openExternal(support.contactUrl);
-      return {
-        ok: true,
-        message: `Opened the support link for ${support.name || "your support team"} and the logs folder. If needed, copy the details from ${path.basename(supportBundle.bundlePath)} into the web contact form and attach the log files from ${userDataDir}.`
-      };
-    }
-
-    return {
-      ok: true,
-      message: `Opened the logs folder and prepared ${path.basename(supportBundle.bundlePath)}. Email ${support.email || "your support team"}${support.phone ? ` or call ${support.phone}` : ""} and include your app version plus the files from ${userDataDir}.`
-    };
-  } catch (error) {
-    const config = (() => {
-      try {
-        const { configPath } = dataPaths();
-        return normalizeConfigForMain(readJson(configPath));
-      } catch (_innerError) {
-        return normalizeConfigForMain({});
-      }
-    })();
-    const support = supportContact(config);
-    return {
-      ok: false,
-      message: `Could not prepare the support request automatically. Please contact ${support.name || "your support team"}${support.email ? ` at ${support.email}` : ""}${support.phone ? ` or ${support.phone}` : ""}${support.contactUrl ? `, or use ${support.contactUrl}` : ""}, and include your app version plus the files from the logs folder. ${error.message}`
-    };
+    const state = await supportState().catch(() => ({}));
+    if (revision !== supportRevision) throw Error();
+    return customerCare.prepareSupport({...state, version:app.getVersion(), windows:os.release()});
+  } catch {
+    throw Error('Could not prepare support details.');
   }
 });
+ipcMain.handle('support:cancel', (_event,id) => customerCare.cancelSupport(id));
+ipcMain.handle('support:draft', (_event,id) => customerCare.openDraft(id));
+ipcMain.handle('support:contact', (_event,id) => customerCare.openContact(id));
 
 ipcMain.handle("logs:open-folder", async () => {
   const { userDataDir } = dataPaths();
@@ -2896,27 +3275,19 @@ ipcMain.handle("logs:open-folder", async () => {
 });
 
 ipcMain.handle("cloud:open-onedrive", async () => {
-  const oneDriveExe = path.join(process.env.LOCALAPPDATA || "", "Microsoft", "OneDrive", "OneDrive.exe");
-  const oneDriveFolder = path.join(process.env.USERPROFILE || "", "OneDrive");
-
-  if (oneDriveExe && fs.existsSync(oneDriveExe)) {
-    const result = await shell.openPath(oneDriveExe);
-    return {
-      ok: result === "",
-      message: result || "OneDrive opened."
-    };
+  const unavailable = { ok: false, message: "Could not open OneDrive. Try the Windows Start menu or get help." };
+  if (process.platform !== "win32") return unavailable;
+  for (const key of ["LOCALAPPDATA", "ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]) {
+    const base = process.env[key];
+    if (!base || !/^[a-z]:[\\/]/i.test(base)) continue;
+    const folder = key === "LOCALAPPDATA" ? path.join("Microsoft", "OneDrive") : "Microsoft OneDrive";
+    const exe = path.join(base, folder, "OneDrive.exe");
+    try {
+      if (!fs.statSync(exe, { throwIfNoEntry: false })?.isFile()) continue;
+      return await shell.openPath(exe) === "" ? { ok: true, message: "OneDrive opened." } : unavailable;
+    } catch {
+      return unavailable;
+    }
   }
-
-  if (oneDriveFolder && fs.existsSync(oneDriveFolder)) {
-    const result = await shell.openPath(oneDriveFolder);
-    return {
-      ok: result === "",
-      message: result || "Opened the OneDrive folder."
-    };
-  }
-
-  return {
-    ok: false,
-    message: "OneDrive is not installed or no local OneDrive folder was found."
-  };
+  return unavailable;
 });

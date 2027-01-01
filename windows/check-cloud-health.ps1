@@ -1,9 +1,15 @@
+[CmdletBinding(DefaultParameterSetName='Background')]
 param(
   [Parameter(Mandatory = $true)]
   [string]$ConfigPath,
   [Parameter(Mandatory = $true)]
   [string]$StatusPath,
-  [switch]$Notify
+  [Parameter(ParameterSetName='Background')]
+  [switch]$Notify,
+  [Parameter(ParameterSetName='Interactive',Mandatory=$true)]
+  [switch]$InteractiveCheck,
+  [Parameter(ParameterSetName='Interactive',Mandatory=$true)]
+  [guid]$RequestId
 )
 
 Set-StrictMode -Version Latest
@@ -26,12 +32,7 @@ function Add-Recommendation([System.Collections.Generic.List[string]]$Recommenda
 }
 
 function Show-CloudWarning([string]$Message) {
-  try {
-    $shell = New-Object -ComObject WScript.Shell
-    $shell.Popup($Message, 20, "DataSafe Cloud Configuration Needs Attention", 48) | Out-Null
-  } catch {
-    # Scheduled-task history retains the warning when an interactive popup is unavailable.
-  }
+  Write-Warning $Message
 }
 
 function Test-ExistingPath([string]$Path) {
@@ -112,30 +113,45 @@ function Get-OneDriveAccounts {
       Email = $email
       DisplayName = $displayName
       Folder = $folder
-      FolderExists = Test-ExistingPath $folder
+      HasIdentity = (![string]::IsNullOrWhiteSpace($email) -or ![string]::IsNullOrWhiteSpace($cid))
     })
   }
 
-  return @($accounts)
+  # Explicit conversion avoids Windows PowerShell 5.1's List[object] array binder bug.
+  return $accounts.ToArray()
+}
+
+function Get-SetupDriveType([string]$Root) {
+  return [IO.DriveInfo]::new($Root).DriveType
+}
+
+function Get-LocalDirectory([string]$Path) {
+  $expanded = [Environment]::ExpandEnvironmentVariables($Path)
+  if ($expanded -notmatch '^[A-Za-z]:[\\/]') { return '' }
+  try {
+    # A drive letter may point at a network share. Reject it before any path I/O.
+    $driveType = Get-SetupDriveType ([IO.Path]::GetPathRoot($expanded))
+    if ($driveType -notin @('Fixed','Removable','Ram')) { return '' }
+    $full = [IO.Path]::GetFullPath($expanded).TrimEnd('\')
+    if (($full.Length -gt 2) -and ([IO.Directory]::Exists($full))) { return $full }
+  } catch { return '' }
+  return ''
 }
 
 function Get-OneDriveSyncRoots($Accounts) {
-  $roots = New-Object System.Collections.Generic.List[string]
+  $roots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
   foreach ($envName in @("OneDrive", "OneDriveConsumer", "OneDriveCommercial")) {
-    $value = [Environment]::GetEnvironmentVariable($envName, "User")
-    if (Test-ExistingPath $value -and -not $roots.Contains($value)) {
-      $roots.Add($value)
-    }
+    $value = Get-LocalDirectory (Get-RegistryValue 'HKCU:\Environment' $envName)
+    if ($value) { [void]$roots.Add($value) }
   }
 
   foreach ($account in @($Accounts)) {
-    if (Test-ExistingPath $account.Folder -and -not $roots.Contains($account.Folder)) {
-      $roots.Add($account.Folder)
-    }
+    $folder = Get-LocalDirectory $account.Folder
+    if ($folder) { [void]$roots.Add($folder) }
   }
 
-  return @($roots)
+  return $roots
 }
 
 function Get-KnownFolderPath([string]$RegistryName, [string]$FallbackFolderName) {
@@ -146,11 +162,11 @@ function Get-KnownFolderPath([string]$RegistryName, [string]$FallbackFolderName)
   }
 
   if ($FallbackFolderName -eq "Documents") {
-    return [Environment]::GetFolderPath("MyDocuments")
+    return [Environment]::GetFolderPath("MyDocuments", "DoNotVerify")
   }
 
   if ($FallbackFolderName -eq "Desktop") {
-    return [Environment]::GetFolderPath("Desktop")
+    return [Environment]::GetFolderPath("Desktop", "DoNotVerify")
   }
 
   if ([string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
@@ -160,6 +176,49 @@ function Get-KnownFolderPath([string]$RegistryName, [string]$FallbackFolderName)
   return Join-Path $env:USERPROFILE $FallbackFolderName
 }
 
+function Get-OneDriveInstallation {
+  $userBase = Get-LocalDirectory $env:LOCALAPPDATA
+  if ($userBase -and [IO.File]::Exists("$userBase\Microsoft\OneDrive\OneDrive.exe")) { return 'user' }
+  foreach ($name in @('ProgramFiles','ProgramW6432','ProgramFiles(x86)')) {
+    $base = Get-LocalDirectory ([Environment]::GetEnvironmentVariable($name))
+    if ($base -and [IO.File]::Exists("$base\Microsoft OneDrive\OneDrive.exe")) { return 'machine' }
+  }
+  return 'absent'
+}
+
+function Get-FolderLocation($Path, $Roots) {
+  $directory = Get-LocalDirectory $Path
+  if (!$directory -or !$Roots.Count) { return 'unknown' }
+  if (Test-PathInsideRoot $directory $Roots) { return 'inside' }
+  return 'outside'
+}
+
+if ($InteractiveCheck) {
+  $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+  $accounts = @(Get-OneDriveAccounts)
+  $roots = @(Get-OneDriveSyncRoots $accounts)
+  $result = [ordered]@{
+    outcome = 'checked'
+    requestId = $RequestId.ToString()
+    provider = 'OneDrive'
+    verificationScope = 'local-configuration'
+    installation = Get-OneDriveInstallation
+    accountConfigured = [bool]($accounts | Where-Object { $_.HasIdentity })
+    running = [bool](Get-Process OneDrive -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId })
+    desktop = Get-FolderLocation (Get-KnownFolderPath 'Desktop' 'Desktop') $roots
+    documents = Get-FolderLocation (Get-KnownFolderPath 'Personal' 'Documents') $roots
+    checkedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture)
+  }
+  Write-Output ('__OB_RESULT__:' + (ConvertTo-Json $result -Compress))
+  return
+}
+
+$config = Read-Json $ConfigPath
+. (Join-Path $PSScriptRoot 'DataSafe.AppIntegration.ps1')
+if (Test-DataSafeManualBetaConfig $config) {
+  Write-DataSafeManualBetaSkipped 'check-cloud-health'
+  return
+}
 $status = Read-Json $StatusPath
 $recommendations = New-Object System.Collections.Generic.List[string]
 $summaryParts = New-Object System.Collections.Generic.List[string]
