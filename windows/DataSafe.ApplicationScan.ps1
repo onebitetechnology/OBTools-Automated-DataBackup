@@ -199,6 +199,20 @@ function Get-DataSafeApplicationInventory {
     $inventory.partial=$true
     [void]$inventory.reasons.Add($Reason)
   }
+  function Skip-Unsafe {
+    Note-Limit unsafe
+    $exception=[InvalidOperationException]::new('Unsafe scan entry')
+    $exception.Data['SafetySkip']=$true
+    throw $exception
+  }
+  function Note-Failure($Exception,$Cloud) {
+    while ($Exception) {
+      if ($Exception.Data['SafetySkip']) { return }
+      if ($Exception -is [UnauthorizedAccessException]) { Note-Limit access; return }
+      $Exception=$Exception.InnerException
+    }
+    if ($Cloud) { Note-Limit cloudUnavailable }
+  }
   function Check-Metadata($Entry,$Registered) {
     if ($null -eq $Entry.State -or $null -eq $Entry.Tag) {
       Note-Limit cloudUnavailable
@@ -214,26 +228,25 @@ function Get-DataSafeApplicationInventory {
     if ($attr -band 0x400) {
       # IO_REPARSE_TAG_CLOUD and CLOUD_1 through CLOUD_F only.
       if (!$Registered -or ($tag -band 4294905855L) -ne 2415919130L) {
-        Note-Limit unsafe
-        throw 'Unsafe tag'
+        Skip-Unsafe
       }
       if (!($state -band 1) -or (($state -band 2) -and !($attr -band 16))) {
         Note-Limit cloudUnavailable
         throw 'Unknown placeholder'
       }
-    } elseif ($tag -or $state) { Note-Limit unsafe; throw 'Inconsistent metadata' }
+    } elseif ($tag -or $state) { Skip-Unsafe }
     return $attr
   }
   function Open-DirectoryHandle($ParentHandle,$Segment,$Registered,$ExpectedId=$null) {
     Use-Budget
-    if ($ParentHandle -and !$ExpectedId) { Note-Limit unsafe; throw 'No directory identity' }
+    if ($ParentHandle -and !$ExpectedId) { Skip-Unsafe }
     if ($Context['OpenDirectory']) { $handle=& $Context.OpenDirectory $ParentHandle $Segment }
     else {
       Initialize-DataSafeDiskDirectory
       $handle=[DataSafeDiskDirectory]::new($ParentHandle,$Segment)
     }
     try {
-      if ($ParentHandle -and $handle.FileId -cne $ExpectedId) { Note-Limit unsafe; throw 'Directory changed' }
+      if ($ParentHandle -and $handle.FileId -cne $ExpectedId) { Skip-Unsafe }
       if (!((Check-Metadata $handle $Registered) -band 16)) { throw 'Not a directory' }
       return $handle
     } catch { $handle.Dispose(); throw }
@@ -270,7 +283,7 @@ function Get-DataSafeApplicationInventory {
         $handlePath=$cursor
       }
       Visit-Directory $Path $App $Kind $Depth $Owner $handle
-    } catch { Assert-Budget; Note-Limit cloudUnavailable; throw }
+    } catch { Assert-Budget; Note-Failure $_.Exception $true; throw }
     finally { foreach ($pinned in $chain) { $pinned.Dispose() } }
   }
 
@@ -350,7 +363,7 @@ function Get-DataSafeApplicationInventory {
       else { $attr=[int][IO.File]::GetAttributes($Path) }
     } catch [IO.FileNotFoundException],[IO.DirectoryNotFoundException] { return }
     # Reparse, offline, recall-on-open, recall-on-data-access.
-    if ($attr -band 0x441400) { Note-Limit unsafe; throw 'Unavailable' }
+    if ($attr -band 0x441400) { Skip-Unsafe }
     return $attr
   }
   function In-Scope($Path) {
@@ -467,6 +480,8 @@ function Get-DataSafeApplicationInventory {
     $directoryIds=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $names=@{}
     $folders=@{}
+    $discover=!$DiskHandle -and !$Owner -and !$App -and $Kind -eq 'search'
+    $deferredFiles=$false
     $failed=$false
     $iterator=$null
     try {
@@ -474,18 +489,32 @@ function Get-DataSafeApplicationInventory {
       if ($DiskHandle) { $iterator=On-DiskIterator $DiskHandle $null }
       else { $iterator=[IO.DirectoryInfo]::new($Dir).EnumerateFileSystemInfos().GetEnumerator() }
       while ($true) {
-        Assert-Budget
+        # Check before every advance, including the final empty one. Avoid
+        # a PowerShell function call per unrelated file on wide searches.
+        if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) {
+          throw [TimeoutException]::new('Scan limit')
+        }
         if (!$iterator.MoveNext()) { break }
         $entry=$iterator.Current
+        # Enumeration already identifies ordinary files. Only markers and
+        # archives need fresh probes before we know this is a profile.
+        if ($discover -and $entry -is [IO.FileInfo] -and
+          $entry.Name -notmatch '^(Bookmarks|Preferences|places\.sqlite|prefs\.js)$|\.pst$' -and
+          !([int]$entry.Attributes -band 0x441410) -and
+          !$cloudBoundaries.Contains($entry.FullName) -and $entry.Name -notmatch $script:invalidScanSegment) {
+          $limits.MaxEntries--
+          $deferredFiles=$true
+          continue
+        }
         if ($DiskHandle) {
-          if ($entry.Name -match '[\\/:]' -or !$entry.Name) { Note-Limit unsafe; throw 'Invalid child' }
+          if ($entry.Name -match '[\\/:]' -or !$entry.Name) { Skip-Unsafe }
           $path=[IO.Path]::Combine($Dir,$entry.Name)
           $entry=[pscustomobject]@{Name=$entry.Name;FullName=$path;Length=$entry.Length
             Extension=[IO.Path]::GetExtension($entry.Name)}
         } else { $path=$entry.FullName }
         if (Is-Pruned $path) { Use-Budget; continue }
         # Ancestors were validated on descent. Only the new segment can be unsafe.
-        if ($entry.Name -match $script:invalidScanSegment) { Use-Budget; $failed=$true; continue }
+        if ($entry.Name -match $script:invalidScanSegment) { Use-Budget; Note-Limit unsafe; $failed=$true; continue }
         try {
           if ($DiskHandle) {
             Use-Budget
@@ -518,13 +547,13 @@ function Get-DataSafeApplicationInventory {
             Set-Incomplete $App bookmarks
           }
           if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
-          if (!$DiskHandle) { Note-Limit access }
+          Note-Failure $_.Exception $DiskHandle
           $failed=$true
         }
       }
     } catch {
       Assert-Budget
-      if ($DiskHandle) { Note-Limit cloudUnavailable } else { Note-Limit access }
+      Note-Failure $_.Exception $DiskHandle
       Set-LocationIncomplete $App $Kind $Owner
       return
     } finally {
@@ -563,6 +592,21 @@ function Get-DataSafeApplicationInventory {
       } elseif ($Owner) { Add-File $file $Owner }
       elseif ($Kind -in 'templates','signatures') { Add-File $file (Add-Item $App $Kind $Dir) }
     }
+    if ($Owner -and $deferredFiles) {
+      # Revalidate the chain and charge a fresh, owned pass only for a
+      # newly discovered profile. Already counted markers/PSTs deduplicate.
+      try {
+        if (!((Check-Path $Dir) -band 16)) { throw 'Changed' }
+        [void]$visited.Remove($Dir)
+        Visit-Directory $Dir $App $Kind $Depth $Owner
+      } catch {
+        Assert-Budget
+        Note-Failure $_.Exception $false
+        Set-LocationIncomplete $App $Kind $Owner
+      }
+      $openOwners.Remove($Dir)
+      return
+    }
     foreach ($child in $dirs) {
       Assert-Budget
       # A mapped profile can be nested inside another owner. Only its queued
@@ -585,7 +629,7 @@ function Get-DataSafeApplicationInventory {
         } else { Visit-Directory $child $App $Kind ($Depth+1) $Owner $next }
       } catch {
         Assert-Budget
-        Note-Limit cloudUnavailable
+        Note-Failure $_.Exception $DiskHandle
         Set-LocationIncomplete $App $Kind $Owner
       } finally { if ($next) { $next.Dispose() } }
     }
@@ -604,7 +648,7 @@ function Get-DataSafeApplicationInventory {
       if (!($attr -band 16)) { throw 'Directory expected' }
       Visit-Directory $Path $App $Kind 0
     } catch {
-      if ($_.Exception -is [UnauthorizedAccessException]) { Note-Limit access }
+      Note-Failure $_.Exception $false
       Set-LocationIncomplete $App $Kind
       if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
     }
@@ -651,6 +695,7 @@ function Get-DataSafeApplicationInventory {
           Scan-Known $target $id
         }
       } catch {
+        Note-Failure $_.Exception $false
         Set-LocationIncomplete $id profile
         if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw }
       }
@@ -668,7 +713,7 @@ function Get-DataSafeApplicationInventory {
       } catch [TimeoutException] {
         throw
       } catch {
-        Note-Limit access
+        Note-Failure $_.Exception $false
         Set-LocationIncomplete $owner.app profile
         Set-Incomplete $owner.app profile $owner
       }

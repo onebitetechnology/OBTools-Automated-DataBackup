@@ -71,6 +71,53 @@ try {
   Check (@(Found $deep outlookData pst).Count -eq 2) 'deep-only archive and backup exclusions'
   Check (@(Found $deep firefox bookmarks).Count -eq 3) 'additional marker without duplicates'
   Check ((Snapshot) -eq $before) 'read only'
+  $search=$ctx.Clone()
+  $search.Profile="$fixture\Discovery"
+  $search.Documents="$fixture\DiscoveryDocs"
+  $search.LocalAppData="$fixture\DiscoveryLocal"
+  $search.RoamingAppData="$fixture\DiscoveryRoam"
+  Put 'DiscoveryDocs\saved.pst'
+  Put 'Discovery\Chrome\Portable\aaa.dat' 'first'
+  Put 'Discovery\Chrome\Portable\Bookmarks'
+  Put 'Discovery\Chrome\Portable\Preferences'
+  Put 'Discovery\Chrome\Portable\zzz.dat' 'last'
+  Put 'Discovery\Chrome\Portable\moved.PST'
+  Put 'Discovery\Client\prefs.js'
+  Put 'Discovery\Client\Mail\Local Folders\Inbox'
+  Put 'Discovery\Wide\other.pst'
+  for ($i=0;$i -lt 3000;$i++) { [IO.File]::WriteAllText("$fixture\Discovery\Wide\noise$i.txt",'') }
+  $timer=[Diagnostics.Stopwatch]::StartNew()
+  $result=Get-DataSafeApplicationInventory deep $search
+  Write-Host "Deep search (3000 unrelated files): $($timer.ElapsedMilliseconds) ms"
+  Check (!$result.partial -and (Found $result chrome profile).bytes -eq 12 -and
+    (Found $result chrome bookmarks).bytes -eq 3 -and (Found $result thunderbird localMail).bytes -eq 3 -and
+    @(Found $result outlookData pst).Count -eq 3) 'wide search keeps sibling data on both sides of markers, mail and archives'
+  $search.MaxEntries=500
+  $cut=Get-DataSafeApplicationInventory deep $search
+  Check (($cut.reasons -join ',') -eq 'limit' -and @(Found $cut outlookData pst | Where-Object bytes -eq 3).Count -ge 1) 'noise costs budget without losing completed archives'
+  $search.Remove('MaxEntries')
+  $work=@{noise=0}
+  $search.GetAttributes={
+    param($p)
+    if ($p -like '*\Wide\noise*.txt') { $work.noise++ }
+    [IO.File]::GetAttributes($p)
+  }
+  $result=Get-DataSafeApplicationInventory deep $search
+  Check (!$result.partial -and !$work.noise) "unrelated files need no repeat metadata reads: $($work.noise)"
+  Put 'DiscoveryDocs\Link\hidden.pst'
+  $search.GetAttributes={
+    param($p)
+    if ($p.EndsWith('\Link')) { return 0x410 }
+    if ($p.EndsWith('\other.pst') -and $denyArchive) { throw [UnauthorizedAccessException]::new() }
+    [IO.File]::GetAttributes($p)
+  }
+  $denyArchive=$false
+  $result=Get-DataSafeApplicationInventory deep $search
+  Check (($result.reasons -join ',') -eq 'unsafe' -and @(Found $result outlookData pst).Count -eq 3) 'junction alone is not access denied'
+  $denyArchive=$true
+  $result=Get-DataSafeApplicationInventory deep $search
+  Check (($result.reasons -contains 'unsafe') -and ($result.reasons -contains 'access') -and
+    @(Found $result outlookData pst).Count -eq 2) 'separate denied archive still reports access'
   function ScanGroup($Report,$Id,$Kind) {
     ($Report.apps | Where-Object id -eq $Id).groups | Where-Object kind -eq $Kind
   }
@@ -157,7 +204,7 @@ try {
   Put 'ProbeUser\Client\prefs.js'
   Put 'ProbeUser\Client\Mail\Local Folders\Inbox'
   Put 'ProbeUser\Nested\second.pst'
-  Put 'ProbeUser\Nested\filler'
+  Put 'ProbeUser\Nested\Preferences'
   $at=@{n=0;mail=0;pst=0}
   $probe.GetAttributes={
     param($p)
@@ -189,7 +236,7 @@ try {
     [IO.File]::GetAttributes($p)
   }
   $replaced=ConvertTo-DataSafeApplicationReport (Get-DataSafeApplicationInventory standard $changed) $jobs $changed
-  Check ($replaced.reasons -contains 'unsafe' -and (ScanGroup $replaced chrome bookmarks).status -eq 'unknown') 'changed ancestor invalidates queued bookmark'
+  Check (($replaced.reasons -join ',') -eq 'unsafe' -and (ScanGroup $replaced chrome bookmarks).status -eq 'unknown') 'changed ancestor invalidates queued bookmark'
   $seen.n=0
   $changed.GetAttributes={
     param($p)
@@ -514,7 +561,7 @@ function New-DataSafeApplicationContext {
   Check ($archives.Count -eq 1 -and $archives[0].bytes -eq 42 -and $archives[0].path -eq "$outlook\local.pst") 'only verified local PST'
   $tree[$sync][0].FileId='old-Documents'
   $changedScan=Get-DataSafeApplicationInventory standard $cloud
-  Check ($changedScan.reasons -contains 'unsafe' -and !@(Found $changedScan outlookData pst).Count) 'changed redirected ancestor identity blocks descent'
+  Check (($changedScan.reasons -join ',') -eq 'unsafe' -and !@(Found $changedScan outlookData pst).Count) 'changed redirected ancestor identity blocks descent'
   $tree[$sync][0].FileId='ID-Documents'
   $cloudDeep=Get-DataSafeApplicationInventory deep $cloud
   Check (@(Found $cloudDeep outlookData pst).Count -eq 2) 'deep local archive counted once'
