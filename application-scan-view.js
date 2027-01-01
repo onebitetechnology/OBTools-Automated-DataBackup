@@ -13,15 +13,24 @@
   const labels = {
     included:'Included', excluded:'Not included', review:'Needs review', unknown:'Unable to check'
   };
-  const advice = {
-    cloudUnavailable:'Some OneDrive data could not be checked. Check what is available locally in File Explorer.',
-    access:'DataSafe could not access some locations. Check your permissions and try again.',
-    limit:'The scan reached a limit. Review any missing folders in Protected items.',
-    settings:'Some settings could not be checked. Review your saved selections in Protected items.',
-    unsafe:'Some locations were skipped for safety. Ask One Bite for help checking them.'
-  };
   const priority = {unknown:0, excluded:1, review:2, included:3};
   const deepHint = ' Select Deep Scan to allow more time. It may still stop early.';
+
+  function partialWarning(reasons = []) {
+    const parts = [];
+    if (reasons.includes('limit')) parts.push('The scan reached its limit.');
+    const access = reasons.includes('access'), unsafe = reasons.includes('unsafe');
+    if (access || unsafe) {
+      const why = [access && 'unavailable', unsafe && 'skipped for safety'].filter(Boolean);
+      parts.push('Some folders were ' + why.join(' or ') + '.');
+    }
+    if (reasons.includes('settings')) parts.push('Some settings could not be checked.');
+    if (reasons.includes('cloudUnavailable'))
+      parts.push('For OneDrive, check what is available locally in File Explorer.');
+    if (!parts.length) parts.push('Some locations or selections could not be checked.');
+    parts.push('Review your saved selections in Protected items or get help from One Bite.');
+    return parts.join(' ');
+  }
 
   function rank(app) {
     return Math.min(4, ...app.groups.map(group => priority[group.status]));
@@ -84,14 +93,7 @@
       if (report.partial) {
         if (report.mode === 'standard' && report.reasons?.includes('limit'))
           status.textContent += deepHint;
-        const warnings = root.createElement('div');
-        warnings.className = 'scan-warnings';
-        for (const reason of report.reasons || []) {
-          if (Object.hasOwn(advice,reason)) line(warnings,'p',advice[reason]);
-        }
-        if (!warnings.children.length)
-          line(warnings,'p','Some locations or selections could not be checked. Try again or get help from One Bite.');
-        results.append(warnings);
+        line(results,'p',partialWarning(report.reasons)).className = 'scan-warnings';
       }
       const findings = [], other = [];
       for (const app of report.apps) {
@@ -99,7 +101,8 @@
         else other.push(app);
       }
       if (findings.some(app => app.groups.length)) {
-        line(results,'p','Included means selected in your saved backup settings. It does not confirm a backup or guarantee recovery. Review selections in Protected items.');
+        const review = report.partial ? '' : ' Review selections in Protected items.';
+        line(results,'p','Included means selected in your saved backup settings. It does not confirm a backup or guarantee recovery.' + review);
       }
       const sharedOutlook = findings.some(app => app.id === 'outlookData' && app.groups.length);
       for (const app of findings.sort((a,b) => rank(a) - rank(b))) {

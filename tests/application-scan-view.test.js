@@ -211,10 +211,41 @@ test('partial reasons offer visible next steps even without any findings', async
   const visible = h.results.children.filter(n=>n.tag!=='details').map(n=>n.text).join(' ');
   assert.match(h.status.text,/select Deep Scan/i);
   assert.match(visible,/OneDrive.*available locally/i);
-  assert.match(visible,/access.*permission/i);
+  assert.doesNotMatch(visible,/permission/i);
   assert.match(visible,/limit.*review/i);
   assert.match(visible,/settings.*Protected items/i);
   assert.match(visible,/skipped.*safety.*help/i);
+});
+
+for (const [reasons, explanation] of [
+  [['access','unsafe','limit'], /limit.*unavailable.*safety/i],
+  [['access'], /unavailable/i],
+  [['unsafe'], /skipped.*safety/i],
+  [['settings'], /settings.*saved selections.*Protected items/i],
+  [['cloudUnavailable'], /OneDrive.*available locally.*File Explorer/i],
+  [['settings','cloudUnavailable'], /settings.*OneDrive.*available locally.*Protected items/i]
+]) test('deep scan explains partial results once and clears the warning on completion: '+reasons, async()=>{
+  const h = fixture(), result = sample();
+  Object.assign(result.report,{mode:'deep',reasons});
+  h.open.click();
+  const scan = h.deep.click();
+  h.pending.shift()(result);
+  await scan;
+  const warnings = () => h.results.children.filter(n=>n.className==='scan-warnings');
+  assert.equal(warnings().length,1);
+  const [warning] = warnings();
+  assert.equal(warning.tag,'p');
+  assert.match(warning.text,explanation);
+  assert.equal((h.results.text.match(/Protected items/g)||[]).length,1);
+  assert.match(warning.text,/review|check .*File Explorer|get help/i);
+  assert.doesNotMatch(h.status.text+h.results.text,/permission|try again|Deep Scan/i);
+  assert.match(h.results.text,/2 bookmark collections/);
+  const retry = h.deep.click(), complete = sample(false);
+  complete.report.mode = 'deep';
+  h.pending.shift()(complete);
+  await retry;
+  assert.equal(warnings().length,0);
+  assert.doesNotMatch(h.status.text,/incomplete/i);
 });
 
 test('a standard limit keeps findings and offers a manual longer check only once', async()=>{
