@@ -181,6 +181,37 @@ test('failed termination blocks retries until exit or close confirms the worker 
 const snapshot = {...report(),mode:'deep',reasons:['limit']};
 const pause = 'PAUSED '+JSON.stringify(snapshot)+'\r\n';
 
+test('a pause waits for delayed stderr before opening another full slice',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const h=fixture(), seen=[];
+  const first=h.scan('deep',(...args)=>seen.push(args)), child=h.children[0];
+  child.stderr.emit('data','folders\nfolders:249999\nfolders:25');
+  child.stdout.emit('data',pause);
+  const premature=h.scan('continue');
+  assert.deepEqual(child.stdin.writes,[]);
+  assert.equal((await premature).code,'busy');
+  child.stderr.emit('data','0000\npaus');
+  child.stderr.emit('data','ed\r\n');
+  assert.equal((await first).canContinue,true);
+  assert.deepEqual(seen,[['folders'],['folders',249999],['folders',250000]]);
+  const second=h.scan('continue');
+  child.stderr.emit('data',Array.from({length:91},(_,i)=>'folders:'+(499910+i)+'\r\n').join(''));
+  child.reply(JSON.stringify(snapshot));
+  assert.deepEqual(await second,{ok:true,report:snapshot});
+});
+
+test('missing, duplicated or unpaired stderr pause boundaries cannot authorize continuation',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const marker of ['', 'paused\npaused\n','paused\nfolders\n','paused\n']) {
+    const h=fixture(), first=h.scan('deep'), child=h.children[0];
+    child.stderr.emit('data',marker);
+    if (marker==='paused\n') child.reply(JSON.stringify(snapshot));
+    else child.stdout.emit('data',pause);
+    t.mock.timers.tick(105000);
+    assert.deepEqual(await first,{ok:false,code:marker?'unavailable':'timeout'});
+  }
+});
+
 test('only a paused deep worker accepts continue and each slice gets a fresh deadline', async t => {
   t.mock.timers.enable({apis:['setTimeout']});
   const h=fixture(), seen=[];
@@ -189,6 +220,7 @@ test('only a paused deep worker accepts continue and each slice gets a fresh dea
   const child=h.children[0];
   assert.equal(child.options.stdio[0],'pipe');
   assert.equal((await h.scan('continue')).code,'busy');
+  child.stderr.emit('data','paused\n');
   child.stdout.emit('data',pause.slice(0,-1));
   child.stdout.emit('data','\n');
   t.mock.timers.tick(200000);
@@ -199,7 +231,7 @@ test('only a paused deep worker accepts continue and each slice gets a fresh dea
   assert.equal((await h.scan('deep')).code,'busy');
   child.stderr.emit('data','folders\nfolders:249');
   child.stdout.emit('data',pause);
-  child.stderr.emit('data','999\n');
+  child.stderr.emit('data','999\npaused\n');
   assert.equal((await second).canContinue,true);
   const last=h.scan('continue',(...args)=>seen.push(['last',...args]));
   child.stderr.emit('data','folders:250001\nselections\n');
@@ -211,6 +243,7 @@ test('only a paused deep worker accepts continue and each slice gets a fresh dea
   assert.equal((await h.scan('continue')).code,'unavailable');
 
   const next=h.scan('deep');
+  h.children[1].stderr.emit('data','paused\n');
   h.children[1].stdout.emit('data',pause);
   assert.equal((await next).canContinue,true);
   const stalled=h.scan('continue');
@@ -225,6 +258,7 @@ test('paused workers expire on cancel, death, unsolicited output or replacement'
   for (const event of ['cancel','exit','close','extra','replace']) {
     const h=fixture(), seen=[];
     const first=h.scan('deep',phase=>seen.push(phase)), child=h.children[0];
+    child.stderr.emit('data','paused\n');
     child.stdout.emit('data',pause);
     t.mock.timers.tick(105000);
     assert.equal((await first).canContinue,true);
@@ -264,6 +298,7 @@ test('continuation resets update budget but rejects regression, overshoot, flood
   for (const data of [updates(91),'folders:90\n','folders:250091\n',updates(91)+'folders:182\n',null]) {
     const h=fixture(), first=h.scan('deep'), child=h.children[0];
     child.stderr.emit('data','folders\n'+updates(0));
+    child.stderr.emit('data','paused\n');
     child.stdout.emit('data',pause);
     t.mock.timers.tick(105000);
     assert.equal((await first).canContinue,true);
@@ -283,6 +318,7 @@ test('91 CRLF updates still fit after the cumulative count reaches seven digits'
   child.stderr.emit('data','folders\r\n');
   for (const count of [250000,500000,750000,1000000]) {
     child.stderr.emit('data','folders:'+count+'\r\n');
+    child.stderr.emit('data','paused\r\n');
     child.stdout.emit('data',pause);
     assert.equal((await pending).canContinue,true);
     pending=h.scan('continue');

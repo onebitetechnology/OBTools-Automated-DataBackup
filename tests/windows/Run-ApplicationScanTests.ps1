@@ -466,6 +466,7 @@ try {
       if (!$process.WaitForExit(30000)) { $process.Kill(); throw 'Fixture worker timeout' }
       if ($inputMode -ceq 'continue') {
         $lines=@($out.Result.TrimEnd() -split '\r?\n')
+        Check (([regex]::Matches($err.Result,'(?m)^paused\r?$')).Count -eq $lines.Count) 'one stderr boundary per pause including first'
         Check ($process.ExitCode -eq 0 -and $lines[-1].StartsWith('{')) 'plain final report after continuation'
         return ($lines[-1] | ConvertFrom-Json)
       } elseif ($inputMode -ne 'normal') {

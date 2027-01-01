@@ -775,6 +775,7 @@ test('application IPC restricts scan and cancel to the live local main frame and
   assert.equal(h.calls.at(-1).child.killed,true);
   assert.equal((await hidden).code,'cancelled');
   const paused=scan(event,'deep',runId);
+  h.calls.at(-1).child.stderr.emit('data','paused\r\n');
   const apps=['chrome','edge','brave','firefox','opera','thunderbird','outlookClassic','outlookNew','outlookData']
     .map(id=>({id,installation:'unknown',groups:[]}));
   h.calls.at(-1).child.stdout.emit('data','PAUSED '+JSON.stringify({version:1,mode:'deep',partial:true,apps})+'\n');

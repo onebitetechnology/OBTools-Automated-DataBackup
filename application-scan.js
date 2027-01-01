@@ -63,13 +63,24 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
       let child, timer, output = '', ended = false;
       let signal = '', signalBytes = 0, phaseBytes = 0, searching = false, lastCount = -1, updates = 0;
       let countLimit = 250000;
+      let progressEnded = false, interim;
       const session = {finish,paused:false,resume};
       function arm() {
         timer = setTimeout(() => finish('timeout'), mode === 'deep' ? 105000 : 25000);
       }
+      function pauseIfReady() {
+        // Either pipe can arrive first. Drain the last count before offering Continue.
+        if (!progressEnded || !interim) return;
+        if (ended) return unavailable();
+        clearTimeout(timer);
+        session.paused = true;
+        resolve({ok:true,report:interim,canContinue:true});
+      }
       function resume(nextPhase) {
         return new Promise(nextResolve => {
           session.paused = false;
+          progressEnded = false;
+          interim = null;
           resolve = nextResolve;
           onPhase = nextPhase;
           signalBytes = phaseBytes = updates = 0;
@@ -110,7 +121,7 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
         if (mode === 'deep') child.stdin.on('error', unavailable);
         for (const source of [child,child.stdout,child.stderr]) source.on('error', unavailable);
         // Windows PowerShell and pwsh both write ASCII signals to redirected stderr.
-        const signals = ['mail','browsers','folders','selections'].flatMap(p=>[p+'\r\n',p+'\n']);
+        const signals = ['mail','browsers','folders','selections','paused'].flatMap(p=>[p+'\r\n',p+'\n']);
         child.stderr.on('data', chunk => {
           // Stderr can trail a PAUSED line on stdout, even mid-signal.
           if (active !== session) return;
@@ -119,6 +130,7 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
           const budget = mode === 'deep' ? 64 + 91 * (10 + String(countLimit).length) : 64;
           if (signalBytes > budget) return unavailable();
           for (const char of Buffer.from(chunk).toString('latin1')) {
+            if (progressEnded) return unavailable();
             signal += char;
             const countLine = searching && /^folders:(?:0|[1-9][0-9]{0,15})?\r?\n?$/.test(signal);
             if (!countLine && !signals.some(line=>line.startsWith(signal))) return unavailable();
@@ -132,18 +144,22 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
                 onPhase('folders',count);
               } else {
                 phaseBytes += signal.length;
-                if (phaseBytes > 64 || (line === 'folders' && mode !== 'deep')) return unavailable();
-                searching = line === 'folders';
-                onPhase(line);
+                if (phaseBytes > 64 || (mode !== 'deep' && ['folders','paused'].includes(line))) return unavailable();
+                if (line === 'paused') progressEnded = true;
+                else {
+                  searching = line === 'folders';
+                  onPhase(line);
+                }
               }
               signal = '';
               if (active !== session) return;
             }
           }
+          pauseIfReady();
         });
         child.stdout.on('data', chunk => {
           if (active !== session) return;
-          if (session.paused || output.length + Buffer.byteLength(chunk) > 65536) return unavailable();
+          if (interim || output.length + Buffer.byteLength(chunk) > 65536) return unavailable();
           // The report schema contains only ASCII keys, enums and integers.
           const data = Buffer.from(chunk).toString('latin1');
           output += data;
@@ -155,15 +171,14 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
           try {
             const report = JSON.parse(line.slice(7));
             if (!validReport(report,mode) || !report.partial) return unavailable();
-            clearTimeout(timer);
+            interim = report;
             output = '';
-            session.paused = true;
-            resolve({ok:true,report,canContinue:true});
+            pauseIfReady();
           } catch { unavailable(); }
         });
         child.once('close', exit => {
           if (active !== session) return;
-          if (signal) return unavailable();
+          if (signal || progressEnded || interim) return unavailable();
           if (exit === 2 && !output) return finish('cancelled'); // Settings changed during discovery.
           if (exit !== 0) return unavailable();
           try {

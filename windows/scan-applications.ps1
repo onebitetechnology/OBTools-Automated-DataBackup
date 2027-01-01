@@ -12,6 +12,8 @@ try {
   if ($Mode -ceq 'deep') {
     $context.Pause={
       param($interim)
+      [Console]::Error.WriteLine('paused')
+      [Console]::Error.Flush()
       [Console]::WriteLine('PAUSED '+(ConvertTo-Json -InputObject $interim -Compress -Depth 6))
       [Console]::Out.Flush()
       return [string]::Equals([Console]::ReadLine(),'continue',[StringComparison]::Ordinal)
