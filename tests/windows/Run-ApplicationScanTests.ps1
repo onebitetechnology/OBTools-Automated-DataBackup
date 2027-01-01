@@ -93,9 +93,12 @@ try {
   foreach ($folder in $ordinary) {
     Check ((Found $browserScan edge profile).path -contains "$fixture\$folder") 'ordinary and portable Edge profiles remain discoverable'
   }
-  Check ((Found $browserScan outlookData pst).path -eq "$fixture\$copies\123\Default\archive.pst") 'snapshot archives remain discoverable'
-  Check ((Found $browserScan firefox profile).path -eq "$fixture\$copies\Mapped") 'snapshot mapping retained'
-  Check ((Found $browserScan brave profile).path -eq "$fixture\$copies\Brave\Default") 'other browser inference below snapshots'
+  $snapshotArchives=@(Found $browserScan outlookData pst)
+  $mappedFirefox=@(Found $browserScan firefox profile)
+  $snapshotBrave=@(Found $browserScan brave profile)
+  Check ($snapshotArchives.Count -eq 1 -and $snapshotArchives[0].path -eq "$fixture\$copies\123\Default\archive.pst") 'snapshot archive discovered once'
+  Check ($mappedFirefox.Count -eq 1 -and $mappedFirefox[0].path -eq "$fixture\$copies\Mapped") 'mapped Firefox profile retained once'
+  Check ($snapshotBrave.Count -eq 1 -and $snapshotBrave[0].path -eq "$fixture\$copies\Brave\Default") 'Brave profile inferred once below snapshots'
   $search=$ctx.Clone()
   $search.Profile="$fixture\Discovery"
   $search.Documents="$fixture\DiscoveryDocs"
