@@ -89,16 +89,30 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
         for (const source of [child,child.stdout,child.stderr]) source.on('error', unavailable);
         // Windows PowerShell and pwsh both write ASCII signals to redirected stderr.
         const signals = ['mail','browsers','folders','selections'].flatMap(p=>[p+'\r\n',p+'\n']);
-        let signal = '', signalBytes = 0;
+        let signal = '', signalBytes = 0, phaseBytes = 0, searching = false, lastCount = -1, updates = 0;
         child.stderr.on('data', chunk => {
           if (active !== finish) return;
           signalBytes += Buffer.byteLength(chunk);
-          if (signalBytes > 64) return unavailable();
+          // 90 seconds of search plus a final update (16 bytes each), and fixed phases.
+          if (signalBytes > (mode === 'deep' ? 1520 : 64)) return unavailable();
           for (const char of Buffer.from(chunk).toString('latin1')) {
             signal += char;
-            if (!signals.some(line=>line.startsWith(signal))) return unavailable();
+            const countLine = searching && /^folders:(?:0|[1-9][0-9]{0,5})?\r?\n?$/.test(signal);
+            if (!countLine && !signals.some(line=>line.startsWith(signal))) return unavailable();
             if (char === '\n') {
-              onPhase(signal.trimEnd());
+              const line = signal.trimEnd();
+              if (countLine) {
+                const digits = line.slice(8);
+                const count = Number(digits);
+                if (!digits || count > 250000 || count <= lastCount || ++updates > 91) return unavailable();
+                lastCount = count;
+                onPhase('folders',count);
+              } else {
+                phaseBytes += signal.length;
+                if (phaseBytes > 64 || (line === 'folders' && mode !== 'deep')) return unavailable();
+                searching = line === 'folders';
+                onPhase(line);
+              }
               signal = '';
               if (active !== finish) return;
             }

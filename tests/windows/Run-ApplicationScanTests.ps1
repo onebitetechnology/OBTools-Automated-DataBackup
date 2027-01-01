@@ -86,14 +86,29 @@ try {
   Put 'Discovery\Client\Mail\Local Folders\Inbox'
   Put 'Discovery\Wide\other.pst'
   for ($i=0;$i -lt 3000;$i++) { [IO.File]::WriteAllText("$fixture\Discovery\Wide\noise$i.txt",'') }
+  $activity=[Collections.Generic.List[string]]::new()
+  $search.Activity={param($signal) $activity.Add($signal)}
   $timer=[Diagnostics.Stopwatch]::StartNew()
   $result=Get-DataSafeApplicationInventory deep $search
+  # Two roots, Chrome, Portable (not its repeat sizing pass), Client, Mail, Local Folders and Wide.
+  Check ($activity[-1] -ceq 'folders:8') 'final count includes each completed search directory once'
+  Check (@($activity -like 'folders:*').Count -le (1+[math]::Floor($timer.Elapsed.TotalSeconds))) 'throttled folder updates'
   Write-Host "Deep search (3000 unrelated files): $($timer.ElapsedMilliseconds) ms"
   Check (!$result.partial -and (Found $result chrome profile).bytes -eq 12 -and
     (Found $result chrome bookmarks).bytes -eq 3 -and (Found $result thunderbird localMail).bytes -eq 3 -and
     @(Found $result outlookData pst).Count -eq 3) 'wide search keeps sibling data on both sides of markers, mail and archives'
   $search.MaxEntries=500
+  $activity.Clear()
+  $search.GetAttributes={
+    param($p)
+    if ($p.EndsWith('\saved.pst')) { Start-Sleep -Milliseconds 1050 }
+    [IO.File]::GetAttributes($p)
+  }
   $cut=Get-DataSafeApplicationInventory deep $search
+  $search.Remove('GetAttributes')
+  Check ($activity -ccontains 'folders:1') 'live update after first slow directory before final count'
+  Check ($activity[-1] -cmatch '^folders:[2-7]$') 'limit flush excludes unfinished directory'
+  $search.Remove('Activity')
   Check (($cut.reasons -join ',') -eq 'limit' -and @(Found $cut outlookData pst | Where-Object bytes -eq 3).Count -ge 1) 'noise costs budget without losing completed archives'
   $search.Remove('MaxEntries')
   $work=@{noise=0}
@@ -333,9 +348,9 @@ try {
       Check (!$process.ExitCode) 'worker completed'
       $signals="mail`nbrowsers`nmail`n"
       if ($expectSizing) { $signals+="browsers`n" }
-      Check ([Text.Encoding]::UTF8.GetByteCount($err.Result) -le 64) 'bounded worker activity'
-      if ($mode -eq 'deep') { $signals+="folders`n" }
-      Check (($err.Result.Replace("`r",'')) -ceq ($signals+"selections`n")) 'fixed activity signals'
+      Check ([Text.Encoding]::UTF8.GetByteCount($err.Result) -le 1520) 'bounded worker activity'
+      if ($mode -eq 'deep') { $signals+="folders`n(?:folders:(?:0|[1-9][0-9]{0,5})`n){1,91}" }
+      Check (($err.Result.Replace("`r",'')) -cmatch ('^'+$signals+"selections`n\z")) 'fixed activity signals'
       Check ($out.Result -match '^\{[^\r\n]+\}\r?\n\z' -and $out.Result -notmatch 'sentinel|ds-scan-|@|\\|shared|\.pst') 'private JSON line'
       $out.Result | ConvertFrom-Json
     } finally { $process.Dispose() }

@@ -703,9 +703,14 @@ test('application preload delivers only fixed activity payloads and unsubscribes
   send({...signal,phase:'PRIVATE'});
   send({...signal,runId:'PRIVATE'});
   send(signal);
+  const count={runId,phase:'folders',foldersChecked:0};
+  for (const foldersChecked of [-1,1.1,250001,'9',null]) send({...count,foldersChecked});
+  send({...count,phase:'mail'});
+  send({...count,path:'PRIVATE'});
+  send(count);
   unsubscribe();
   send(signal);
-  assert.deepEqual(received,[[signal]]);
+  assert.deepEqual(received,[[signal],[count]]);
 });
 
 test('application IPC restricts scan and cancel to the live local main frame and fixed arguments',async t=>{
@@ -733,13 +738,15 @@ test('application IPC restricts scan and cancel to the live local main frame and
   const pending=scan(event,'deep',runId);
   const sent=[];
   event.senderFrame.send=(channel,data)=>sent.push([channel,{...data}]);
-  h.calls[0].child.stderr.emit('data','mail\n');
+  h.calls[0].child.stderr.emit('data','mail\nfolders\nfolders:250000\n');
   const wrongFrame=[];
   sender.mainFrame={url,send:(...args)=>wrongFrame.push(args)};
   h.calls[0].child.stderr.emit('data','browsers\n');
   sender.mainFrame=event.senderFrame;
   assert.deepEqual(wrongFrame,[]);
-  assert.deepEqual(sent,[['application:progress',{runId,phase:'mail'}]]);
+  assert.deepEqual(sent,[['application:progress',{runId,phase:'mail'}],
+    ['application:progress',{runId,phase:'folders'}],
+    ['application:progress',{runId,phase:'folders',foldersChecked:250000}]]);
   const {exe,args,options,child}=h.calls[0];
   assert.equal(exe,path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe'));
   assert.deepEqual([...args],['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',

@@ -165,6 +165,7 @@ public sealed class DataSafeDiskDirectory : IDisposable {
 function Get-DataSafeApplicationInventory {
   param([ValidateSet('standard','deep')][string]$Mode,[hashtable]$Context)
   $clock=[Diagnostics.Stopwatch]::StartNew()
+  $folderProgress=$null
   $deep=$Mode -eq 'deep'
   $limits=@{MaxEntries=50000; MaxSeconds=15; MaxDepth=40}
   if ($deep) { $limits.MaxEntries=250000; $limits.MaxSeconds=90 }
@@ -560,6 +561,16 @@ function Get-DataSafeApplicationInventory {
       if ($null -ne $iterator) { $iterator.Dispose() }
     }
 
+    # $visited deduplicates search roots and children. The only revisit
+    # is a freshly discovered profile's second, owned sizing pass.
+    if ($folderProgress -and !($Owner -and $Owner.path -eq $Dir -and $Kind -eq 'profile')) {
+      $folderProgress.checked++
+      if ($clock.ElapsedMilliseconds -ge $folderProgress.next) {
+        & $Context.Activity ('folders:' + $folderProgress.checked.ToString([Globalization.CultureInfo]::InvariantCulture))
+        $folderProgress.sent=$folderProgress.checked
+        $folderProgress.next=$clock.ElapsedMilliseconds+1000
+      }
+    }
     if (!$Owner -and $Kind -in 'profile','search') {
       if (!$App) {
         if ($names['places.sqlite'] -and ($names['prefs.js'] -or $Dir -match '\\Firefox\\Profiles\\[^\\]+$')) { $App='firefox' }
@@ -733,8 +744,17 @@ function Get-DataSafeApplicationInventory {
       [void]$pending.Dequeue()
     }
     if ($deep) {
-      if ($Context['Activity']) { & $Context.Activity 'folders' }
-      foreach ($key in 'Documents','Profile') { Scan-Known $roots[$key] $null search }
+      if ($Context['Activity']) {
+        & $Context.Activity 'folders'
+        $folderProgress=@{checked=0;sent=-1;next=$clock.ElapsedMilliseconds+1000}
+      }
+      try {
+        foreach ($key in 'Documents','Profile') { Scan-Known $roots[$key] $null search }
+      } finally {
+        if ($folderProgress -and $folderProgress.sent -ne $folderProgress.checked) {
+          & $Context.Activity ('folders:' + $folderProgress.checked.ToString([Globalization.CultureInfo]::InvariantCulture))
+        }
+      }
     }
   } catch {
     Note-Limit limit

@@ -2006,9 +2006,11 @@ ipcMain.handle('application:scan', async (event,...args) => {
     return {ok:false,code:'invalid'};
   if (isQuitting || !/^[a-z]:[\\/]/i.test(scanExe)) return {ok:false,code:'unavailable'};
   const {sender,senderFrame} = event;
-  return applicationScan.scan(mode, phase => {
+  return applicationScan.scan(mode, (phase,foldersChecked) => {
     try {
-      if (applicationFrame({sender,senderFrame})) senderFrame.send('application:progress',{runId,phase});
+      const progress = {runId,phase};
+      if (foldersChecked !== undefined) progress.foldersChecked = foldersChecked;
+      if (applicationFrame({sender,senderFrame})) senderFrame.send('application:progress',progress);
     } catch { /* Frame detached during navigation. */ }
   });
 });

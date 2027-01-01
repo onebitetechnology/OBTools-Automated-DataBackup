@@ -64,7 +64,7 @@
 
     const dialog = get('dialog'), results = get('results'), status = get('status');
     const standard = get('standard'), deep = get('deep'), stop = get('stop');
-    const activity = get('activity'), elapsed = get('elapsed');
+    const activity = get('activity'), elapsed = get('elapsed'), folders = get('folders');
     let timer, unsubscribe;
     let generation = 0;
     let running = false;
@@ -145,6 +145,7 @@
         unsubscribe?.();
         unsubscribe = undefined;
         elapsed.textContent = '';
+        folders.textContent = '';
       }
     }
 
@@ -178,10 +179,16 @@
             elapsed.textContent = Math.floor((clock.now()-started)/1000) + 's';
         },1000);
         unsubscribe = api.onApplicationProgress(event => {
-          if (!running || generation !== current || event?.runId !== runId ||
-              Object.keys(event).length !== 2 || typeof event.phase !== 'string' ||
+          if (!running || generation !== current || event?.runId !== runId || Array.isArray(event) ||
+              !Object.hasOwn(event,'runId') || !Object.hasOwn(event,'phase') || typeof event.phase !== 'string' ||
               !Object.hasOwn(phases,event.phase)) return;
-          status.textContent = title + ': ' + phases[event.phase] + '…';
+          const counted = Object.hasOwn(event,'foldersChecked'), count = event.foldersChecked;
+          if (Object.keys(event).length !== (counted ? 3 : 2) ||
+              (event.phase === 'folders' && mode !== 'deep')) return;
+          if (counted && (event.phase !== 'folders' || !Number.isInteger(count) || count < 0 || count > 250000)) return;
+          folders.textContent = counted ? count.toLocaleString() + (count === 1 ? ' folder checked' : ' folders checked') : '';
+          const message = title + ': ' + phases[event.phase] + '…';
+          if (status.textContent !== message) status.textContent = message;
         });
         result = await api.scanApplications(mode,runId);
       } catch {

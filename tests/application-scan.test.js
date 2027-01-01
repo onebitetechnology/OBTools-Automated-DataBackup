@@ -90,6 +90,29 @@ test('split and combined worker signals are live, bounded and scoped to one work
   assert.deepEqual(phases,['browsers','mail']);
 });
 
+test('deep folder counts are live across chunks and stop with their worker',async()=>{
+  const h=fixture(), seen=[];
+  const pending=h.scan('deep',(...args)=>seen.push(args));
+  const stream=h.children[0].stderr;
+  stream.emit('data','folders\nfolders:0\r\nfolders:25');
+  stream.emit('data','0000\n');
+  h.cancel();
+  stream.emit('data','folders:1\n');
+  assert.equal((await pending).code,'cancelled');
+  assert.deepEqual(seen,[['folders'],['folders',0],['folders',250000]]);
+});
+
+test('folder progress rejects noncanonical, misplaced and excessive counts',async()=>{
+  const flood=Array.from({length:92},(_,i)=>i).join('\nfolders:');
+  for (const bad of ['-1','01','250001','1.0','1 PRIVATE','１２','', '1\nfolders:0','1\nselections\nfolders:2',flood,null]) {
+    const h=fixture(), mode=bad===null?'standard':'deep';
+    const pending=h.scan(mode);
+    h.children[0].stderr.emit('data','folders\nfolders:'+(bad??1)+'\n');
+    h.children[0].reply(JSON.stringify({...report(),mode}));
+    assert.deepEqual(await pending,{ok:false,code:'unavailable'});
+  }
+});
+
 test('malformed, incomplete and oversized phase signals fail closed', async () => {
   for (const data of ['mail PRIVATE\n','mail','MAIL\n','\n','mail\n'.repeat(1000)]) {
     const h = fixture(), phases = [];

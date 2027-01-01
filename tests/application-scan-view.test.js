@@ -61,6 +61,26 @@ function fixture(preview = false) {
   return {...nodes,root,view,calls,pending,ids,listeners,clock,activeTimers};
 }
 
+test('only current deep folder counts update outside live status and clear on stop and completion',async()=>{
+  const h=fixture();
+  h.open.click();
+  for (const stop of [true,false]) {
+    const pending=h.deep.click(), [send]=h.listeners;
+    const event={runId:h.ids.at(-1),phase:'folders',foldersChecked:42};
+    send(event);
+    assert.match(h.folders?.text || '',/42 folders checked/i);
+    assert.doesNotMatch(h.status.text,/42/);
+    for (const bad of [{foldersChecked:250001},{foldersChecked:'3'},{phase:'mail'},{path:'PRIVATE'},{runId:'old'}])
+      send({...event,...bad});
+    assert.match(h.folders.text,/42/);
+    if(stop) h.stop.click();
+    h.pending.shift()(sample());
+    await pending;
+    send(event);
+    assert.equal(h.folders.textContent,'');
+  }
+});
+
 test('elapsed time and real phases are scoped to the open run and timeout offers help', async()=>{
   const h = fixture(), {activeTimers,listeners,ids} = h;
   h.open.click();
