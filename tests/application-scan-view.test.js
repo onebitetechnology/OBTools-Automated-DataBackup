@@ -134,6 +134,97 @@ function sample(partial = true) {
   return {ok:true,report:{version:1,mode:'standard',partial,apps}};
 }
 
+function interim() {
+  const result = sample();
+  Object.assign(result.report,{mode:'deep',reasons:['limit','access']});
+  return {...result,canContinue:true};
+}
+
+async function paused() {
+  const h = fixture();
+  h.open.click();
+  const scan = h.deep.click();
+  const [send] = h.listeners;
+  send({runId:h.ids[0],phase:'folders',foldersChecked:230000});
+  h.pending.shift()(interim());
+  await scan;
+  return h;
+}
+
+test('paused Deep Scan retains findings and cumulative counts across slices until completion',async()=>{
+  const h = await paused();
+  assert.equal(h.status.text,"There are more folders to check. You can continue scanning or review what we've found so far.");
+  assert.match(h.results.text,/unavailable/);
+  assert.equal(h.status.className,'scan-incomplete');
+  assert.equal(h.continue.hidden,false);
+  assert.equal(h.stop.hidden,false);
+  assert.equal(h.activeTimers.size,0);
+  assert.equal(h.folders.text,(230000).toLocaleString()+' folders checked');
+  const previous = h.results.text, [old] = h.listeners;
+  const scan = h.continue.click();
+  assert.equal(h.continue.hidden,true);
+  assert.deepEqual(h.calls,['deep','continue']);
+  assert.notEqual(h.ids[1],h.ids[0]);
+  assert.equal(h.results.text,previous);
+  old({runId:h.ids[0],phase:'expired'});
+  const [send] = h.listeners;
+  for (const foldersChecked of [270000,Number.MAX_SAFE_INTEGER+1,1])
+    send({runId:h.ids[1],phase:'folders',foldersChecked});
+  send({runId:h.ids[1],phase:'selections'});
+  h.pending.shift()(interim());
+  await scan;
+  assert.equal(h.folders.text,(270000).toLocaleString()+' folders checked');
+  assert.equal(h.results.text,previous);
+  assert.equal(h.continue.hidden,false);
+  const finish = h.continue.click(), complete = sample(false);
+  complete.report.mode = 'deep';
+  h.pending.shift()(complete);
+  await finish;
+  assert.equal(h.continue.hidden,true);
+  assert.equal(h.listeners.size,0);
+  assert.equal(h.status.className,'');
+  assert.doesNotMatch(h.results.text,/bookmark collections/);
+});
+
+for (const action of ['stop','close','help','settings','standard','deep']) {
+  test(action+' discards a paused scan and ignores stale expiry',async()=>{
+    const h = await paused(), [late] = h.listeners;
+    if (action === 'settings') h.view.invalidate();
+    else h[action].click();
+    const next = ['standard','deep','help'].includes(action) ? [action] : [];
+    assert.deepEqual(h.calls,['deep','cancel',...next]);
+    assert.equal(h.continue.hidden,true);
+    assert.equal(h.results.text,'');
+    const message = h.status.text;
+    late({runId:h.ids[0],phase:'expired'});
+    assert.equal(h.status.text,message);
+  });
+}
+
+for (const timing of ['early','paused','failed continuation']) {
+  test(timing+' expiry keeps incomplete findings and offers a fresh Deep Scan',async()=>{
+    const h = fixture();
+    h.open.click();
+    const scan = h.deep.click(), [send] = h.listeners;
+    const expire = () => send({runId:h.ids[0],phase:'expired'});
+    h.pending.shift()(interim());
+    if (timing === 'early') expire();
+    await scan;
+    if (timing === 'paused') expire();
+    if (timing === 'failed continuation') {
+      assert.equal(h.continue?.hidden,false);
+      const retry = h.continue.click();
+      h.pending.shift()({ok:false,code:'unavailable'});
+      await retry;
+    }
+    assert.match(h.status.text,/incomplete.*new Deep Scan/i);
+    assert.equal(h.status.className,'scan-incomplete');
+    assert.match(h.results.text,/bookmark collections/);
+    assert.equal(h.continue.hidden,true);
+    assert.equal(h.listeners.size,0);
+  });
+}
+
 test('preview hidden; manual check uses saved settings and labels separate evidence and data', async()=>{
   assert.equal(fixture(true).open.hidden,true);
   const h = fixture();
@@ -232,6 +323,8 @@ for (const [reasons, explanation] of [
   h.pending.shift()(result);
   await scan;
   const warnings = () => h.results.children.filter(n=>n.className==='scan-warnings');
+  assert.equal(h.status.className,'scan-incomplete');
+  assert.equal(h.continue.hidden,true);
   assert.equal(warnings().length,1);
   const [warning] = warnings();
   assert.equal(warning.tag,'p');

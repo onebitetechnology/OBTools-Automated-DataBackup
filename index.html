@@ -680,14 +680,15 @@
         <div class="scan-actions">
           <button id="application-scan-standard" type="button">Scan</button>
           <button id="application-scan-deep" class="secondary" type="button">Deep Scan</button>
+          <button id="application-scan-continue" type="button" hidden>Continue Deep Scan</button>
           <button id="application-scan-stop" class="secondary" type="button" hidden>Stop</button>
         </div>
         <p id="application-scan-status" role="status" aria-live="polite" aria-atomic="true"></p>
         <div id="application-scan-activity" hidden>
           <span class="scan-spinner" role="progressbar" aria-label="Scan in progress"></span>
           Elapsed: <span id="application-scan-elapsed" role="timer"></span>
-          <span id="application-scan-folders" aria-live="off"></span>
         </div>
+        <span id="application-scan-folders" aria-live="off"></span>
       </header>
       <div id="application-scan-results" role="region" aria-label="Scan results" tabindex="0"></div>
       <footer class="scan-actions">

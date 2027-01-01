@@ -73,10 +73,11 @@
 
     const dialog = get('dialog'), results = get('results'), status = get('status');
     const standard = get('standard'), deep = get('deep'), stop = get('stop');
+    const resume = get('continue');
     const activity = get('activity'), elapsed = get('elapsed'), folders = get('folders');
     let timer, unsubscribe;
     let generation = 0;
-    let running = false;
+    let running = false, paused = false, lastCount = 0;
 
     function line(parent, tag, text) {
       const node = root.createElement(tag);
@@ -86,6 +87,8 @@
     }
 
     function render(report) {
+      results.replaceChildren();
+      status.className = report.partial ? 'scan-incomplete' : '';
       const anyData = report.apps.some(app => app.groups.some(group => group.count));
       status.textContent = report.partial
         ? 'Scan incomplete. Results cover only what was checked. Counts and sizes may be low.'
@@ -138,43 +141,60 @@
       line(results,'p','This local check cannot verify cloud sync. Cloud mail may not be stored on this PC. A browser profile copy does not guarantee access to passwords.');
     }
 
-    function busy(value) {
-      running = value;
-      standard.disabled = deep.disabled = value;
-      stop.hidden = !value;
-      activity.hidden = !value;
-      if (!value) {
-        clock.clearInterval(timer);
+    function setState(state) {
+      running = state === 'running';
+      paused = state === 'paused';
+      standard.disabled = deep.disabled = running;
+      stop.hidden = !running && !paused;
+      resume.hidden = !paused;
+      activity.hidden = !running;
+      if (!paused) {
         unsubscribe?.();
         unsubscribe = undefined;
+      }
+      if (!running) {
+        clock.clearInterval(timer);
         elapsed.textContent = '';
+      }
+      if (!running && !paused) {
+        lastCount = 0;
         folders.textContent = '';
       }
     }
 
+    function unavailable() {
+      const returnFocus = root.activeElement === resume || root.activeElement === stop;
+      setState('idle');
+      status.className = 'scan-incomplete';
+      status.textContent = 'Scan incomplete. This scan can no longer continue. Start a new Deep Scan to check again.';
+      if (returnFocus) deep.focus();
+    }
+
     function invalidate(message = 'Settings may have changed. Scan again to check saved selections.') {
       generation++;
-      if (running) {
-        const returnFocus = root.activeElement === stop;
+      if (running || paused) {
+        const returnFocus = root.activeElement === stop || root.activeElement === resume;
         Promise.resolve(api.cancelApplicationScan()).catch(() => {});
-        busy(false);
+        setState('idle');
         if (returnFocus) standard.focus();
       }
       results.replaceChildren();
+      status.className = '';
       status.textContent = dialog.open ? message : '';
     }
 
     async function scan(mode) {
-      if (running || !dialog.open) return;
+      const continuing = mode === 'continue';
+      if (running || !dialog.open || (continuing && !paused)) return;
+      if (!continuing) invalidate('');
       const current = ++generation;
-      results.replaceChildren();
-      busy(true);
+      setState('running');
       stop.focus();
-      const title = mode === 'deep' ? 'Deep Scan' : 'Scan';
+      const title = mode === 'standard' ? 'Scan' : 'Deep Scan';
       status.textContent = title + ' in progress…';
       const started = clock.now();
       elapsed.textContent = '0s';
-      let result;
+      let result, expired = false;
       try {
         const runId = crypto.randomUUID();
         timer = clock.setInterval(() => {
@@ -182,14 +202,24 @@
             elapsed.textContent = Math.floor((clock.now()-started)/1000) + 's';
         },1000);
         unsubscribe = api.onApplicationProgress(event => {
-          if (!running || generation !== current || event?.runId !== runId || Array.isArray(event) ||
-              !Object.hasOwn(event,'runId') || !Object.hasOwn(event,'phase') || typeof event.phase !== 'string' ||
-              !Object.hasOwn(phases,event.phase)) return;
+          if (generation !== current || event?.runId !== runId || Array.isArray(event) ||
+              !Object.hasOwn(event,'runId') || !Object.hasOwn(event,'phase') || typeof event.phase !== 'string') return;
+          if (event.phase === 'expired' && Object.keys(event).length === 2) {
+            // Worker exit can reach the dialog before the pause response.
+            expired = true;
+            if (paused) unavailable();
+            return;
+          }
+          if (!running || !Object.hasOwn(phases,event.phase)) return;
           const counted = Object.hasOwn(event,'foldersChecked'), count = event.foldersChecked;
           if (Object.keys(event).length !== (counted ? 3 : 2) ||
-              (event.phase === 'folders' && mode !== 'deep')) return;
-          if (counted && (event.phase !== 'folders' || !Number.isInteger(count) || count < 0 || count > 250000)) return;
-          folders.textContent = counted ? count.toLocaleString() + (count === 1 ? ' folder checked' : ' folders checked') : '';
+              (event.phase === 'folders' && mode === 'standard')) return;
+          if (counted) {
+            if (event.phase !== 'folders' || !Number.isSafeInteger(count) || count < lastCount ||
+                (!continuing && count > 250000)) return;
+            lastCount = count;
+            folders.textContent = count.toLocaleString() + (count === 1 ? ' folder checked' : ' folders checked');
+          }
           const message = title + ': ' + phases[event.phase] + '…';
           if (status.textContent !== message) status.textContent = message;
         });
@@ -199,10 +229,19 @@
       }
       if (generation !== current) return;
       const returnFocus = root.activeElement === stop;
-      busy(false);
-      if (returnFocus) (mode === 'deep' ? deep : standard).focus();
       if (result?.ok) render(result.report);
-      else if (result?.code === 'timeout')
+      if (result?.ok && result.canContinue === true && result.report.partial && mode !== 'standard') {
+        if (expired) return unavailable();
+        setState('paused');
+        status.textContent = "There are more folders to check. You can continue scanning or review what we've found so far.";
+        if (returnFocus) resume.focus();
+        return;
+      }
+      if (continuing && !result?.ok) return unavailable();
+      setState('idle');
+      if (returnFocus) (mode === 'standard' ? standard : deep).focus();
+      if (result?.ok) return;
+      if (result?.code === 'timeout')
         status.textContent = mode === 'standard'
           ? 'Scan timed out.' + deepHint + ' You can also try again or select Get help from One Bite.'
           : 'Deep Scan timed out. Review your selections in Protected items or select Get help from One Bite.';
@@ -222,6 +261,7 @@
     });
     standard.addEventListener('click', () => scan('standard'));
     deep.addEventListener('click', () => scan('deep'));
+    resume.addEventListener('click', () => scan('continue'));
     stop.addEventListener('click', () => invalidate('Scan stopped. You can scan again.'));
     get('close').addEventListener('click', close);
     dialog.addEventListener('cancel', event => {

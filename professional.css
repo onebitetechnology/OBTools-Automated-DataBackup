@@ -1388,7 +1388,7 @@ button:disabled {
   }
 }
 
-#application-scan-open[hidden], #application-scan-stop[hidden],
+#application-scan-open[hidden], #application-scan-stop[hidden], #application-scan-continue[hidden],
 #application-scan-results:empty { display: none; }
 #application-scan-dialog {
   width: min(690px, 94vw);
@@ -1411,8 +1411,11 @@ button:disabled {
 #application-scan-dialog .scan-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 #application-scan-dialog header .scan-actions { margin-top: 14px; }
 #application-scan-dialog #application-scan-status { color: var(--pro-teal); margin-bottom: 0; }
+#application-scan-dialog #application-scan-status.scan-incomplete { color: var(--pro-amber); }
+#application-scan-folders:not(:empty) { display: inline-block; margin-top: 8px; font-variant-numeric: tabular-nums; }
 #application-scan-activity:not([hidden]) {
-  display: flex;
+  display: inline-flex;
+  margin-right: 6px;
   align-items: center;
   gap: 6px;
   margin-top: 8px;
