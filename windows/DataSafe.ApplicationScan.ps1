@@ -578,7 +578,10 @@ function Get-DataSafeApplicationInventory {
         elseif ($names['Bookmarks'] -and $names['Preferences']) {
           $App=switch -Regex ($Dir) {
             '\\Chrome\\' { 'chrome'; break }
-            '\\Edge\\' { 'edge'; break }
+            '\\Edge\\' {
+              # Managed snapshots copy profile markers; keep searching for other data.
+              if (!(Test-DataSafeScanWithin $Dir "$local\Microsoft\Edge\User Data\Snapshots")) { 'edge'; break }
+            }
             '\\Brave(-Browser)?\\' { 'brave'; break }
             '\\Opera( Stable| GX Stable| Software)?(\\|$)' { 'opera'; break }
           }

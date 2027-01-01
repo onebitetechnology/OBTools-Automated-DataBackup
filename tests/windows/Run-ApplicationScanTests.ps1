@@ -71,6 +71,31 @@ try {
   Check (@(Found $deep outlookData pst).Count -eq 2) 'deep-only archive and backup exclusions'
   Check (@(Found $deep firefox bookmarks).Count -eq 3) 'additional marker without duplicates'
   Check ((Snapshot) -eq $before) 'read only'
+  $edgeContext=$ctx.Clone()
+  $edgeContext.Profile="$fixture\Browser"
+  $edgeContext.Documents="$fixture\Browser\Documents"
+  $edgeContext.LocalAppData="$fixture\Browser\Local"
+  $edgeContext.RoamingAppData="$fixture\Browser\Roam"
+  $edgeData='Browser\Local\Microsoft\Edge\User Data'
+  $copies="$edgeData\sNapshots"
+  $portable='Browser\Portable\Microsoft\Edge\User Data\Snapshots\Default'
+  $ordinary=@("$edgeData\Default","$edgeData\Snapshots-old\Default",$portable)
+  foreach ($folder in ($ordinary + @("$copies\123\Default","$copies\124\Default","$copies\125\Default","$copies\Brave\Default"))) {
+    Put "$folder\Bookmarks"
+    Put "$folder\Preferences"
+  }
+  Put "$copies\123\Default\archive.pst"
+  Put "$copies\Mapped\places.sqlite"
+  Put 'Browser\Roam\Mozilla\Firefox\profiles.ini' "[Profile0]`nIsRelative=0`nPath=$fixture\$copies\Mapped"
+  $browserScan=Get-DataSafeApplicationInventory deep $edgeContext
+  Check (!$browserScan.partial -and @(Found $browserScan edge profile).Count -eq 3 -and
+    @(Found $browserScan edge bookmarks).Count -eq 3) 'managed Edge copies do not duplicate profiles or bookmarks'
+  foreach ($folder in $ordinary) {
+    Check ((Found $browserScan edge profile).path -contains "$fixture\$folder") 'ordinary and portable Edge profiles remain discoverable'
+  }
+  Check ((Found $browserScan outlookData pst).path -eq "$fixture\$copies\123\Default\archive.pst") 'snapshot archives remain discoverable'
+  Check ((Found $browserScan firefox profile).path -eq "$fixture\$copies\Mapped") 'snapshot mapping retained'
+  Check ((Found $browserScan brave profile).path -eq "$fixture\$copies\Brave\Default") 'other browser inference below snapshots'
   $search=$ctx.Clone()
   $search.Profile="$fixture\Discovery"
   $search.Documents="$fixture\DiscoveryDocs"
