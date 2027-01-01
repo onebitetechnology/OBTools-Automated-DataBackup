@@ -597,6 +597,19 @@ function Get-DataSafeApplicationInventory {
       # newly discovered profile. Already counted markers/PSTs deduplicate.
       try {
         if (!((Check-Path $Dir) -band 16)) { throw 'Changed' }
+        # A different ordinary directory may now occupy the same path.
+        # Require the marker combination that established deep ownership.
+        if ($App -eq 'thunderbird') {
+          $markers='prefs.js'
+          $mailDir=if ($folders['Mail']) { 'Mail' } else { 'ImapMail' }
+          if (!((Read-Attributes ([IO.Path]::Combine($Dir,$mailDir))) -band 16)) { throw 'Changed' }
+        } elseif ($App -eq 'firefox') {
+          $markers=if ($names['prefs.js']) { 'places.sqlite','prefs.js' } else { 'places.sqlite' }
+        } else { $markers='Bookmarks','Preferences' }
+        foreach ($marker in $markers) {
+          $markerAttr=Read-Attributes ([IO.Path]::Combine($Dir,$marker))
+          if ($null -eq $markerAttr -or ($markerAttr -band 16)) { throw 'Changed' }
+        }
         [void]$visited.Remove($Dir)
         Visit-Directory $Dir $App $Kind $Depth $Owner
       } catch {

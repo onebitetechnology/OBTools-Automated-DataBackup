@@ -118,6 +118,31 @@ try {
   $result=Get-DataSafeApplicationInventory deep $search
   Check (($result.reasons -contains 'unsafe') -and ($result.reasons -contains 'access') -and
     @(Found $result outlookData pst).Count -eq 2) 'separate denied archive still reports access'
+  $swap=$search.Clone()
+  $swap.Profile="$fixture\Swap"
+  $swap.Documents="$fixture\EmptyDocs"
+  Put 'Swap\Chrome\Portable\Bookmarks'
+  Put 'Swap\Chrome\Portable\Preferences'
+  Put 'Swap\Chrome\Portable\data'
+  $portable="$fixture\Swap\Chrome\Portable"
+  $passes=@{count=0}
+  $swap.GetAttributes={
+    param($p)
+    if ($p -eq $portable) {
+      $passes.count++
+      if ($passes.count -eq 2) {
+        [IO.Directory]::Move($portable,"$fixture\OriginalPortable")
+        # A single bookmark file alone cannot identify a deep Chrome profile.
+        Put 'Swap\Chrome\Portable\Bookmarks'
+        Put 'Swap\Chrome\Portable\unrelated.txt'
+      }
+    }
+    [IO.File]::GetAttributes($p)
+  }
+  $replaced=Get-DataSafeApplicationInventory deep $swap
+  $swappedOwner=Found $replaced chrome profile
+  Check ($passes.count -eq 2 -and $swappedOwner.incomplete -and $null -eq $swappedOwner.bytes -and
+    !($swappedOwner.files -match 'unrelated') -and $replaced.reasons -notcontains 'access') 'replacement missing one deep marker cannot inherit profile ownership'
   function ScanGroup($Report,$Id,$Kind) {
     ($Report.apps | Where-Object id -eq $Id).groups | Where-Object kind -eq $Kind
   }
