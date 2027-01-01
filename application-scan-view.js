@@ -162,11 +162,16 @@
       }
     }
 
-    function unavailable() {
+    function unavailable(code) {
       const returnFocus = root.activeElement === resume || root.activeElement === stop;
       setState('idle');
       status.className = 'scan-incomplete';
-      status.textContent = 'Scan incomplete. This scan can no longer continue. Start a new Deep Scan to check again.';
+      if (code === 'cancelled') {
+        results.replaceChildren();
+        status.textContent = 'Settings may have changed. Start a new Deep Scan to check saved selections.';
+      } else {
+        status.textContent = 'Scan incomplete. This scan can no longer continue. Start a new Deep Scan to check again.';
+      }
       if (returnFocus) deep.focus();
     }
 
@@ -233,11 +238,12 @@
       if (result?.ok && result.canContinue === true && result.report.partial && mode !== 'standard') {
         if (expired) return unavailable();
         setState('paused');
+        if (lastCount === 0) folders.textContent = '0 folders checked';
         status.textContent = "There are more folders to check. You can continue scanning or review what we've found so far.";
         if (returnFocus) resume.focus();
         return;
       }
-      if (continuing && !result?.ok) return unavailable();
+      if (continuing && !result?.ok) return unavailable(result?.code);
       setState('idle');
       if (returnFocus) (mode === 'standard' ? standard : deep).focus();
       if (result?.ok) return;

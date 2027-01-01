@@ -151,6 +151,15 @@ async function paused() {
   return h;
 }
 
+test('Deep Scan paused before the first count shows zero folders checked',async()=>{
+  const h = fixture();
+  h.open.click();
+  const scan = h.deep.click();
+  h.pending.shift()(interim());
+  await scan;
+  assert.equal(h.folders.text,'0 folders checked');
+});
+
 test('paused Deep Scan retains findings and cumulative counts across slices until completion',async()=>{
   const h = await paused();
   assert.equal(h.status.text,"There are more folders to check. You can continue scanning or review what we've found so far.");
@@ -200,6 +209,18 @@ for (const action of ['stop','close','help','settings','standard','deep']) {
     assert.equal(h.status.text,message);
   });
 }
+
+test('cancelled continuation clears stale selections and explains possible settings changes',async()=>{
+  const h = await paused();
+  assert.match(h.results.text,/bookmark collections.*Included/);
+  const scan = h.continue.click();
+  h.pending.shift()({ok:false,code:'cancelled'});
+  await scan;
+  assert.equal(h.results.text,'');
+  assert.match(h.status.text,/settings may have changed.*new Deep Scan/i);
+  assert.equal(h.continue.hidden,true);
+  assert.equal(h.listeners.size,0);
+});
 
 for (const timing of ['early','paused','failed continuation']) {
   test(timing+' expiry keeps incomplete findings and offers a fresh Deep Scan',async()=>{
