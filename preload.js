@@ -69,11 +69,11 @@ contextBridge.exposeInMainWorld("onebiteDesktop", {
       if (!progress || Array.isArray(progress) || !Object.hasOwn(progress,"runId") || !Object.hasOwn(progress,"phase") ||
           typeof progress.runId !== "string" ||
           !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(progress.runId) ||
-          !["browsers","mail","folders","selections"].includes(progress.phase)) return;
+          !["browsers","mail","folders","selections","expired"].includes(progress.phase)) return;
       const counted = Object.hasOwn(progress,"foldersChecked");
       if (Object.keys(progress).length !== (counted ? 3 : 2)) return;
-      if (counted && (progress.phase !== "folders" || !Number.isInteger(progress.foldersChecked) ||
-          progress.foldersChecked < 0 || progress.foldersChecked > 250000)) return;
+      if (counted && (progress.phase !== "folders" || !Number.isSafeInteger(progress.foldersChecked) ||
+          progress.foldersChecked < 0)) return;
       callback(progress);
     };
     ipcRenderer.on("application:progress",listener);

@@ -86,7 +86,7 @@ function harness(t, v2 = true) {
   const spawn = (_exe, args, options) => {
     if (args.some(arg => path.basename(arg) === 'scan-applications.ps1')) {
       const child = Object.assign(new EventEmitter(), {
-        stdout:new EventEmitter(), stderr:new EventEmitter(), kill(){ this.killed=true; return true; }
+        stdin:new EventEmitter(), stdout:new EventEmitter(), stderr:new EventEmitter(), kill(){ this.killed=true; return true; }
       });
       calls.push({exe:_exe,args,options,child});
       return child;
@@ -704,13 +704,17 @@ test('application preload delivers only fixed activity payloads and unsubscribes
   send({...signal,runId:'PRIVATE'});
   send(signal);
   const count={runId,phase:'folders',foldersChecked:0};
-  for (const foldersChecked of [-1,1.1,250001,'9',null]) send({...count,foldersChecked});
+  for (const foldersChecked of [-1,1.1,2**53,'9',null]) send({...count,foldersChecked});
   send({...count,phase:'mail'});
   send({...count,path:'PRIVATE'});
   send(count);
+  const cumulative={...count,foldersChecked:250001}, expired={runId,phase:'expired'};
+  send(cumulative);
+  send(expired);
+  send({...expired,foldersChecked:0});
   unsubscribe();
   send(signal);
-  assert.deepEqual(received,[[signal],[count]]);
+  assert.deepEqual(received,[[signal],[count],[cumulative],[expired]]);
 });
 
 test('application IPC restricts scan and cancel to the live local main frame and fixed arguments',async t=>{
@@ -770,6 +774,13 @@ test('application IPC restricts scan and cancel to the live local main frame and
   vm.runInContext("mainWindow.emit('close')",h.context);
   assert.equal(h.calls.at(-1).child.killed,true);
   assert.equal((await hidden).code,'cancelled');
+  const paused=scan(event,'deep',runId);
+  const apps=['chrome','edge','brave','firefox','opera','thunderbird','outlookClassic','outlookNew','outlookData']
+    .map(id=>({id,installation:'unknown',groups:[]}));
+  h.calls.at(-1).child.stdout.emit('data','PAUSED '+JSON.stringify({version:1,mode:'deep',partial:true,apps})+'\n');
+  vm.runInContext("mainWindow.emit('close')",h.context);
+  assert.equal((await paused).canContinue,true);
+  assert.deepEqual(sent.at(-1),['application:progress',{runId,phase:'expired'}]);
   for(const reason of ['did-start-navigation','render-process-gone','destroyed']) {
     const run=scan(event,'standard',runId);
     sender.emit(reason);

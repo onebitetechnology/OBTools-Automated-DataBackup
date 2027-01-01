@@ -49,23 +49,43 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
   let active, stopping;
   function cancel() {
     if (!active) return false;
-    active('cancelled');
+    active.finish('cancelled');
     return true;
   }
 
   async function scan(mode, onPhase = () => {}) {
-    if (mode !== 'standard' && mode !== 'deep') return {ok:false,code:'invalid'};
-    if (active || stopping) return {ok:false,code:'busy'};
+    if (!['standard','deep','continue'].includes(mode)) return {ok:false,code:'invalid'};
+    if (active && !active.paused) return {ok:false,code:'busy'};
+    if (mode === 'continue') return active ? active.resume(onPhase) : {ok:false,code:'unavailable'};
+    if (active) cancel();
+    if (stopping) return {ok:false,code:'busy'};
     return new Promise(resolve => {
-      let child, timer, size = 0, ended = false;
-      const chunks = [];
+      let child, timer, output = '', ended = false;
+      let signal = '', signalBytes = 0, phaseBytes = 0, searching = false, lastCount = -1, updates = 0;
+      let countLimit = 250000;
+      const session = {finish,paused:false,resume};
+      function arm() {
+        timer = setTimeout(() => finish('timeout'), mode === 'deep' ? 105000 : 25000);
+      }
+      function resume(nextPhase) {
+        return new Promise(nextResolve => {
+          session.paused = false;
+          resolve = nextResolve;
+          onPhase = nextPhase;
+          signalBytes = phaseBytes = updates = 0;
+          countLimit = Math.max(0,lastCount) + 250000;
+          arm();
+          try { child.stdin.write('continue\n'); } catch { unavailable(); }
+        });
+      }
       function stopped() {
         ended = true;
         if (stopping === child) stopping = null;
+        if (session.paused) unavailable();
       }
       function finish(code, report) {
         // A killed worker may still emit data or close after a retry starts.
-        if (active !== finish) return;
+        if (active !== session) return;
         active = null;
         clearTimeout(timer);
         if (code) {
@@ -74,37 +94,40 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
             stopping = child;
             try { if (child.kill()) stopping = null; } catch { /* Wait for exit or close. */ }
           }
-          resolve({ok:false,code});
+          if (session.paused) onPhase('expired');
+          else resolve({ok:false,code});
         } else resolve({ok:true,report});
       }
       const unavailable = () => finish('unavailable');
-      active = finish;
+      active = session;
       try {
         child = spawn(exe,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
           worker,'-Mode',mode,'-ConfigPath',configPath],
-          {windowsHide:true,shell:false,stdio:['ignore','pipe','pipe']});
+          {windowsHide:true,shell:false,stdio:[mode === 'deep' ? 'pipe' : 'ignore','pipe','pipe']});
         child.once('exit', stopped);
         child.once('close', stopped);
-        timer = setTimeout(() => finish('timeout'), mode === 'deep' ? 105000 : 25000);
+        arm();
+        if (mode === 'deep') child.stdin.on('error', unavailable);
         for (const source of [child,child.stdout,child.stderr]) source.on('error', unavailable);
         // Windows PowerShell and pwsh both write ASCII signals to redirected stderr.
         const signals = ['mail','browsers','folders','selections'].flatMap(p=>[p+'\r\n',p+'\n']);
-        let signal = '', signalBytes = 0, phaseBytes = 0, searching = false, lastCount = -1, updates = 0;
         child.stderr.on('data', chunk => {
-          if (active !== finish) return;
+          // Stderr can trail a PAUSED line on stdout, even mid-signal.
+          if (active !== session) return;
           signalBytes += Buffer.byteLength(chunk);
-          // 90 seconds of search plus a final update (16 bytes each), and fixed phases.
-          if (signalBytes > (mode === 'deep' ? 1520 : 64)) return unavailable();
+          // 91 "folders:<count>\r\n" updates plus fixed phases. Only digits grow across slices.
+          const budget = mode === 'deep' ? 64 + 91 * (10 + String(countLimit).length) : 64;
+          if (signalBytes > budget) return unavailable();
           for (const char of Buffer.from(chunk).toString('latin1')) {
             signal += char;
-            const countLine = searching && /^folders:(?:0|[1-9][0-9]{0,5})?\r?\n?$/.test(signal);
+            const countLine = searching && /^folders:(?:0|[1-9][0-9]{0,15})?\r?\n?$/.test(signal);
             if (!countLine && !signals.some(line=>line.startsWith(signal))) return unavailable();
             if (char === '\n') {
               const line = signal.trimEnd();
               if (countLine) {
                 const digits = line.slice(8);
                 const count = Number(digits);
-                if (!digits || count > 250000 || count <= lastCount || ++updates > 91) return unavailable();
+                if (!digits || !amount(count) || count > countLimit || count <= lastCount || ++updates > 91) return unavailable();
                 lastCount = count;
                 onPhase('folders',count);
               } else {
@@ -114,23 +137,37 @@ function createApplicationScanService({spawn,exe,worker,configPath}) {
                 onPhase(line);
               }
               signal = '';
-              if (active !== finish) return;
+              if (active !== session) return;
             }
           }
         });
         child.stdout.on('data', chunk => {
-          if (active !== finish) return;
-          size += Buffer.byteLength(chunk);
-          if (size > 65536) return unavailable();
-          chunks.push(Buffer.from(chunk));
+          if (active !== session) return;
+          if (session.paused || output.length + Buffer.byteLength(chunk) > 65536) return unavailable();
+          // The report schema contains only ASCII keys, enums and integers.
+          const data = Buffer.from(chunk).toString('latin1');
+          output += data;
+          if (!data.includes('\n')) return;
+          const line = output.replace(/\r?\n$/, '');
+          if (/[\r\n]/.test(line)) return unavailable();
+          if (line.trimStart().startsWith('{')) return; // Final report requires a clean exit.
+          if (!line.startsWith('PAUSED ') || mode !== 'deep' || ended) return unavailable();
+          try {
+            const report = JSON.parse(line.slice(7));
+            if (!validReport(report,mode) || !report.partial) return unavailable();
+            clearTimeout(timer);
+            output = '';
+            session.paused = true;
+            resolve({ok:true,report,canContinue:true});
+          } catch { unavailable(); }
         });
         child.once('close', exit => {
-          if (active !== finish) return;
+          if (active !== session) return;
           if (signal) return unavailable();
-          if (exit === 2 && !size) return finish('cancelled'); // Settings changed during discovery.
+          if (exit === 2 && !output) return finish('cancelled'); // Settings changed during discovery.
           if (exit !== 0) return unavailable();
           try {
-            const line = Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
+            const line = output.replace(/\r?\n$/, '');
             if (/[\r\n]/.test(line)) return unavailable();
             const report = JSON.parse(line);
             if (!validReport(report,mode)) return unavailable();
