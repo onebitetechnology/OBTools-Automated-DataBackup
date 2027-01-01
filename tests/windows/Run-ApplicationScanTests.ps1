@@ -138,6 +138,14 @@ try {
   Check ($activity[-1] -cmatch '^folders:[2-7]$') 'limit flush excludes unfinished directory'
   $search.Remove('Activity')
   Check (($cut.reasons -join ',') -eq 'limit' -and @(Found $cut outlookData pst | Where-Object bytes -eq 3).Count -ge 1) 'noise costs budget without losing completed archives'
+  $activity.Clear()
+  $slices=$search.Clone()
+  $slices.Activity={param($signal) $activity.Add($signal)}
+  $slices.Pause={ $activity.Add('paused'); return $activity.Count -lt 40 }
+  Put 'progress.json' '{"jobs":[]}'
+  $finished=Invoke-DataSafeApplicationScan deep "$fixture\progress.json" $slices
+  Check (!$finished.partial -and $activity[$activity.IndexOf('paused')-1] -cmatch '^folders:[2-7]$' -and
+    $activity[-2] -ceq 'folders:8') 'wide traversal flushes progress and resumes at cumulative count'
   $search.Remove('MaxEntries')
   $work=@{noise=0}
   $search.GetAttributes={
@@ -242,6 +250,48 @@ try {
     $g=ScanGroup $projection chrome profile
     Check ($g.count -eq 1 -and $null -eq $g.bytes -and $g.status -eq 'unknown') "$mode stopped owner"
   }
+  Put 'resume.json' (@{jobs=$limitedJobs} | ConvertTo-Json -Depth 5)
+  $resume=$large.Clone()
+  $resume.Remove('MaxEntries')
+  $continuous=Invoke-DataSafeApplicationScan deep "$fixture\resume.json" $resume
+  $resume.MaxEntries=80
+  $pauses=[Collections.Generic.List[object]]::new()
+  $resume.Pause={param($interim) $pauses.Add($interim); return $pauses.Count -lt 50}
+  $null=Invoke-DataSafeApplicationScan standard "$fixture\resume.json" $resume
+  Check (!$pauses.Count) 'standard never waits'
+  $continued=Invoke-DataSafeApplicationScan deep "$fixture\resume.json" $resume
+  Check ($pauses.Count -gt 2) 'deep scan pauses repeatedly'
+  Check (($continued | ConvertTo-Json -Depth 6) -ceq ($continuous | ConvertTo-Json -Depth 6)) 'continuation preserves exact report'
+  Check (@($pauses | Where-Object { !$_.partial -or $_.reasons -notcontains 'limit' }).Count -eq 0) 'only partial snapshots'
+  $pausedOwner=ScanGroup $pauses[5] chrome profile
+  Check ($pausedOwner.count -eq 1 -and $null -eq $pausedOwner.bytes -and $pausedOwner.status -eq 'unknown') 'paused profile is not protected'
+  $resume.Pause={ Put 'resume.json' '{"jobs":[]}'; return $true }
+  Check ($null -eq (Invoke-DataSafeApplicationScan deep "$fixture\resume.json" $resume)) 'changed settings discard paused scan'
+  $resume.MaxEntries=400
+  $replacement=@{paused=$false;descended=$false}
+  $resume.Pause={ $replacement.paused=$true; return $true }
+  $resume.GetAttributes={
+    param($p)
+    if ($replacement.paused -and $p -eq "$fixture\Large\Google") { return 0x410 }
+    if ($replacement.paused -and $p.StartsWith("$fixture\Large\Google\")) { $replacement.descended=$true }
+    [IO.File]::GetAttributes($p)
+  }
+  $stopped=Invoke-DataSafeApplicationScan deep "$fixture\resume.json" $resume
+  Check ($replacement.paused -and !$replacement.descended -and $stopped.partial -and
+    (ScanGroup $stopped chrome profile).status -eq 'unknown') 'changed parent blocks held enumeration'
+  $timed=$ctx.Clone()
+  $timed.MaxSeconds=1
+  $tick=@{paused=$false;later=$false}
+  $timed.GetAttributes={
+    param($p)
+    if ($p -eq "$fixture\Docs\Outlook Files") { Start-Sleep -Milliseconds 1050 }
+    if ($tick.paused -and $p -eq "$fixture\Docs") { return 0x400010 }
+    if ($tick.paused -and $p -eq "$fixture\Local") { $tick.later=$true }
+    [IO.File]::GetAttributes($p)
+  }
+  $timed.Pause={ $tick.paused=$true; return $true }
+  $stopped=Invoke-DataSafeApplicationScan deep "$fixture\resume.json" $timed
+  Check ($tick.paused -and !$tick.later -and $stopped.partial) 'time-boundary safety failure stops traversal'
   $large.Remove('MaxEntries')
   $sized=Get-DataSafeApplicationInventory standard $large
   Check ((Found $sized chrome profile).bytes -eq 1506) 'all profile files still sized'
@@ -360,7 +410,7 @@ try {
   $lone.items+=[pscustomobject]@{app='outlookData';kind='pst';path=$null;bytes=$null;incomplete=$true;review=$false}
   Check ((ScanGroup (ConvertTo-DataSafeApplicationReport $lone @() $ctx) outlookData ost).status -eq 'review') 'unreadable archive is not PST evidence'
   $worker=Join-Path $PSScriptRoot '../../windows/scan-applications.ps1'
-  function Run-FixtureWorker($mode='deep',$expectSizing=$true) {
+  function Run-FixtureWorker($mode='deep',$expectSizing=$true,$inputMode='normal') {
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=(Get-Process -Id $PID).Path
     $start.Arguments="-NoProfile -ExecutionPolicy Bypass -File ""$fixture\scan-applications.ps1"" -Mode $mode -ConfigPath ""$fixture\private-sentinel.json"""
@@ -368,11 +418,34 @@ try {
     $start.CreateNoWindow=$true
     $start.RedirectStandardOutput=$true
     $start.RedirectStandardError=$true
+    if ($inputMode -ne 'normal') {
+      $start.RedirectStandardInput=$true
+      $start.EnvironmentVariables['DS_TEST_SLICE']='80'
+    }
     $process=[Diagnostics.Process]::Start($start)
     try {
-      $out=$process.StandardOutput.ReadToEndAsync()
       $err=$process.StandardError.ReadToEndAsync()
+      if ($inputMode -ne 'normal') {
+        $read=$process.StandardOutput.ReadLineAsync()
+        if (!$read.Wait(15000)) { $process.Kill(); throw 'Missing pause' }
+        Check ($read.Result -cmatch '^PAUSED \{.+\}$' -and $read.Result -notmatch 'sentinel|ds-scan-|@|\\|shared|\.pst') 'flushed private pause line'
+        $interim=$read.Result.Substring(7) | ConvertFrom-Json
+        Check ($interim.partial -and $interim.reasons -contains 'limit') 'worker pause contract'
+        if ($inputMode -ceq 'continue') {
+          $process.StandardInput.WriteLine(('continue'+[Environment]::NewLine)*20)
+        } elseif ($inputMode -ne 'eof') { $process.StandardInput.WriteLine($inputMode) }
+        $process.StandardInput.Close()
+      }
+      $out=$process.StandardOutput.ReadToEndAsync()
       if (!$process.WaitForExit(30000)) { $process.Kill(); throw 'Fixture worker timeout' }
+      if ($inputMode -ceq 'continue') {
+        $lines=@($out.Result.TrimEnd() -split '\r?\n')
+        Check ($process.ExitCode -eq 0 -and $lines[-1].StartsWith('{')) 'plain final report after continuation'
+        return ($lines[-1] | ConvertFrom-Json)
+      } elseif ($inputMode -ne 'normal') {
+        Check ($process.ExitCode -eq 2 -and !$out.Result) 'EOF or invalid command cancels without final report'
+        return
+      }
       Check (!$process.ExitCode) 'worker completed'
       $signals="mail`nbrowsers`nmail`n"
       if ($expectSizing) { $signals+="browsers`n" }
@@ -388,8 +461,10 @@ try {
   Put 'DataSafe.ApplicationScan.ps1' (@'
 . $env:DS_SCAN_MODULE
 function New-DataSafeApplicationContext {
-  @{Profile="$PSScriptRoot\User"; Documents="$PSScriptRoot\Docs"; LocalAppData="$PSScriptRoot\Local";
+  $provider=@{Profile="$PSScriptRoot\User"; Documents="$PSScriptRoot\Docs"; LocalAppData="$PSScriptRoot\Local";
     RoamingAppData="$PSScriptRoot\Roam"; FixedDrives=@([IO.Path]::GetPathRoot($PSScriptRoot)); Installed=@(); ExcludedRoots=@()}
+  if ($env:DS_TEST_SLICE) { $provider.MaxEntries=[int]$env:DS_TEST_SLICE }
+  return $provider
 }
 '@)
   $env:DS_SCAN_MODULE=$scanner
@@ -440,6 +515,10 @@ function New-DataSafeApplicationContext {
     knownDestinations=@(@{driveLetter=$fixture.Substring(0,1);baseFolder=$fixture.Substring(3)+'\User\Nested'})} | ConvertTo-Json -Depth 6)
   $snapshot=Snapshot
   $wire=Run-FixtureWorker
+  Run-FixtureWorker -inputMode eof
+  Run-FixtureWorker -inputMode Continue
+  $resumedWire=Run-FixtureWorker -inputMode continue
+  Check (($wire | ConvertTo-Json -Depth 6) -ceq ($resumedWire | ConvertTo-Json -Depth 6)) 'resumed worker matches full worker'
   Check ((Run-FixtureWorker standard).mode -eq 'standard') 'standard worker activity'
   Check ($wire.version -eq 1 -and $wire.mode -eq 'deep' -and !$wire.partial -and $wire.apps.Count -eq 9) 'wire contract'
   Check ((ScanGroup $wire outlookData pst).count -eq 2) 'saved destinations excluded, including historical'
@@ -645,6 +724,18 @@ function New-DataSafeApplicationContext {
   Check (!$saved.partial -and $archives.status -eq 'included' -and $archives.bytes -eq 42) 'verified redirected selection without provider probe'
   $cloudBudget=$cloud.Clone()
   $cloudBudget.MaxEntries=8 # Drive, three exact lookups and opens, one file.
+  $pinTest=$cloudBudget.Clone()
+  $pinTest.MaxEntries=7
+  $cloudState=@{paused=$false}
+  $pinTest.OpenDirectory={
+    param($parent,$name)
+    $opened=& $cloud.OpenDirectory $parent $name
+    if ($cloudState.paused -and $name -eq 'Documents') { $opened.FileId='changed' }
+    return $opened
+  }
+  $lostPin=Get-DataSafeApplicationInventory deep $pinTest { $cloudState.paused=$true; return $true }
+  Check ($cloudState.paused -and $lostPin.reasons -contains 'unsafe' -and
+    !@(Found $lostPin outlookData pst).Count) 'changed cloud ancestor stops held iterator'
   $cut=Get-DataSafeApplicationInventory standard $cloudBudget
   Check ($cut.partial -and ($cut.reasons -join ',') -eq 'limit') "registered enumeration only limit: $($cut.reasons)"
   $siblings=$cloud.Clone()

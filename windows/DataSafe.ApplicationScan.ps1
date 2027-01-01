@@ -163,7 +163,7 @@ public sealed class DataSafeDiskDirectory : IDisposable {
 }
 
 function Get-DataSafeApplicationInventory {
-  param([ValidateSet('standard','deep')][string]$Mode,[hashtable]$Context)
+  param([ValidateSet('standard','deep')][string]$Mode,[hashtable]$Context,[scriptblock]$Pause)
   $clock=[Diagnostics.Stopwatch]::StartNew()
   $folderProgress=$null
   $deep=$Mode -eq 'deep'
@@ -173,6 +173,10 @@ function Get-DataSafeApplicationInventory {
     if ($Context.ContainsKey($key)) { $limits[$key]=[Math]::Min($limits[$key],[int]$Context[$key]) }
   }
   $apps=@{}
+  $slice=@{entries=$limits.MaxEntries;generation=0;stopped=$false;cancelled=$false}
+  $activeDir=$null
+  $resumePath=$null
+  $pins=[Collections.Generic.List[object]]::new()
   foreach ($id in 'chrome','edge','brave','firefox','opera','thunderbird','outlookClassic','outlookNew','outlookData') {
     $apps[$id]=if ($Context.Installed -contains $id) { 'detected' } else { 'unknown' }
   }
@@ -238,8 +242,8 @@ function Get-DataSafeApplicationInventory {
     } elseif ($tag -or $state) { Skip-Unsafe }
     return $attr
   }
-  function Open-DirectoryHandle($ParentHandle,$Segment,$Registered,$ExpectedId=$null) {
-    Use-Budget
+  function Open-DirectoryHandle($ParentHandle,$Segment,$Registered,$ExpectedId=$null,[switch]$Recheck) {
+    if (!$Recheck) { Use-Budget }
     if ($ParentHandle -and !$ExpectedId) { Skip-Unsafe }
     if ($Context['OpenDirectory']) { $handle=& $Context.OpenDirectory $ParentHandle $Segment }
     else {
@@ -249,8 +253,19 @@ function Get-DataSafeApplicationInventory {
     try {
       if ($ParentHandle -and $handle.FileId -cne $ExpectedId) { Skip-Unsafe }
       if (!((Check-Metadata $handle $Registered) -band 16)) { throw 'Not a directory' }
+      if (!$Recheck -and $Pause) {
+        $pins.Add(@{parent=$ParentHandle;name=$Segment;registered=$Registered;id=$handle.FileId})
+      }
       return $handle
     } catch { $handle.Dispose(); throw }
+  }
+  function Confirm-Pins {
+    # Use separate handles; never rewind a live on-disk directory cursor.
+    foreach ($pin in $pins) {
+      $fresh=Open-DirectoryHandle $pin.parent $pin.name $pin.registered $pin.id -Recheck
+      try { if ($fresh.FileId -cne $pin.id) { Skip-Unsafe } }
+      finally { $fresh.Dispose() }
+    }
   }
   function On-DiskIterator($Handle,$Filter) {
     Assert-Budget
@@ -285,7 +300,10 @@ function Get-DataSafeApplicationInventory {
       }
       Visit-Directory $Path $App $Kind $Depth $Owner $handle
     } catch { Assert-Budget; Note-Failure $_.Exception $true; throw }
-    finally { foreach ($pinned in $chain) { $pinned.Dispose() } }
+    finally {
+      foreach ($pinned in $chain) { $pinned.Dispose() }
+      if ($Pause) { $pins.RemoveRange($pins.Count-$chain.Count,$chain.Count) }
+    }
   }
 
   function Add-Item($App,$Kind,$Path,$Review=$false) {
@@ -323,9 +341,49 @@ function Get-DataSafeApplicationInventory {
       if ($Kind -ne 'ost') { Set-Incomplete $App ost }
     }
   }
+  function Flush-Folders {
+    if ($folderProgress -and $folderProgress.sent -ne $folderProgress.checked) {
+      & $Context.Activity ('folders:' + $folderProgress.checked.ToString([Globalization.CultureInfo]::InvariantCulture))
+      $folderProgress.sent=$folderProgress.checked
+    }
+  }
+  function Get-PartialInventory {
+    $snapshot=$inventory.Clone()
+    $snapshot.partial=$true
+    $snapshot.reasons=@($inventory.reasons)+@('limit')
+    $unfinished=$openOwners.Clone()
+    foreach ($queued in $pending) { $unfinished[$queued.owner.path]=$queued.owner }
+    $snapshot.items=foreach ($record in $items) {
+      if ($record.path -and $unfinished[$record.path] -eq $record) {
+        $copy=$record.PSObject.Copy()
+        $copy.incomplete=$true
+        $copy.bytes=$null
+        $copy
+      } else { $record }
+    }
+    return $snapshot
+  }
   function Assert-Budget {
     if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) {
-      throw [TimeoutException]::new('Scan limit')
+      if (!$deep -or !$Pause -or $slice.stopped) { throw [TimeoutException]::new('Scan limit') }
+      $slice.stopped=$true
+      # Keep all traversal catch guards closed, even for a time-only pause,
+      # until the entire resume validation succeeds.
+      $limits.MaxEntries=0
+      Flush-Folders
+      $slice.cancelled=$true
+      if (!(& $Pause (Get-PartialInventory))) { throw [TimeoutException]::new('Cancelled') }
+      $slice.cancelled=$false
+      $clock.Restart()
+      # Recheck the current stack before advancing an existing enumerator,
+      # probing the next path component, or opening a previously checked file.
+      if ($activeDir -and !((Get-DataSafeScanLocalAttributes $activeDir $Context) -band 16)) { Skip-Unsafe }
+      if ($resumePath -and $null -eq (Get-DataSafeScanLocalAttributes $resumePath $Context)) { Skip-Unsafe }
+      Confirm-Pins
+      $slice.generation++
+      $limits.MaxEntries=$slice.entries
+      if ($folderProgress) { $folderProgress.next=1000 }
+      $slice.stopped=$false
     }
   }
   function Use-Budget {
@@ -358,6 +416,7 @@ function Get-DataSafeApplicationInventory {
     return $false
   }
   function Read-Attributes($Path) {
+    $resumePath=[IO.Path]::GetDirectoryName($Path)
     Use-Budget
     try {
       if ($attrHook) { $attr=[int](& $attrHook $Path) }
@@ -407,6 +466,7 @@ function Get-DataSafeApplicationInventory {
     $ini=[IO.Path]::Combine($Base,'profiles.ini')
     if (Test-DataSafeOneDrivePath $ini $Context) { Note-Limit unsafe; throw 'Private mapping' }
     if ($null -eq (Check-Path $ini)) { return }
+    $resumePath=$ini
     Assert-Budget
     $stream=[IO.File]::OpenRead($ini)
     try {
@@ -469,6 +529,8 @@ function Get-DataSafeApplicationInventory {
       Visit-Registered $Dir $App $Kind $Depth $Owner
       return
     }
+    if (!$DiskHandle) { $activeDir=$Dir }
+    $directoryGeneration=$slice.generation
     # A shallow known-profile probe must not block later deep traversal.
     $visitKey=if ($Kind -eq 'profile' -and !$Owner) { "$App|$Dir" } else { $Dir }
     if (!$visited.Add($visitKey) -or ($visitKey -ne $Dir -and $visited.Contains($Dir))) { return }
@@ -493,7 +555,7 @@ function Get-DataSafeApplicationInventory {
         # Check before every advance, including the final empty one. Avoid
         # a PowerShell function call per unrelated file on wide searches.
         if ($limits.MaxEntries -le 0 -or $clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) {
-          throw [TimeoutException]::new('Scan limit')
+          Assert-Budget
         }
         if (!$iterator.MoveNext()) { break }
         $entry=$iterator.Current
@@ -599,7 +661,7 @@ function Get-DataSafeApplicationInventory {
     if ($failed) { Set-LocationIncomplete $App $Kind $Owner }
     if ($Owner -and $Owner.path -eq $Dir) { $openOwners[$Dir]=$Owner }
     foreach ($file in $files) {
-      if ($clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { throw [TimeoutException]::new('Scan limit') }
+      if ($clock.Elapsed.TotalSeconds -ge $limits.MaxSeconds) { Assert-Budget }
       if ($Owner -and $Owner.path -eq $Dir -and (($App -eq 'firefox' -and $file.Name -eq 'places.sqlite') -or
         ($App -in 'chrome','brave','edge','opera' -and $file.Name -eq 'Bookmarks'))) {
         Add-File $file (Add-Item $App bookmarks $file.FullName)
@@ -643,6 +705,9 @@ function Get-DataSafeApplicationInventory {
       if (!$mail -and !$Owner -and $Kind -eq 'profile' -and $Depth -ge 1) { continue }
       $next=$null
       try {
+        if (!$DiskHandle -and $directoryGeneration -ne $slice.generation -and !$cloudBoundaries.Contains($child)) {
+          if (!((Read-Attributes $child) -band 16)) { throw 'Changed' }
+        }
         if ($DiskHandle -and $Depth -lt $limits.MaxDepth) {
           $next=Open-DirectoryHandle $DiskHandle ([IO.Path]::GetFileName($child)) $true $directoryIds[$child]
           [void]$inventory.verifiedFolders.Add($child)
@@ -658,7 +723,12 @@ function Get-DataSafeApplicationInventory {
         Assert-Budget
         Note-Failure $_.Exception $DiskHandle
         Set-LocationIncomplete $App $Kind $Owner
-      } finally { if ($next) { $next.Dispose() } }
+      } finally {
+        if ($next) {
+          $next.Dispose()
+          if ($Pause) { $pins.RemoveAt($pins.Count-1) }
+        }
+      }
     }
     $openOwners.Remove($Dir)
   }
@@ -754,12 +824,12 @@ function Get-DataSafeApplicationInventory {
       try {
         foreach ($key in 'Documents','Profile') { Scan-Known $roots[$key] $null search }
       } finally {
-        if ($folderProgress -and $folderProgress.sent -ne $folderProgress.checked) {
-          & $Context.Activity ('folders:' + $folderProgress.checked.ToString([Globalization.CultureInfo]::InvariantCulture))
-        }
+        Flush-Folders
       }
     }
   } catch {
+    if ($slice.cancelled) { return }
+    if ($slice.stopped) { Note-Limit unsafe }
     Note-Limit limit
     foreach ($task in $pending) { Set-Incomplete $task.owner.app profile $task.owner }
     # A nested interruption also leaves its enclosing profile unfinished.
@@ -1043,7 +1113,18 @@ function Invoke-DataSafeApplicationScan($Mode,$ConfigPath,$Context) {
     $ctx.ExcludedRoots=@()
     $config=@{jobs=$null}
   }
-  $inventory=Get-DataSafeApplicationInventory $Mode $ctx
+  $pauseHandler=$null
+  if ($Mode -eq 'deep' -and $ctx['Pause'] -and $null -ne $config.jobs) {
+    $pauseHandler={
+      param($interimInventory)
+      if (!$json.Equals((Read-DataSafeScanSettings $ConfigPath $ctx))) { return $false }
+      $interimReport=ConvertTo-DataSafeApplicationReport $interimInventory $config.jobs $ctx
+      if (!(& $ctx.Pause $interimReport)) { return $false }
+      return $json.Equals((Read-DataSafeScanSettings $ConfigPath $ctx))
+    }
+  }
+  $inventory=Get-DataSafeApplicationInventory $Mode $ctx $pauseHandler
+  if ($null -eq $inventory) { return }
   if ($ctx['RegistrationUnavailable']) { [void]$inventory.reasons.Add('cloudUnavailable') }
   if ($ctx['Activity']) { & $ctx.Activity 'selections' }
   $report=ConvertTo-DataSafeApplicationReport $inventory $config.jobs $ctx
